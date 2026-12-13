@@ -185,7 +185,11 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         public bool IsLogged()
         {
+            // MUSIC_A 也要认：安卓端用系统 WebView 登录时，网易云有时只下发 MUSIC_A
+            // （匿名/弱凭证）。LoginActivity 见到 MUSIC_A 就判定登录成功并关窗，
+            // 如果这里不认，就会出现「窗口关了但 App 仍显示未登录」。
             return _http.GetCookie("MUSIC_U") != null
+                || _http.GetCookie("MUSIC_A") != null
                 || _http.GetCookie("MUSIC_R_T") != null
                 || _http.GetCookie("__csrf") != null;
         }
@@ -270,6 +274,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             public string Key = "";
             public long At;
+            public bool FromBrowser;   // true=key 由后台浏览器签发，轮询优先走浏览器
         }
 
         private static QrState _qr;
@@ -279,10 +284,12 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             // 先用后台浏览器（真实指纹）去拿 key：直连接口常常直接被账号级风控拦掉
             var key = "";
+            var fromBrowser = false;
             try
             {
                 var b = await _bridge.UnikeyAsync();
-                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true") key = J.Str(b, "key");
+                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true") { key = J.Str(b, "key"); fromBrowser = !string.IsNullOrEmpty(key); }
+                if (string.IsNullOrEmpty(key) || key == "{}") { CzLog.Error("warn", "nc-login", "bridge unikey raw=" + (b?.ToJsonString() ?? "null")); key = ""; fromBrowser = false; }
             }
             catch { }
 
@@ -302,7 +309,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
 
             var url = "https://music.163.com/login?codekey=" + key;
-            lock (QrLock) _qr = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            lock (QrLock) _qr = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), FromBrowser = fromBrowser };
 
             return new JsonObject
             {
@@ -321,7 +328,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 return Msg("expired", "二维码已失效，请刷新");
             if (st == null)
             {
-                st = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                st = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), FromBrowser = true };
                 lock (QrLock) _qr = st;
             }
 
@@ -329,27 +336,39 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (await TakeBrowserCookiesAsync()) return await LoginOk();
 
             // ② 让隐藏浏览器在它自己的页面上下文里轮询（带完整指纹与站点 cookie）
+            //    只有 key 本身就是浏览器签发时才值得先问浏览器；直连签发的 key
+            //    在浏览器会话里不存在，问了只会得到 800。
             long? code = null;
-            try
+            if (st.FromBrowser)
             {
-                var b = await _bridge.PollAsync(key);
-                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true")
+                try
                 {
-                    code = J.Num(b, "code", -1);
-                    ImportCookies(J.At(b, "cookies") as JsonObject);
+                    var b = await _bridge.PollAsync(key);
+                    if (J.At(b, "ok") != null && J.Str(b, "ok") == "true")
+                    {
+                        code = J.Num(b, "code", -1);
+                        ImportCookies(J.At(b, "cookies") as JsonObject);
+                    }
                 }
+                catch { }
             }
-            catch { }
 
-            // ③ 浏览器不可用时退回接口轮询
-            if (code == null)
+            // ③ 接口轮询：浏览器没给出确定码、或给出 800/异常码时，都用直连再核对一次。
+            //    key 是哪个通道签发的，就用哪个通道问：直连签发的 key 在浏览器里查不到，
+            //    浏览器会直接回 800，不能拿它当"过期"。
+            if (code == null || code == -1 || code == 800)
             {
                 var r = await _http.SendAsync(
                     Iface + "/api/login/qrcode/client/login?key=" + Uri.EscapeDataString(key) + "&type=1",
                     absorbCookies: true);
                 var d = r.Json;
-                code = J.Num(d, "code", -1);
+                var direct = J.Num(d, "code", -1);
                 _http.AbsorbCookies(r, J.Str(d, "cookie"));
+                // 直连拿到明确的"进行中"状态，就采信它，覆盖浏览器的误判
+                if (direct == 801 || direct == 802 || direct == 803 || direct == 8821)
+                    code = direct;
+                else if (code == null || code == -1)
+                    code = direct;
             }
 
             if (IsLogged()) return await LoginOk();

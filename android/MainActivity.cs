@@ -104,7 +104,9 @@ namespace OrangeJuiceMusic.Android
 
             _web.SetWebViewClient(new CzWebViewClient(this));
             _web.SetWebChromeClient(new CzChromeClient());
-            _web.SetBackgroundColor(Color.ParseColor("#13100D"));
+            _web.SetBackgroundColor(Color.ParseColor("#17110D"));
+            // 允许 Chrome DevTools 调试（chrome://inspect），排查界面问题必需
+            WebView.SetWebContentsDebuggingEnabled(true);
         }
 
         /* ---------------- 启动 ---------------- */
@@ -201,8 +203,9 @@ namespace OrangeJuiceMusic.Android
 
         protected override void OnPause()
         {
-            AppState.Detach(this);
-            // 刻意不调 _web.OnPause()：那会连同音频一起暂停，切到后台就断歌。
+            // 刻意不在这里 Detach AppState：WebView 里的点击常带来瞬时 OnPause，
+            // 清掉引用会让「打开登录窗口」直接失败。引用只在 OnDestroy 里清。
+            // 也刻意不调 _web.OnPause()：那会连同音频一起暂停，切到后台就断歌。
             // 音乐类应用的预期是「退到后台继续放」，所以这里只记录状态，
             // 并用前台服务把进程保住，免得几分钟后系统回收导致音乐突然停。
             base.OnPause();
@@ -257,6 +260,7 @@ namespace OrangeJuiceMusic.Android
 
         protected override void OnDestroy()
         {
+            AppState.Detach(this);
             try
             {
                 _web?.StopLoading();
