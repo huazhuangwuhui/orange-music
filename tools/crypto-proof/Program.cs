@@ -23,8 +23,8 @@ namespace CryptoProof
             const string secret = "0123456789abcdef";
             const string data = "{\"csrf_token\":\"\",\"s\":\"晴天\",\"type\":1,\"limit\":30,\"offset\":0}";
 
-            var p1 = OrangeJuiceMusic.Engine.NeteaseCrypto.Aes(data, "0CoJUm6Qyw8W8jud", "0102030405060708");
-            var body = OrangeJuiceMusic.Engine.NeteaseCrypto.Build(data, secret);
+            var p1 = OrangeJuiceMusic.Engine.ParamCrypto.Aes(data, "0CoJUm6Qyw8W8jud", "0102030405060708");
+            var body = OrangeJuiceMusic.Engine.ParamCrypto.Build(data, secret);
 
             Console.WriteLine("=== 1. 与 JS 版逐字节对比 ===");
             Console.WriteLine("P1   " + p1);
@@ -42,7 +42,7 @@ namespace CryptoProof
             http.DefaultRequestHeaders.TryAddWithoutValidation("Referer", "https://music.163.com/");
 
             var payload = "{\"csrf_token\":\"\",\"s\":\"晴天\",\"type\":1,\"offset\":0,\"limit\":30}";
-            var form = OrangeJuiceMusic.Engine.NeteaseCrypto.Build(payload);
+            var form = OrangeJuiceMusic.Engine.ParamCrypto.Build(payload);
 
             var content = new StringContent(form, Encoding.UTF8, "application/x-www-form-urlencoded");
             var resp = await http.PostAsync("https://music.163.com/weapi/search/get", content);

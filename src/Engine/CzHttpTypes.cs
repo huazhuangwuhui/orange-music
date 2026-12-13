@@ -58,7 +58,7 @@ namespace OrangeJuiceMusic.Engine
         public Stream Body;
         public long? ContentLength;
         public bool CloseConnection;
-        public bool Started { get; private set; }
+        public bool Started { get; set; }
 
         public void SetHeader(string name, string value) => Headers[name] = value;
 

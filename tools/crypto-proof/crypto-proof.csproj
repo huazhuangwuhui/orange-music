@@ -8,6 +8,6 @@
     <RootNamespace>CryptoProof</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\Engine\NeteaseCrypto.cs" Link="NeteaseCrypto.cs" />
+    <Compile Include="..\..\src\Engine\ParamCrypto.cs" Link="ParamCrypto.cs" />
   </ItemGroup>
 </Project>

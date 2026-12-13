@@ -7,11 +7,11 @@ using System.Text;
 namespace OrangeJuiceMusic.Engine
 {
     /// <summary>
-    /// 网易云 weapi 参数加密。
-    /// 必须与 engine/netease-core.js 的 aes()/rsa()/weapi() 逐字节一致，
+    /// 云端音源接口的 weapi 参数加密（AES-128-CBC 双层 + RSA 无填充模幂）。
+    /// 必须与过渡期 js 引擎的实现逐字节一致，
     /// 否则接口会静默返回空结果（不报错，只是搜不出东西）。
     /// </summary>
-    internal static class NeteaseCrypto
+    internal static class ParamCrypto
     {
         private const string PubKey = "010001";
         private const string Modulus =
