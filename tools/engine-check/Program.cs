@@ -19,6 +19,7 @@ namespace OrangeJuiceMusic.Engine
         private static string _freeSongId;
         private static string _bvid;
         private static string _cid;
+        private static string _qqMid;
 
         private static async Task<int> Main()
         {
@@ -37,9 +38,12 @@ namespace OrangeJuiceMusic.Engine
             using var engine = new CzEngine(0);
             var sourceB = new SourceB(engine);
             var sourceA = new SourceA(engine);
+            var sourceC = new SourceC(engine);
             engine.Register(sourceB);
             engine.Register(sourceA);
+            engine.Register(sourceC);
             LyricProviders.Register(sourceA);
+            LyricProviders.Register(sourceC);
             engine.Start();
 
             var baseUrl = engine.BaseUrl;
@@ -443,6 +447,167 @@ namespace OrangeJuiceMusic.Engine
                 var pop = node?["popular"] as JsonArray;
                 Console.WriteLine("    排行 " + (rank?.Count ?? 0) + " | 最新 " + (news?.Count ?? 0) + " | 热门 " + (pop?.Count ?? 0));
                 return rank != null && rank.Count > 0;
+            });
+
+            /* ---------------- QQ 音乐源 ---------------- */
+
+            await Check("QQ 未登录态：status 正确", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/qq/status");
+                var logged = node?["logged"]?.GetValue<bool>() ?? true;
+                Console.WriteLine("    logged=" + logged + " profile=" + (node?["profile"] == null ? "null" : "有"));
+                return node != null && !logged;
+            });
+
+            await Check("QQ 搜索：返回 mid/封面/时长", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/qq/search?keyword=" + Uri.EscapeDataString("晴天") + "&page=1");
+                var list = node?["list"] as JsonArray;
+                if (list == null || list.Count == 0)
+                {
+                    Console.WriteLine("    空结果: " + node?.ToJsonString());
+                    return false;
+                }
+
+                var s0 = list[0];
+                _qqMid = s0?["mid"]?.ToString();
+
+                int withPic = 0, withDur = 0, withAuthor = 0;
+                foreach (var x in list)
+                {
+                    if (!string.IsNullOrEmpty(x?["pic"]?.ToString())) withPic++;
+                    if (!string.IsNullOrEmpty(x?["duration"]?.ToString())) withDur++;
+                    if (!string.IsNullOrEmpty(x?["author"]?.ToString())) withAuthor++;
+                }
+
+                Console.WriteLine("    " + list.Count + " 首 | 封面 " + withPic + " | 时长 " + withDur
+                                  + " | 歌手 " + withAuthor + " | total=" + node?["total"]);
+                Console.WriteLine("    首条: " + s0?["title"] + " - " + s0?["author"] + "  (" + s0?["mid"] + ")");
+
+                // 少数曲目上游本来就没给专辑 mid，旧引擎同样取不到封面，不按全量判定
+                return s0?["id"]?.ToString()?.StartsWith("qq-") == true
+                       && s0?["source"]?.ToString() == "qq"
+                       && withPic >= list.Count * 0.7
+                       && withDur == list.Count
+                       && withAuthor == list.Count;
+            });
+
+            await Check("QQ 搜索：翻页返回不同结果", async () =>
+            {
+                if (string.IsNullOrEmpty(_qqMid)) return false;
+                var node = await GetJson(http, baseUrl + "api/qq/search?keyword=" + Uri.EscapeDataString("晴天") + "&page=2");
+                var list = node?["list"] as JsonArray;
+                if (list == null || list.Count == 0) return false;
+                var first = list[0]?["mid"]?.ToString();
+                Console.WriteLine("    p2=" + first + " 条数 " + list.Count);
+                return first != _qqMid;
+            });
+
+            await Check("QQ 榜单：热歌榜可用", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/qq/toplist?id=26&n=20");
+                var list = node?["list"] as JsonArray;
+                Console.WriteLine("    " + (node?["name"] ?? "") + " | " + (list?.Count ?? 0) + " 首 | 首条 "
+                                  + (list != null && list.Count > 0 ? list[0]?["title"] + " - " + list[0]?["author"] : "无"));
+                return node != null && list != null && list.Count >= 15
+                       && !string.IsNullOrEmpty(list[0]?["pic"]?.ToString());
+            });
+
+            await Check("QQ 歌单：公开歌单可取到全量", async () =>
+            {
+                // 用榜单第一首所在专缉之外，直接拿一个知名公开歌单 id（歌单详情不要求登录）
+                var node = await GetJson(http, baseUrl + "api/qq/playlist?id=7210881752");
+                var list = node?["list"] as JsonArray;
+                Console.WriteLine("    " + (node?["name"] ?? node?["message"]) + " | " + (list?.Count ?? 0) + " 首");
+                return node != null && list != null && list.Count > 5;
+            });
+
+            await Check("QQ 歌词：按 mid 取到 LRC", async () =>
+            {
+                if (string.IsNullOrEmpty(_qqMid)) return false;
+                var node = await GetJson(http, baseUrl + "api/qq/lyric?id=" + Uri.EscapeDataString(_qqMid));
+                var lines = node?["lines"] as JsonArray;
+                if (lines == null || lines.Count == 0)
+                {
+                    Console.WriteLine("    空歌词: " + node?.ToJsonString()?.Substring(0, Math.Min(200, node.ToJsonString().Length)));
+                    return false;
+                }
+                var l0 = lines[0];
+                Console.WriteLine("    " + (node?["type"] ?? "") + " lines=" + lines.Count + " 首行: [" + l0?["t"] + "] " + l0?["text"]);
+                return lines.Count >= 5;
+            });
+
+            await Check("QQ 评论：返回列表", async () =>
+            {
+                if (string.IsNullOrEmpty(_qqMid)) return false;
+                var node = await GetJson(http, baseUrl + "api/qq/comments?id=" + Uri.EscapeDataString(_qqMid) + "&page=1");
+                var list = node?["list"] as JsonArray;
+                Console.WriteLine("    " + (list?.Count ?? 0) + " 条 | total=" + node?["total"] + " | " + node?["message"]);
+                return list != null && list.Count > 0 && node?["total"]?.GetValue<int>() > 0;
+            });
+
+            await Check("QQ 扫码：返回二维码 PNG", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/qq/qr/generate");
+                var png = node?["png"]?.ToString() ?? "";
+                Console.WriteLine("    key 长度 " + (node?["key"]?.ToString()?.Length ?? 0) + " | png 长度 " + png.Length);
+                // PNG 的 base64 前几位固定是 iVBORw0KGgo
+                return png.StartsWith("data:image/png;base64,iVBORw0KGgo", StringComparison.Ordinal);
+            });
+
+            await Check("QQ 未登录：播放地址给出明确原因", async () =>
+            {
+                if (string.IsNullOrEmpty(_qqMid)) return false;
+                var node = await GetJson(http, baseUrl + "api/qq/url?id=" + Uri.EscapeDataString(_qqMid));
+                var msg = node?["message"]?.ToString() ?? "";
+                Console.WriteLine("    code=" + node?["code"] + " " + msg);
+                return node?["code"]?.GetValue<int>() != 0 && msg.Contains("登录", StringComparison.Ordinal);
+            });
+
+            await Check("QQ 歌词兜底：跨源匹配能选中带正版曲库的一方", async () =>
+            {
+                // 姜云升/周杰伦等曲目另一源常只有翻唱，QQ 有正版；这里只验证兜底链路能跑通并给出候选
+                // duration 单位是毫秒（前端传的是 audio.duration * 1000）
+                var node = await GetJson(http, baseUrl + "api/nc/lyric-match?title="
+                    + Uri.EscapeDataString("晴天") + "&author=" + Uri.EscapeDataString("周杰伦") + "&duration=269000");
+                var lines = node?["lines"] as JsonArray;
+                Console.WriteLine("    source=" + node?["source"] + " | " + (node?["matched"] ?? node?["message"])
+                                  + " | lines=" + (lines?.Count ?? 0));
+                return node?["code"]?.GetValue<int>() == 0 && lines != null && lines.Count > 0;
+            });
+
+            await Check("QQ 签名：hash33 / g_tk 与旧引擎一致", () =>
+            {
+                // 期望值由旧引擎 qq-core.js 的 hash33 / gtkOf 直接运行得出；错了扫码登录必失败
+                var cases = new (string input, long h33, long gtk)[]
+                {
+                    ("abc", 108966, 193485963),
+                    ("qrsig_value_123", 553648823, 975516956),
+                    ("W_X_9f8a7b6c5d4e", 1569017353, 458280206),
+                    ("", 0, 5381),
+                    ("x", 120, 177693)
+                };
+                var bad = 0;
+                foreach (var c in cases)
+                    if (SourceC.Hash33(c.input) != c.h33 || SourceC.GtkOf(c.input) != c.gtk) bad++;
+                Console.WriteLine("    " + cases.Length + " 组用例，不一致 " + bad + " 组");
+                return Task.FromResult(bad == 0);
+            });
+
+            await Check("QQ 假凭证：被平台明确拒绝并回滚", async () =>
+            {
+                // 验证 Cookie 导入 → 登录态判定 → 平台探针（真实往返）→ 失败回滚这一整条链路
+                // 真实 Cookie 头用分号分隔，这里保持一致
+                var node = await GetJson(http, baseUrl + "api/qq/import-cookie?cookie="
+                    + Uri.EscapeDataString("qm_keyst=FAKE_TEST_KEY; uin=o0012345678"));
+                var ok = node?["ok"]?.GetValue<bool>() ?? true;
+                var msg = node?["message"]?.ToString() ?? "";
+                Console.WriteLine("    ok=" + ok + " verified=" + node?["verified"] + " | " + msg);
+
+                var st = await GetJson(http, baseUrl + "api/qq/status");
+                var logged = st?["logged"]?.GetValue<bool>() ?? true;
+                Console.WriteLine("    导入后仍为未登录: " + !logged + "（凭证已回滚）");
+                return !ok && !logged && msg.Length > 0;
             });
 
             Console.WriteLine();

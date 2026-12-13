@@ -267,7 +267,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             return t.Message;
         }
 
-        private static JsonNode ParseOrError(string text)
+        internal static JsonNode ParseOrError(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return new JsonObject { ["code"] = -1, ["message"] = "响应为空" };
             try
@@ -289,6 +289,13 @@ namespace OrangeJuiceMusic.Engine.Sources
                 return new JsonObject { ["code"] = -1, ["message"] = "响应不是 JSON", ["raw"] = head };
             }
         }
+
+        /// <summary>
+        /// 宽松 JSON 解析：对方某些接口（榜单）在同一对象里返回重复键，
+        /// JsonNode.Parse 会直接抛异常，这里用 JsonDocument 解析后自行转换（后者覆盖前者）。
+        /// 两个源共用同一份逻辑，保证错误表现一致。
+        /// </summary>
+        public static JsonNode ParseJson(string text) => ParseOrError(text);
 
         private static JsonNode FromElement(System.Text.Json.JsonElement e)
         {
