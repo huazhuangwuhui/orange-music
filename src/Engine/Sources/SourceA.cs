@@ -36,7 +36,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private readonly CloudHttp _http;
         private readonly CzEngine _engine;
-        private readonly BrowserBridge _bridge = new();
+        private readonly IBrowserBridge _bridge = BridgeFactory.Create();
         private JsonNode _profile;
         private readonly object _profileLock = new();
 
@@ -185,7 +185,11 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         public bool IsLogged()
         {
+            // MUSIC_A 也要认：安卓端用系统 WebView 登录时，网易云有时只下发 MUSIC_A
+            // （匿名/弱凭证）。LoginActivity 见到 MUSIC_A 就判定登录成功并关窗，
+            // 如果这里不认，就会出现「窗口关了但 App 仍显示未登录」。
             return _http.GetCookie("MUSIC_U") != null
+                || _http.GetCookie("MUSIC_A") != null
                 || _http.GetCookie("MUSIC_R_T") != null
                 || _http.GetCookie("__csrf") != null;
         }
@@ -270,6 +274,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             public string Key = "";
             public long At;
+            public bool FromBrowser;   // true=key 由后台浏览器签发，轮询优先走浏览器
         }
 
         private static QrState _qr;
@@ -279,10 +284,12 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             // 先用后台浏览器（真实指纹）去拿 key：直连接口常常直接被账号级风控拦掉
             var key = "";
+            var fromBrowser = false;
             try
             {
                 var b = await _bridge.UnikeyAsync();
-                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true") key = J.Str(b, "key");
+                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true") { key = J.Str(b, "key"); fromBrowser = !string.IsNullOrEmpty(key); }
+                if (string.IsNullOrEmpty(key) || key == "{}") { CzLog.Error("warn", "nc-login", "bridge unikey raw=" + (b?.ToJsonString() ?? "null")); key = ""; fromBrowser = false; }
             }
             catch { }
 
@@ -302,7 +309,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
 
             var url = "https://music.163.com/login?codekey=" + key;
-            lock (QrLock) _qr = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            lock (QrLock) _qr = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), FromBrowser = fromBrowser };
 
             return new JsonObject
             {
@@ -321,7 +328,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 return Msg("expired", "二维码已失效，请刷新");
             if (st == null)
             {
-                st = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                st = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), FromBrowser = true };
                 lock (QrLock) _qr = st;
             }
 
@@ -329,27 +336,39 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (await TakeBrowserCookiesAsync()) return await LoginOk();
 
             // ② 让隐藏浏览器在它自己的页面上下文里轮询（带完整指纹与站点 cookie）
+            //    只有 key 本身就是浏览器签发时才值得先问浏览器；直连签发的 key
+            //    在浏览器会话里不存在，问了只会得到 800。
             long? code = null;
-            try
+            if (st.FromBrowser)
             {
-                var b = await _bridge.PollAsync(key);
-                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true")
+                try
                 {
-                    code = J.Num(b, "code", -1);
-                    ImportCookies(J.At(b, "cookies") as JsonObject);
+                    var b = await _bridge.PollAsync(key);
+                    if (J.At(b, "ok") != null && J.Str(b, "ok") == "true")
+                    {
+                        code = J.Num(b, "code", -1);
+                        ImportCookies(J.At(b, "cookies") as JsonObject);
+                    }
                 }
+                catch { }
             }
-            catch { }
 
-            // ③ 浏览器不可用时退回接口轮询
-            if (code == null)
+            // ③ 接口轮询：浏览器没给出确定码、或给出 800/异常码时，都用直连再核对一次。
+            //    key 是哪个通道签发的，就用哪个通道问：直连签发的 key 在浏览器里查不到，
+            //    浏览器会直接回 800，不能拿它当"过期"。
+            if (code == null || code == -1 || code == 800)
             {
                 var r = await _http.SendAsync(
                     Iface + "/api/login/qrcode/client/login?key=" + Uri.EscapeDataString(key) + "&type=1",
                     absorbCookies: true);
                 var d = r.Json;
-                code = J.Num(d, "code", -1);
+                var direct = J.Num(d, "code", -1);
                 _http.AbsorbCookies(r, J.Str(d, "cookie"));
+                // 直连拿到明确的"进行中"状态，就采信它，覆盖浏览器的误判
+                if (direct == 801 || direct == 802 || direct == 803 || direct == 8821)
+                    code = direct;
+                else if (code == null || code == -1)
+                    code = direct;
             }
 
             if (IsLogged()) return await LoginOk();
@@ -1519,16 +1538,17 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var nRaw = NormText(raw);
 
-            // 源顺序：有正版曲库的一方优先（翻唱/无版权曲目常只有那边有词），再回自己
-            var providers = LyricProviders.All
-                .OrderBy(p => p.SourceId == "nc" ? 1 : 0)
-                .ToList();
+            /* 所有可用源合并成一个候选池，按总分统一排序后再去取词。
+             *
+             * 原来的写法是「先按源顺序一个个源走完，每个源内部再按分数排」：
+             * 只要第一个源搜到了同名歌曲（哪怕它压根没词），第二个源就永远轮不到。
+             * 实测「伤心剖半 - 谭歌」正是这样：正版曲库那份 02:52 同版本确实没有歌词，
+             * 而云端曲库有另一版本可用，却因为"先搜到的源没词"直接返回"没有可用歌词"。
+             *
+             * 现在按分数横着排，谁分高先试谁——跨平台换源就成了自然结果，不需要额外的开关。 */
+            var pool = new List<(JsonObject c, string prov, int sc, double delta, int pref)>();
 
-            string fallbackMsg = "";
-            /* 一行歌词的候选（纯音乐提示之类）先兜着，实在没有像样的再用 */
-            JsonObject poor = null;
-
-            foreach (var prov in providers)
+            foreach (var prov in LyricProviders.All)
             {
                 var cands = new List<JsonObject>();
                 var seen = new HashSet<string>();
@@ -1551,64 +1571,114 @@ namespace OrangeJuiceMusic.Engine.Sources
                     if (cands.Count >= 20) break;
                 }
 
-                var scored = new List<(JsonObject c, int sc, double delta)>();
                 foreach (var c in cands)
                 {
                     var one = ScoreOne(c, targets, nRaw, dur);
-                    if (one != null) scored.Add(one.Value);
-                }
-                scored.Sort((x, y) =>
-                {
-                    int d = y.sc.CompareTo(x.sc);
-                    return d != 0 ? d : x.delta.CompareTo(y.delta);
-                });
-
-                foreach (var s in scored.Take(4))
-                {
-                    if (skip.Count > 0 && skip.Contains(J.Str(s.c, "id"))) continue;
-                    (string type, JsonArray lines) p;
-                    try { p = await prov.LyricByIdAsync(J.Str(s.c, "rawId")); }
-                    catch { continue; }
-                    if (p.lines == null || p.lines.Count == 0) continue;
-
-                    var t = J.Str(s.c, "title");
-                    var a = J.Str(s.c, "author");
-                    var hit = new JsonObject
-                    {
-                        ["code"] = 0,
-                        ["type"] = p.type,
-                        ["lines"] = p.lines.DeepClone(),
-                        ["source"] = prov.SourceId,
-                        ["matched"] = t + (a.Length > 0 ? " - " + a : ""),
-                        ["matchedId"] = J.Str(s.c, "id"),
-                        ["score"] = s.sc,
-                        ["durationDelta"] = s.delta < 9e9 ? s.delta : null
-                    };
-                    /* 有的候选只有一行（「纯音乐，请欣赏」之类），拿它当结果等于没歌词。
-                     * 先记下来，等所有候选都试完了还没有像样的再退回它。 */
-                    if (p.lines.Count < 3) { if (poor == null) poor = hit; continue; }
-                    return hit;
-                }
-
-                if (scored.Count > 0)
-                {
-                    var top = scored[0].c;
-                    var a = J.Str(top, "author");
-                    fallbackMsg = "已找到「" + J.Str(top, "title") + (a.Length > 0 ? " - " + a : "") + "」，但该平台未提供歌词";
+                    if (one == null) continue;
+                    /* pref 只在分数完全相同时起作用：带版权标记的一方排前面，
+                     * 保留原来"同名同分优先用它"的意图。 */
+                    var pref = prov.SourceId == "qq" ? 0 : 1;
+                    pool.Add((one.Value.c, prov.SourceId, one.Value.sc, one.Value.delta, pref));
                 }
             }
 
-            return poor ?? new JsonObject
+            if (pool.Count == 0)
+                return new JsonObject
+                {
+                    ["code"] = 0,
+                    ["lines"] = new JsonArray(),
+                    ["type"] = "",
+                    ["message"] = "没有歌手/时长都对得上的版本，已跳过以免显示错歌词"
+                };
+
+            // 分数高的在前；同分比时长更接近的；再相同按源偏好
+            pool.Sort((x, y) =>
+            {
+                int d = y.sc.CompareTo(x.sc);
+                if (d != 0) return d;
+                d = x.delta.CompareTo(y.delta);
+                return d != 0 ? d : x.pref.CompareTo(y.pref);
+            });
+
+            var bySource = new Dictionary<string, ILyricProvider>();
+            foreach (var prov in LyricProviders.All) bySource[prov.SourceId] = prov;
+
+            /* 取词上限：跳过名单之外最多试 MAX_PROBE 个。
+             * 不设上限的话，用户点「重新匹配」会把几十个同分翻唱一路试过去，
+             * 每试一个都要一次网络请求，卡好几秒还换不出结果。 */
+            const int MAX_PROBE = 12;
+            int probed = 0;
+            JsonObject poor = null;
+            /* 「搜到过但没词」按源分别记：原来只留最后一条，
+             * 多源时会互相覆盖，用户看到的提示经常是错的那个源。 */
+            var noLyricBySource = new List<string>();
+
+            foreach (var item in pool)
+            {
+                var id = J.Str(item.c, "id");
+                if (skip.Contains(id)) continue;
+                if (probed >= MAX_PROBE) break;
+                probed++;
+
+                if (!bySource.TryGetValue(item.prov, out var prov)) continue;
+                (string type, JsonArray lines) p;
+                try { p = await prov.LyricByIdAsync(J.Str(item.c, "rawId")); }
+                catch { continue; }
+
+                var t = J.Str(item.c, "title");
+                var a = J.Str(item.c, "author");
+                var who = t + (a.Length > 0 ? " - " + a : "");
+
+                if (p.lines == null || p.lines.Count == 0)
+                {
+                    var label = SourceLabel(item.prov);
+                    if (!noLyricBySource.Contains(label)) noLyricBySource.Add(label);
+                    continue;
+                }
+
+                var hit = new JsonObject
+                {
+                    ["code"] = 0,
+                    ["type"] = p.type,
+                    ["lines"] = p.lines.DeepClone(),
+                    ["source"] = item.prov,
+                    ["matched"] = who,
+                    ["matchedId"] = id,
+                    ["score"] = item.sc,
+                    ["durationDelta"] = item.delta < 9e9 ? item.delta : null
+                };
+
+                /* 有的候选只有一行（「纯音乐，请欣赏」之类），拿它当结果等于没歌词。
+                 * 先记下来，等所有候选都试完了还没有像样的再退回它。 */
+                if (p.lines.Count < 3) { if (poor == null) poor = hit; continue; }
+                return hit;
+            }
+
+            if (poor != null) return poor;
+
+            if (skip.Count > 0)
+                return new JsonObject
+                {
+                    ["code"] = 0,
+                    ["lines"] = new JsonArray(),
+                    ["type"] = "",
+                    ["message"] = "已经试过 " + skip.Count + " 个匹配结果，没有更多可换的了"
+                };
+
+            return new JsonObject
             {
                 ["code"] = 0,
                 ["lines"] = new JsonArray(),
                 ["type"] = "",
-                ["message"] = skip.Count > 0
-                    ? "已经试过 " + skip.Count + " 个匹配结果，没有更多可换的了"
-                    : (fallbackMsg.Length > 0 ? fallbackMsg : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词")
+                ["message"] = noLyricBySource.Count > 0
+                    ? ("找到了这首歌，但" + string.Join("和", noLyricBySource) + "都没提供歌词")
+                    : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词"
             };
         }
 
+        /* 给用户看的源名，别把内部 id 露出来 */
+        private static string SourceLabel(string sourceId) =>
+            sourceId == "qq" ? "正版曲库" : (sourceId == "nc" ? "云端曲库" : "该来源");
         /// <summary>三重闸门打分：歌名相似 + 歌手命中 + 时长兼容，对不上直接排除（区分原版与翻唱的关键）</summary>
         private static (JsonObject c, int sc, double delta)? ScoreOne(
             JsonObject c, List<TitleCandidate> targets, string nRaw, double dur)
@@ -1645,7 +1715,19 @@ namespace OrangeJuiceMusic.Engine.Sources
                     else if (arts.Any(x => x.Length >= 2 && tgArts.Any(y => y.Length >= 2 &&
                                  (x.Contains(y, StringComparison.Ordinal) || y.Contains(x, StringComparison.Ordinal)))))
                         artistScore = 25;
-                    if (artistScore == 0) continue;   // 歌手对不上＝翻唱/他人版本，排除
+                    /* 歌手对不上不再一律排除。
+                     * 同名歌在另一平台常由不同人上架（翻唱、重新录制、填词版），
+                     * 原来 artistScore == 0 直接 continue 会导致「这首歌的歌词所有平台都拿不到」，
+                     * 即使用户只是想有词可看。现在降级处理：
+                     *   歌手对不上 + 时长几乎完全一致（≤3s）→ 认，给 18 分并打个标记；
+                     *   歌手对不上 + 时长只是宽松兼容        → 仍排除（避免配错拍子）。
+                     * 最后这两档会排在歌手对得上的候选后面，不会抢占真正的原版。 */
+                    if (artistScore == 0)
+                    {
+                        var tight = dur > 0 && cd > 0 && Math.Abs(dur - cd) <= 3000;
+                        if (!tight) continue;
+                        artistScore = 18;
+                    }
                 }
                 else if (nameScore < 85) continue;
 
