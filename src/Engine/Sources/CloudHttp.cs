@@ -232,14 +232,14 @@ namespace OrangeJuiceMusic.Engine.Sources
                 // 网络抖动时对方会返回 200 + 空体。GET 直接重放即可；
                 // POST 的签名重放会更容易被判为空，交给上层重新签名重试。
                 bool empty = res.Status == 200 && string.IsNullOrEmpty(res.Text);
-                int maxRetry = (method == "GET" || method == null) ? 2 : 0;
+                int maxRetry = (method == "GET" || method == null) ? 3 : 0;
                 if (!empty || attempt >= maxRetry)
                 {
                     if (empty && attempt >= maxRetry)
                         res.Json = new JsonObject { ["code"] = -2, ["message"] = "响应为空", ["empty"] = true };
                     break;
                 }
-                await Task.Delay(150).ConfigureAwait(false);
+                await Task.Delay(300 * (attempt + 1)).ConfigureAwait(false);
                 req = CloneRequest(req);
             }
 

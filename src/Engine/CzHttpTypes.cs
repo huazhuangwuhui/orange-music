@@ -29,6 +29,13 @@ namespace OrangeJuiceMusic.Engine
             return int.TryParse(s, out var v) ? v : fallback;
         }
 
+        public double QDouble(string name, double fallback = 0)
+        {
+            var s = Q(name);
+            return double.TryParse(s, System.Globalization.NumberStyles.Any,
+                System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : fallback;
+        }
+
         public string BodyText => Body == null ? "" : Encoding.UTF8.GetString(Body);
 
         public JsonNode BodyJson()

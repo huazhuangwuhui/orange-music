@@ -167,17 +167,22 @@ namespace OrangeJuiceMusic.Engine
 
         private void ApiStatus(CzResponse res)
         {
+            // /api/status 是主账号（视频源）的登录态；云端音源有自己的 /api/nc/status
             var logged = false;
             JsonNode profile = null;
+            ICzStatusProvider target = null;
             foreach (var s in _sources)
+                if (s is ICzStatusProvider sp && sp.StatusKey == "bili") { target = sp; break; }
+            if (target == null)
+                foreach (var s in _sources)
+                    if (s is ICzStatusProvider sp) { target = sp; break; }
+
+            if (target != null)
             {
-                if (s is ICzStatusProvider sp)
-                {
-                    logged = sp.IsLogged();
-                    profile = sp.Profile();
-                    break;
-                }
+                logged = target.IsLogged();
+                profile = target.Profile();
             }
+
             res.SetJson(new JsonObject
             {
                 ["logged"] = logged,
@@ -290,6 +295,8 @@ namespace OrangeJuiceMusic.Engine
     /// <summary>向 /api/status 提供登录态的源可实现此接口</summary>
     internal interface ICzStatusProvider
     {
+        /// <summary>该源对应的状态键：主账号为 "bili"，云端音源为 "nc"</summary>
+        string StatusKey { get; }
         bool IsLogged();
         JsonNode Profile();
     }

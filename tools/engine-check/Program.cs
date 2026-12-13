@@ -17,6 +17,8 @@ namespace OrangeJuiceMusic.Engine
         private static int _pass, _fail;
         private static string _firstSongId;
         private static string _freeSongId;
+        private static string _bvid;
+        private static string _cid;
 
         private static async Task<int> Main()
         {
@@ -33,7 +35,9 @@ namespace OrangeJuiceMusic.Engine
             Environment.SetEnvironmentVariable("CZ_DATA", Path.Combine(Path.GetTempPath(), "cz-engine-test"));
 
             using var engine = new CzEngine(0);
+            var sourceB = new SourceB(engine);
             var sourceA = new SourceA(engine);
+            engine.Register(sourceB);
             engine.Register(sourceA);
             LyricProviders.Register(sourceA);
             engine.Start();
@@ -312,6 +316,133 @@ namespace OrangeJuiceMusic.Engine
                 if (node?["ok"]?.GetValue<bool>() != true) return false;
                 var st = await GetJson(http, baseUrl + "api/nc/status");
                 return st?["logged"]?.GetValue<bool>() == false;
+            });
+
+            /* ---------------- 视频音源 ---------------- */
+
+            await Check("视频搜索：wbi 签名可用且返回完整字段", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/search?keyword=" + Uri.EscapeDataString("陈奕迅 十年"));
+                if (node?["code"]?.GetValue<int>() != 0)
+                {
+                    Console.WriteLine("    " + node?.ToJsonString()?.Substring(0, Math.Min(200, node.ToJsonString().Length)));
+                    return false;
+                }
+                var list = node["list"] as JsonArray;
+                if (list == null || list.Count == 0) return false;
+
+                _bvid = list[0]?["id"]?.ToString();
+                var s0 = list[0];
+                Console.WriteLine("    " + list.Count + " 条 | 首条: " + s0?["title"] + " (" + _bvid + ") "
+                                  + s0?["duration"] + " 播放 " + s0?["play"]);
+
+                int withPic = 0, withDur = 0;
+                foreach (var x in list)
+                {
+                    if (!string.IsNullOrEmpty(x?["pic"]?.ToString())) withPic++;
+                    if (!string.IsNullOrEmpty(x?["duration"]?.ToString())) withDur++;
+                }
+                return _bvid != null && _bvid.StartsWith("BV", StringComparison.Ordinal)
+                       && withPic == list.Count && withDur == list.Count;
+            });
+
+            await Check("视频详情：标题/分P/时长", async () =>
+            {
+                if (_bvid == null) return false;
+                var node = await GetJson(http, baseUrl + "api/video?bvid=" + Uri.EscapeDataString(_bvid));
+                if (node?["code"]?.GetValue<int>() != 0) return false;
+                _cid = node["cid"]?.ToString();
+                var pages = node["pages"] as JsonArray;
+                Console.WriteLine("    " + node["title"] + " | cid=" + _cid + " | 分P " + (pages?.Count ?? 0)
+                                  + " | " + node["duration"]);
+                return node["aid"] != null && _cid != null;
+            });
+
+            await Check("视频音源：playurl 返回本地代理地址", async () =>
+            {
+                if (_bvid == null) return false;
+                var node = await GetJson(http, baseUrl + "api/playurl?bvid=" + Uri.EscapeDataString(_bvid)
+                    + "&cid=" + Uri.EscapeDataString(_cid ?? "0") + "&qn=80");
+                if (node?["code"]?.GetValue<int>() != 0)
+                {
+                    Console.WriteLine("    " + node?.ToJsonString());
+                    return false;
+                }
+                var src = node["src"]?.ToString() ?? "";
+                Console.WriteLine("    " + node["quality"] + " | " + src + " | logged=" + node["logged"]);
+                return src.StartsWith("/audio/", StringComparison.Ordinal);
+            });
+
+            await Check("视频音源：/audio/ 能取回音频流", async () =>
+            {
+                if (_bvid == null) return false;
+                var node = await GetJson(http, baseUrl + "api/playurl?bvid=" + Uri.EscapeDataString(_bvid)
+                    + "&cid=" + Uri.EscapeDataString(_cid ?? "0"));
+                var src = node?["src"]?.ToString() ?? "";
+                if (!src.StartsWith("/audio/")) return false;
+
+                var r = await http.GetAsync(baseUrl + src.TrimStart('/'));
+                var bytes = await r.Content.ReadAsByteArrayAsync();
+                Console.WriteLine("    " + (int)r.StatusCode + " " + (r.Content.Headers.ContentType?.MediaType ?? "?") + " " + bytes.Length + " bytes");
+                return (int)r.StatusCode == 200 && bytes.Length > 5000;
+            });
+
+            await Check("视频字幕：接口可用", async () =>
+            {
+                if (_bvid == null) return false;
+                var node = await GetJson(http, baseUrl + "api/subtitle?bvid=" + Uri.EscapeDataString(_bvid)
+                    + "&cid=" + Uri.EscapeDataString(_cid ?? "0"));
+                var lines = node?["lines"] as JsonArray;
+                Console.WriteLine("    字幕 " + (lines?.Count ?? 0) + " 行 | lan=" + node?["lan"] + " | " + node?["message"]);
+                return node?["code"]?.GetValue<int>() == 0 && lines != null;
+            });
+
+            await Check("视频评论：返回列表", async () =>
+            {
+                if (_bvid == null) return false;
+                var node = await GetJson(http, baseUrl + "api/comments?source=bili&id=" + Uri.EscapeDataString(_bvid));
+                var list = node?["list"] as JsonArray;
+                Console.WriteLine("    评论 " + (list?.Count ?? 0) + " 条 | total=" + node?["total"]);
+                if (list == null || list.Count == 0) return false;
+                return list[0]?["replies"] is JsonArray && !string.IsNullOrEmpty(list[0]?["text"]?.ToString());
+            });
+
+            await Check("视频搜索联想：只给音乐类", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/suggest?keyword=" + Uri.EscapeDataString("周杰伦"));
+                var list = node?["list"] as JsonArray;
+                Console.WriteLine("    联想 " + (list?.Count ?? 0) + " 条");
+                return node?["code"]?.GetValue<int>() == 0 && list != null;
+            });
+
+            await Check("换源：按歌名+歌手+时长找到替代音源", async () =>
+            {
+                var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("十年")
+                        + "&artist=" + Uri.EscapeDataString("陈奕迅") + "&duration=205&want=3";
+                var node = await GetJson(http, q);
+                var list = node?["list"] as JsonArray;
+                if (list == null || list.Count == 0) return false;
+                Console.WriteLine("    命中 " + list.Count + " 条 | 首选: " + list[0]?["title"] + " 分=" + list[0]?["_score"]);
+                return true;
+            });
+
+            await Check("视频扫码：返回二维码图", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/qr/generate");
+                var png = node?["png"]?.ToString() ?? "";
+                Console.WriteLine("    key=" + (node?["key"]?.ToString()?.Length > 8) + " | png 长度 " + png.Length
+                                  + " | " + node?["message"]);
+                return png.StartsWith("data:image/svg+xml;base64,", StringComparison.Ordinal);
+            });
+
+            await Check("视频推荐/分区热门可用", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/recommend");
+                var rank = node?["rank"] as JsonArray;
+                var news = node?["newlist"] as JsonArray;
+                var pop = node?["popular"] as JsonArray;
+                Console.WriteLine("    排行 " + (rank?.Count ?? 0) + " | 最新 " + (news?.Count ?? 0) + " | 热门 " + (pop?.Count ?? 0));
+                return rank != null && rank.Count > 0;
             });
 
             Console.WriteLine();

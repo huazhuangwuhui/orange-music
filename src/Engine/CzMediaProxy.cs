@@ -19,7 +19,9 @@ namespace OrangeJuiceMusic.Engine
             AllowAutoRedirect = true,
             AutomaticDecompression = DecompressionMethods.None,
             ConnectTimeout = TimeSpan.FromSeconds(10),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            // 系统代理在长连接大文件上会中途断流（表现为播放卡住 / 502），直连更稳
+            UseProxy = false
         })
         { Timeout = Timeout.InfiniteTimeSpan };
 

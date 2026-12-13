@@ -41,6 +41,8 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         public string SourceId => "nc";
 
+        public string StatusKey => "nc";
+
         public SourceA(CzEngine engine)
         {
             _engine = engine;
@@ -370,7 +372,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 搜索 ================= */
 
-        private async Task<JsonNode> WeapiPostAsync(string endpoint, JsonObject data, int retry = 2)
+        private async Task<JsonNode> WeapiPostAsync(string endpoint, JsonObject data, int retry = 3)
         {
             data ??= new JsonObject();
             var csrf = _http.GetCookie("__csrf") ?? "";
@@ -388,7 +390,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 var code = J.Num(result, "code", 0);
                 if (empty || code == -2)
                 {
-                    if (attempt < retry) await Task.Delay(180 * (attempt + 1));
+                    if (attempt < retry) await Task.Delay(300 * (attempt + 1));
                     continue;
                 }
                 // 405 是频控，退避重试
@@ -453,6 +455,9 @@ namespace OrangeJuiceMusic.Engine.Sources
             double durMs = J.Dbl(s, "duration");
             if (durMs <= 0) durMs = J.Dbl(s, "dt");
 
+            var playCount = J.Num(s, "popularity");
+            if (playCount <= 0) playCount = J.Num(s, "pop");
+
             var o = new JsonObject
             {
                 ["id"] = "nc-" + J.Str(s, "id"),
@@ -464,7 +469,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 ["pic"] = pic,
                 ["duration"] = Sec(durMs),
                 ["durationMs"] = (long)durMs,
-                ["play"] = J.Num(s, "popularity"),
+                ["play"] = playCount,
                 ["desc"] = ""
             };
             var fee = J.At(s, "fee");
@@ -475,13 +480,31 @@ namespace OrangeJuiceMusic.Engine.Sources
         private async Task<JsonNode> SearchAsync(string keyword, int page)
         {
             page = page < 1 ? 1 : page;
-            var d = await WeapiPostAsync("/weapi/search/get", new JsonObject
+            var offset = (page - 1) * 30;
+
+            // 用云搜索：它是唯一「一次请求就带 al.picUrl」的搜索接口。
+            // 老接口 /weapi/search/get 只给 album.picId，封面必须再打一次 song/detail，
+            // 而本机网络对 POST 有偶发 200 空响应，那一次失败就表现为「整页搜索结果全没封面」。
+            var d = await WeapiPostAsync("/weapi/cloudsearch/pc", new JsonObject
             {
                 ["s"] = keyword ?? "",
                 ["type"] = 1,
-                ["offset"] = (page - 1) * 30,
-                ["limit"] = 30
+                ["offset"] = offset,
+                ["limit"] = 30,
+                ["total"] = true
             });
+
+            // 云搜索偶发失败时退回老接口（结果集一致，只是没有封面）
+            if (J.At(d, "result") == null)
+            {
+                d = await WeapiPostAsync("/weapi/search/get", new JsonObject
+                {
+                    ["s"] = keyword ?? "",
+                    ["type"] = 1,
+                    ["offset"] = offset,
+                    ["limit"] = 30
+                });
+            }
 
             var code = J.Num(d, "code", -1);
             if (code != 0 && code != 200)
@@ -498,51 +521,56 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var songs = rawSongs.Select(MapSong).Where(x => x != null).ToList();
 
-            // 搜索结果不再直接给封面，批量补一次
-            if (rawSongs.Count > 0)
+            // 云搜索正常都会带封面；只有退回老接口或个别缺失时才补，别白打一次请求
+            var missing = new List<(int index, long id)>();
+            for (int i = 0; i < songs.Count && i < rawSongs.Count; i++)
+                if (string.IsNullOrEmpty(J.Str(songs[i], "pic")))
+                    missing.Add((i, J.Num(rawSongs[i], "id")));
+
+            if (missing.Count > 0)
             {
-                try
+                var ids = missing.Select(x => x.id).Where(x => x > 0).ToList();
+                if (ids.Count > 0)
                 {
-                    var ids = rawSongs.Select(s => J.Num(s, "id")).Where(x => x > 0).ToList();
-                    if (ids.Count > 0)
+                    var cJson = "[" + string.Join(",", ids.Select(i => "{\"id\":" + i + "}")) + "]";
+                    var idsJson = "[" + string.Join(",", ids) + "]";
+                    var det = await WeapiPostAsync("/weapi/v3/song/detail", new JsonObject
                     {
-                        var cJson = "[" + string.Join(",", ids.Select(i => "{\"id\":" + i + "}")) + "]";
-                        var idsJson = "[" + string.Join(",", ids) + "]";
-                        var det = await WeapiPostAsync("/weapi/v3/song/detail", new JsonObject
-                        {
-                            ["c"] = cJson,
-                            ["ids"] = idsJson
-                        });
+                        ["c"] = cJson,
+                        ["ids"] = idsJson
+                    });
 
-                        var byId = new Dictionary<long, string>();
-                        if (J.At(det, "songs") is JsonArray detSongs)
-                            foreach (var ds in detSongs)
-                            {
-                                var u = Https(J.Str(ds, "al.picUrl"));
-                                if (!string.IsNullOrEmpty(u)) byId[J.Num(ds, "id")] = u;
-                            }
-
-                        for (int i = 0; i < songs.Count && i < rawSongs.Count; i++)
+                    var byId = new Dictionary<long, string>();
+                    if (J.At(det, "songs") is JsonArray detSongs)
+                        foreach (var ds in detSongs)
                         {
-                            if (string.IsNullOrEmpty(J.Str(songs[i], "pic"))
-                                && byId.TryGetValue(J.Num(rawSongs[i], "id"), out var u2))
-                                songs[i]["pic"] = u2;
+                            var u = Https(J.Str(ds, "al.picUrl"));
+                            if (!string.IsNullOrEmpty(u)) byId[J.Num(ds, "id")] = u;
                         }
-                    }
+
+                    foreach (var (index, id) in missing)
+                        if (byId.TryGetValue(id, out var u2)) songs[index]["pic"] = u2;
+
+                    if (byId.Count == 0)
+                        CzLog.Error("warn", "nc", "搜索补封面失败", "缺 " + ids.Count + " 首，detail 无封面");
                 }
-                catch { }
             }
 
             var list = new JsonArray();
             foreach (var s in songs) list.Add(s);
+
+            var count = J.Num(d, "result.songCount");
+            var hasMore = J.At(d, "result.hasMore") != null
+                ? J.Str(d, "result.hasMore") == "true"
+                : count > offset + songs.Count;
 
             return new JsonObject
             {
                 ["code"] = 0,
                 ["list"] = list,
                 ["page"] = page,
-                ["more"] = J.At(d, "result.hasMore") != null && J.Str(d, "result.hasMore") == "true",
-                ["count"] = J.Num(d, "result.songCount")
+                ["more"] = hasMore,
+                ["count"] = count
             };
         }
 
