@@ -35,7 +35,16 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
+# ===== 安卓 =====
+# 前端资源由 android/sync-web.sh 从 engine/src 同步而来，不进版本库（避免两份界面分叉）
+android/Assets/www/
+android/bin/
+android/obj/
+*.apk
+*.aab
+
 # ===== 图标设计中间产物 =====
 *.png
 !src/Assets/*.png
+!android/Resources/mipmap-*/appicon*.png
 build/_ico256.png
