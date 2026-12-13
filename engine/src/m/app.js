@@ -8,7 +8,7 @@ const audio = $('#audio');
 
 /* ---------- 常量与工具 ---------- */
 const COVER_PH = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
-  "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><rect width='240' height='240' fill='#2a211b'/><circle cx='120' cy='120' r='44' fill='none' stroke='#7a6353' stroke-width='8'/><circle cx='120' cy='120' r='9' fill='#7a6353'/><text x='120' y='135' font-size='60' text-anchor='middle'>🍊</text></svg>");
+  "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#ffc061'/><stop offset='.5' stop-color='#ff8a3d'/><stop offset='1' stop-color='#f4681c'/></linearGradient></defs><rect width='240' height='240' fill='#2a211b'/><circle cx='120' cy='126' r='66' fill='url(#g)'/><ellipse cx='96' cy='98' rx='20' ry='12' fill='#fff' opacity='.3' transform='rotate(-34 96 98)'/><path d='M121 62c6-26 32-38 55-32-3 26-26 46-55 41z' fill='#4fb763'/></svg>");
 document.addEventListener('error', e => {
   const el = e.target;
   if (el && el.tagName === 'IMG' && el.src !== COVER_PH) {
@@ -66,6 +66,14 @@ let searchResults = [], searchKeyword = '', searchReq = 0;
 let lyricReq = 0, playReq = 0;
 let playerOpen = false, seekDragging = false;
 let backStack = [];
+// 偏好设置：主题 + 推荐音源（对齐 PC 端 library.settings）
+library.settings = Object.assign({ theme: 'dark', radioSource: ['bili', 'nc', 'qq'] }, library.settings || {});
+if (!Array.isArray(library.settings.radioSource) || !library.settings.radioSource.length) library.settings.radioSource = ['bili', 'nc', 'qq'];
+const LOGIN_SOURCES = [
+  { k: 'nc',   name: '网易云', statusApi: '/api/nc/status' },
+  { k: 'qq',   name: 'QQ音乐', statusApi: '/api/qq/status' },
+  { k: 'bili', name: 'B站',    statusApi: '/api/status' }
+];
 
 const MODE_ICON = ['repeat', 'repeat1', 'shuffle'];
 
@@ -87,24 +95,56 @@ function addHistory(song) {
 }
 
 /* ============ 发现页 ============ */
-async function loadRank(src) {
+let rankAll = [];          // 榜单全量数据
+let rankOffset = 0;        // 换一批偏移
+let rankLimit = 20;        // 当前展示条数（加载更多递增）
+let recBatch = 0;          // 推荐换一批轮转计数
+async function loadRank(src, keepOffset) {
   rankSrc = src;
+  if (!keepOffset) { rankOffset = 0; rankLimit = 20; }
   const el = $('#rankList');
   el.innerHTML = '<div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div>';
   let list = [];
   try {
-    if (src === 'qq') { const r = await api('/api/qq/toplist?id=26&n=20'); list = (r && (r.list || r.songs)) || []; }
+    if (src === 'qq') { const r = await api('/api/qq/toplist?id=26&n=100'); list = (r && (r.list || r.songs)) || []; }
     else if (src === 'nc') { const r = await api('/api/nc/toplist?id=3778678'); list = (r && (r.list || r.songs)) || []; }
-    else { const r = await api('/api/recommend'); list = (r && (r.popular || r.list || r.rank)) || []; }
+    else {
+      const r = await api('/api/recommend');
+      // 合并 popular + rank + newlist 并去重，凑出更长的榜单供换一批/加载更多
+      const seen = new Set();
+      list = [];
+      for (const key of ['popular', 'rank', 'newlist']) {
+        const arr = (r && r[key]) || [];
+        for (const s of arr) { if (!seen.has(s.id)) { seen.add(s.id); list.push(s); } }
+      }
+    }
   } catch (e) {}
   if (rankSrc !== src) return;
-  rankCache = list;
-  renderRank(list);
+  rankAll = list;
+  applyRankOffset();
+}
+// 换一批：在全量榜单里换个起点截取，形成新的一批
+function applyRankOffset() {
+  if (!rankAll.length) { $('#rankList').innerHTML = '<div class="empty">暂时没有内容，稍后重试</div>'; $('#rankMore').style.display = 'none'; return; }
+  const span = Math.min(rankLimit, rankAll.length);
+  const maxStart = Math.max(0, rankAll.length - span);
+  if (rankOffset > maxStart) rankOffset = 0;
+  rankCache = rankAll.slice(rankOffset, rankOffset + span);
+  renderRank(rankCache);
+  $('#rankMore').style.display = (rankOffset + span < rankAll.length) ? '' : 'none';
 }
 function renderRank(list) {
   const el = $('#rankList');
   if (!list.length) { el.innerHTML = '<div class="empty">暂时没有内容，稍后重试</div>'; return; }
-  el.innerHTML = list.slice(0, 15).map((s, i) => rankRow(s, i)).join('');
+  el.innerHTML = list.map((s, i) => rankRow(s, i)).join('');
+}
+function rankNextBatch() {
+  if (rankAll.length <= rankLimit) { toast('已经是全部内容了'); return; }
+  const span = Math.min(rankLimit, rankAll.length);
+  rankOffset = (rankOffset + span) % Math.max(1, rankAll.length - span + 1);
+  if (rankOffset === 0) rankOffset = Math.min(span, Math.max(0, rankAll.length - span));
+  applyRankOffset();
+  toast('换了一批');
 }
 function rankRow(s, i) {
   const liked = isLiked(s.id);
@@ -116,17 +156,37 @@ function rankRow(s, i) {
 }
 
 async function loadRec(force) {
-  try {
-    // 复用桌面端的每日推荐缓存：它会读 library 里的行为统计，前端无需重算
-    const r = await api('/api/library');
-    if (r && r.dailyRec && r.dailyRec.list && r.dailyRec.list.length) {
-      recCache = r.dailyRec.list;
-      renderRec(recCache); return;
+  const picked = (library.settings.radioSource && library.settings.radioSource.length) ? library.settings.radioSource : ['bili', 'nc', 'qq'];
+  recBatch = (force ? recBatch + 1 : recBatch);
+  const merged = [];
+  const seen = new Set();
+  // 按用户勾选的推荐音源取歌；多源时轮转起点，让"换一批"真的换到不同内容
+  for (const src of picked) {
+    let list = [];
+    try {
+      if (src === 'nc') { const r = await api('/api/nc/recommend'); list = (r && (r.list || r.songs)) || []; }
+      else if (src === 'qq') { const r = await api('/api/qq/toplist?id=26&n=60'); list = (r && (r.list || r.songs)) || []; }
+      else {
+        const r = await api('/api/recommend');
+        const seenB = new Set(); list = [];
+        for (const key of ['popular', 'rank', 'newlist']) for (const s of ((r && r[key]) || [])) {
+          if (!seenB.has(s.id)) { seenB.add(s.id); list.push(s); }
+        }
+      }
+    } catch (e) {}
+    if (list.length) {
+      const off = (recBatch * 6) % list.length;
+      const rotated = list.slice(off).concat(list.slice(0, off));
+      for (const s of rotated) { if (!seen.has(s.id)) { seen.add(s.id); merged.push(s); } }
     }
-  } catch (e) {}
-  // 没有现成推荐就用热门榜单填充第一屏
-  const r = await api('/api/recommend');
-  recCache = (r && (r.popular || r.list || r.rank)) || [];
+  }
+  if (!merged.length) {
+    // 兜底：所有源都失败时用每日推荐缓存
+    try {
+      const r = await api('/api/library');
+      if (r && r.dailyRec && r.dailyRec.list) recCache = r.dailyRec.list;
+    } catch (e) {}
+  } else recCache = merged;
   renderRec(recCache);
 }
 function renderRec(list) {
@@ -396,49 +456,195 @@ function closeQueue() { $('#queueMask').classList.remove('open'); $('#queueSheet
 
 /* ============ 登录 ============ */
 function openLogin() { $('#loginMask').classList.add('open'); $('#loginSheet').classList.add('open'); loadLogin('nc'); }
-function closeLogin() { $('#loginMask').classList.remove('open'); $('#loginSheet').classList.remove('open'); }
+function closeLogin() { clearInterval(qrTimer); $('#loginMask').classList.remove('open'); $('#loginSheet').classList.remove('open'); syncLogin(); }
 let qrTimer = null;
+let curLoginSrc = 'nc';
 async function loadLogin(src) {
   clearInterval(qrTimer);
+  curLoginSrc = src;
   const body = $('#loginBody');
+  renderLoginStatus();
   body.innerHTML = '<div class="qr-box"><img src="' + COVER_PH + '" alt=""><div class="qr-tip">正在生成二维码…</div></div>';
   const prefix = src === 'nc' ? '/api/nc' : src === 'qq' ? '/api/qq' : '/api';
   const r = await api(prefix + '/qr/generate');
   // 引擎直接返回 png（dataUrl）和 key，无需前端再画二维码
   const png = (r && r.png) || '';
   const key = (r && (r.key || r.unikey || r.qrKey)) || '';
-  if (!png) { body.innerHTML = '<div class="empty">' + esc((r && r.message) || '二维码生成失败，请稍后重试') + '</div>'; return; }
-  body.innerHTML = '<div class="qr-box"><img src="' + esc(png) + '" alt="扫码登录"><div class="qr-tip" id="qrTip">用手机扫一扫 · 登录后自动关闭</div></div>';
+  if (!png) { body.innerHTML = '<div class="empty">' + esc((r && r.message) || '二维码生成失败，请稍后重试') + '</div>' + altLoginHtml(src); bindAltLogin(src); return; }
+  body.innerHTML = '<div class="qr-box"><img src="' + esc(png) + '" alt="扫码登录"><div class="qr-tip" id="qrTip">用手机扫一扫 · 登录后自动关闭</div></div>' + altLoginHtml(src);
+  bindAltLogin(src);
   let n = 0;
   qrTimer = setInterval(async () => {
-    if (++n > 90) { clearInterval(qrTimer); body.innerHTML = '<div class="empty">二维码已过期，请重新打开登录</div>'; return; }
+    if (++n > 90) { clearInterval(qrTimer); const tip = $('#qrTip'); if (tip) tip.textContent = '二维码已过期，请重新打开登录'; return; }
     const p = await api(prefix + '/qr/poll?key=' + encodeURIComponent(key));
     const tip = $('#qrTip');
     if (tip && p && p.message && p.status !== 'ok') tip.textContent = p.message;
     if (p && (p.status === 'ok' || p.logged === true || p.success === true)) {
       clearInterval(qrTimer);
       body.innerHTML = '<div class="login-done">登录成功 ✓</div>';
-      setTimeout(() => { closeLogin(); syncLogin(); }, 900);
-    } else if (p && (p.status === 'expired' || p.status === 'risk')) {
+      syncLogin();
+      setTimeout(() => { closeLogin(); }, 900);
+    } else if (p && p.status === 'risk') {
+      // 8821 风控：扫码被账号级拦截，停轮询，摊开兜底入口（对齐 PC 端）
       clearInterval(qrTimer);
-      body.innerHTML = '<div class="empty">' + esc(p.message || '二维码已失效') + '</div>';
+      if (tip) tip.textContent = p.message || '扫码被风控拦截';
+      showAltLogin(src, p.message);
+    } else if (p && (p.status === 'error')) {
+      // 扫码已确认但换凭证失败：摊开 Cookie 兜底
+      clearInterval(qrTimer);
+      if (tip) tip.textContent = p.message || '凭证换取失败';
+      showAltLogin(src, p.message);
+    } else if (p && p.status === 'expired') {
+      clearInterval(qrTimer);
+      if (tip) tip.textContent = '二维码已过期，请重新打开登录';
     }
   }, 2000);
 }
+// 风控/失败时的兜底区：网易云额外给「浏览器登录」，两家都可粘贴 Cookie
+function altLoginHtml(src) {
+  const isBili = src === 'bili';
+  let h = '<div class="qr-alt"><div class="qr-alt-title">扫码不便？试试下面的方式</div>';
+  if (src === 'nc') h += '<button class="alt-btn" id="altBrowser">在浏览器登录网易云</button>';
+  if (!isBili) {
+    h += '<div class="alt-paste"><div class="alt-hint" id="altHint">' +
+      (src === 'qq'
+        ? '浏览器打开 y.qq.com 登录 → F12 → Network → 复制整段 Cookie（含 qm_keyst=）'
+        : '浏览器登录 music.163.com → F12 → Network → 复制整段 Cookie（含 MUSIC_U=）') +
+      '</div><textarea id="altCookie" placeholder="粘贴浏览器 Cookie…"></textarea><button class="alt-save" id="altSave">使用 Cookie 登录</button></div>';
+  }
+  h += '</div>';
+  return h;
+}
+function bindAltLogin(src) {
+  const browser = $('#altBrowser');
+  if (browser) browser.onclick = () => ncBrowserLogin();
+  const save = $('#altSave');
+  if (save) save.onclick = () => importCookie(src);
+}
+function showAltLogin(src, msg) {
+  const body = $('#loginBody');
+  const hint = $('#altHint');
+  if (hint && msg) hint.textContent = msg + ' · ' + hint.textContent;
+  const alt = body.querySelector('.qr-alt');
+  if (alt) return; // 兜底区已在，直接露出提示即可
+  body.insertAdjacentHTML('beforeend', altLoginHtml(src));
+  bindAltLogin(src);
+}
+async function loginDone(name) {
+  clearInterval(qrTimer);
+  const body = $('#loginBody');
+  body.innerHTML = '<div class="login-done">登录成功 ✓</div>';
+  await syncLogin();
+  toast('登录成功' + (name ? '：' + name : ''));
+  setTimeout(() => closeLogin(), 800);
+}
+async function ncBrowserLogin() {
+  const body = $('#loginBody');
+  body.innerHTML = '<div class="qr-box"><div class="qr-tip">已打开登录窗口，完成后窗口会自动关闭…</div></div>';
+  let r = null;
+  try { r = await api('/api/nc/browser-login'); } catch (e) { r = null; }
+  const s = await api('/api/nc/status').catch(() => null);
+  if ((r && (r.ok || r.logged)) || (s && s.logged)) {
+    loginDone((r && r.profile && r.profile.name) || (s && s.profile && s.profile.name));
+  } else {
+    body.innerHTML = '<div class="empty">' + esc((r && r.message) || '未获取到登录凭证，请用 Cookie 登录') + '</div>' + altLoginHtml('nc');
+    bindAltLogin('nc');
+  }
+}
+async function importCookie(src) {
+  const ta = $('#altCookie');
+  const raw = (ta && ta.value || '').trim();
+  if (!raw) { toast('请先粘贴 Cookie'); return; }
+  const save = $('#altSave'); if (save) { save.disabled = true; save.textContent = '校验中…'; }
+  const ep = src === 'qq' ? '/api/qq/import-cookie' : '/api/nc/import-cookie';
+  let r = null;
+  try { r = await api(ep + '?cookie=' + encodeURIComponent(raw)); } catch (e) { r = null; }
+  if (save) { save.disabled = false; save.textContent = '使用 Cookie 登录'; }
+  if (r && r.ok) {
+    loginDone((r.profile && (r.profile.name || r.profile.nickname)) || src);
+  } else {
+    toast((r && r.message) || 'Cookie 无效');
+  }
+}
+let loginStates = { nc: false, qq: false, bili: false };
 async function syncLogin() {
-  try {
-    const r = await api('/api/nc/status');
-    if (r && r.logged) {
-      const p = r.profile || {};
-      $('#profileName').textContent = p.nickname || p.name || '已登录';
-      $('#profileTip').textContent = '网易云账号已连接';
-      $('#btnLogin').textContent = '已登录';
-      return;
-    }
-  } catch (e) {}
-  $('#profileName').textContent = '未登录';
-  $('#profileTip').textContent = '登录可同步歌单';
-  $('#btnLogin').textContent = '登录';
+  // 并发查询三源登录态，避免"登录成功后重开还是二维码"的错觉
+  const results = await Promise.all(LOGIN_SOURCES.map(s => api(s.statusApi).catch(() => null)));
+  LOGIN_SOURCES.forEach((s, i) => {
+    const r = results[i];
+    loginStates[s.k] = !!(r && (r.logged === true || r.profile || r.name));
+  });
+  renderLoginStatus();
+  const onCount = Object.values(loginStates).filter(Boolean).length;
+  const firstOn = LOGIN_SOURCES.find(s => loginStates[s.k]);
+  if (firstOn) {
+    const r = results[LOGIN_SOURCES.indexOf(firstOn)];
+    const p = (r && (r.profile || r.user)) || {};
+    $('#profileName').textContent = p.nickname || p.name || (firstOn.name + '已登录');
+    $('#profileTip').textContent = onCount > 1 ? ('已连接 ' + onCount + ' 个平台账号') : (firstOn.name + '账号已连接');
+    $('#btnLogin').textContent = '已登录';
+  } else {
+    $('#profileName').textContent = '未登录';
+    $('#profileTip').textContent = '登录可同步歌单';
+    $('#btnLogin').textContent = '登录';
+  }
+}
+function renderLoginStatus() {
+  const el = $('#loginStatus');
+  if (!el) return;
+  el.innerHTML = LOGIN_SOURCES.map(s =>
+    '<span class="login-state' + (loginStates[s.k] ? ' on' : '') + '"><i class="dot"></i>' + s.name + (loginStates[s.k] ? ' 已登录' : ' 未登录') + '</span>'
+  ).join('');
+}
+
+/* ============ 偏好设置 ============ */
+const SRC_LABEL = { bili: 'B站', nc: '网易云', qq: 'QQ音乐' };
+function applyTheme() {
+  const th = library.settings.theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = th;
+  const v = $('#themeVal'); if (v) v.textContent = th === 'light' ? '浅色' : '深色';
+  saveLibrary();
+}
+function toggleTheme() {
+  library.settings.theme = library.settings.theme === 'light' ? 'dark' : 'light';
+  applyTheme();
+  toast('已切换到' + (library.settings.theme === 'light' ? '浅色' : '深色') + '主题');
+}
+function showSourceSetting() {
+  // 轻量轮转：点一次在 [三源, 仅B站, 仅网易云, 仅QQ音乐] 间循环，够用且直观
+  const picked = library.settings.radioSource;
+  const presets = [
+    { list: ['bili', 'nc', 'qq'], label: '三源' },
+    { list: ['bili'], label: '仅B站' },
+    { list: ['nc'], label: '仅网易云' },
+    { list: ['qq'], label: '仅QQ音乐' }
+  ];
+  let idx = presets.findIndex(p => p.list.slice().sort().join() === picked.slice().sort().join());
+  idx = (idx + 1) % presets.length;
+  library.settings.radioSource = presets[idx].list.slice();
+  saveLibrary();
+  const v = $('#sourceVal'); if (v) v.textContent = presets[idx].label;
+  toast('推荐音源：' + presets[idx].label);
+  loadRec(true); // 立即按新音源刷新推荐
+}
+async function checkUpdate() {
+  const v = $('#updateVal');
+  if (v) { v.textContent = '检查中…'; }
+  let r = null;
+  try { r = await api('/api/update/check?repo=' + encodeURIComponent('huazhuangwuhui/orange-music')); } catch (e) { r = null; }
+  if (r && r.ok && r.tag) {
+    const local = (await api('/api/version').catch(() => null)) || {};
+    const localTag = String(local.version || '').replace(/^v/i, '');
+    const remoteTag = String(r.tag).replace(/^v/i, '');
+    const hasNew = localTag && remoteTag && localTag !== remoteTag;
+    if (v) v.textContent = hasNew ? ('有新版本 ' + r.tag) : '已是最新';
+    toast(hasNew ? ('发现新版本 ' + r.tag) : '已是最新版本');
+    // 有更新时把下载页地址挂到版本行，方便用户跳转
+    if (hasNew && r.page) window.open && window.open(r.page, '_blank');
+  } else {
+    if (v) v.textContent = '检查失败';
+    toast((r && r.message) || '检查更新失败，请稍后重试');
+  }
 }
 
 /* ============ 页面导航 ============ */
@@ -500,6 +706,8 @@ function bind() {
     $$('#rankTabs button').forEach(x => x.classList.remove('active')); b.classList.add('active');
     loadRank(b.dataset.src);
   });
+  $('#rankRefresh').onclick = rankNextBatch;
+  $('#rankMoreBtn').onclick = () => { rankLimit += 20; applyRankOffset(); };
   // 推荐换一批
   $('#recRefresh').onclick = () => { toast('已刷新推荐'); loadRec(true); };
   // 快捷入口
@@ -550,6 +758,10 @@ function bind() {
   $$('#loginTabs button').forEach(b => b.onclick = () => {
     $$('#loginTabs button').forEach(x => x.classList.remove('active')); b.classList.add('active'); loadLogin(b.dataset.src);
   });
+  // 偏好设置：换肤 / 推荐音源 / 检查更新
+  $('#settingTheme').onclick = toggleTheme;
+  $('#settingSource').onclick = showSourceSetting;
+  $('#settingUpdate').onclick = checkUpdate;
   // 播放列表点击（事件委托到页面容器）
   $('#pages').addEventListener('click', e => {
     const likeBtn = e.target.closest('[data-like]');
@@ -599,10 +811,16 @@ function restore() {
 async function boot() {
   bind();
   restore();
-  // 缓存推荐/榜单供点击播放用
-  const r = await api('/api/recommend');
-  recCache = (r && (r.popular || r.list || r.rank)) || [];
-  renderRec(recCache);
+  applyTheme();
+  // 设置项初始值
+  const sv = $('#sourceVal');
+  if (sv) {
+    const p = library.settings.radioSource.slice().sort().join();
+    sv.textContent = p === ['bili','nc','qq'].sort().join() ? '三源'
+      : (library.settings.radioSource.length === 1 ? (SRC_LABEL[library.settings.radioSource[0]] || '自定义') : '自定义');
+  }
+  // 缓存推荐/榜单供点击播放用（推荐按用户设置的音源取）
+  await loadRec(false);
   await loadRank('bili');
   syncLogin();
   api('/api/version').then(v => { if (v && v.version) $('#versionTip').textContent = '橙汁音乐 · 安卓版 ' + v.version; }).catch(() => {});

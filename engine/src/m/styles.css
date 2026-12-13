@@ -20,6 +20,20 @@
   --mini-h: 60px;
   --safe-b: env(safe-area-inset-bottom, 0px);
 }
+/* 浅色主题：换肤时覆盖深色变量 */
+html[data-theme="light"] {
+  --bg: #f6f1ec;
+  --bg-2: #efe7df;
+  --card: #ffffff;
+  --card-2: #f5ede5;
+  --line: rgba(80, 50, 25, .1);
+  --txt: #2a1d13;
+  --txt-2: #7d6a5a;
+  --txt-3: #a89584;
+  --accent: #f4701c;
+  --accent-2: #e85f0a;
+  --accent-soft: rgba(244, 112, 28, .13);
+}
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
@@ -48,7 +62,7 @@ button { border: 0; background: none; cursor: pointer; padding: 0; }
 /* ============ 头部 ============ */
 .home-head { padding: calc(env(safe-area-inset-top, 0px) + 16px) 20px 10px; display: flex; align-items: center; justify-content: space-between; flex: none; }
 .brand { display: flex; align-items: center; gap: 11px; }
-.brand-mark { font-size: 30px; line-height: 1; filter: drop-shadow(0 2px 6px rgba(255,138,61,.35)); }
+.brand-mark { width: 38px; height: 38px; line-height: 1; flex: none; filter: drop-shadow(0 2px 6px rgba(255,138,61,.35)); display: block; }
 .brand-name { font-size: 19px; font-weight: 700; letter-spacing: .5px; }
 .brand-sub { font-size: 11px; color: var(--txt-3); margin-top: 2px; }
 .head-avatar { width: 36px; height: 36px; border-radius: 50%; background: var(--card-2); color: var(--txt-2); display: grid; place-items: center; }
@@ -120,6 +134,12 @@ button { border: 0; background: none; cursor: pointer; padding: 0; }
 .rank-like .ico { width: 18px; height: 18px; }
 .rank-like.liked { color: var(--danger); }
 .rank-like.liked .ico { fill: currentColor; }
+/* 榜单吸顶：滚动时源切换栏固定在滚动容器顶部 */
+.rank-sticky { position: -webkit-sticky; position: sticky; top: 0; z-index: 6; background: var(--bg); padding: 4px 20px 10px; margin: 0 -0px; }
+.rank-sticky .src-tabs { width: max-content; }
+.rank-more { padding: 14px 20px 4px; text-align: center; }
+.rank-more button { padding: 9px 28px; border-radius: 18px; border: 1px solid var(--line); background: var(--card); color: var(--txt-2); font-size: 12px; }
+.rank-more button:active { background: var(--card-2); color: var(--accent); }
 
 /* ============ 搜索页 ============ */
 .search-box { flex: 1; height: 40px; border-radius: 20px; background: var(--card); border: 1px solid var(--line); display: flex; align-items: center; gap: 8px; padding: 0 12px; }
@@ -172,6 +192,10 @@ button { border: 0; background: none; cursor: pointer; padding: 0; }
 .mine-menu button:active { background: var(--card-2); }
 .mine-menu .ico { width: 19px; height: 19px; color: var(--txt-2); }
 .mine-menu .arrow { margin-left: auto; color: var(--txt-3); font-size: 20px; }
+.setting-title { font-size: 12px; color: var(--txt-3); padding: 4px 20px 8px; }
+.setting-menu .set-label { flex: 1; }
+.setting-menu .set-val { font-size: 12px; color: var(--txt-2); max-width: 44%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setting-menu .arrow { margin-left: 4px; }
 .version-tip { text-align: center; color: var(--txt-3); font-size: 11px; margin-top: 22px; }
 
 /* ============ 迷你播放条 ============ */
@@ -263,13 +287,30 @@ button { border: 0; background: none; cursor: pointer; padding: 0; }
 .qr-box img { width: 180px; height: 180px; background: #fff; border-radius: 12px; padding: 8px; }
 .qr-tip { color: var(--txt-2); font-size: 12px; text-align: center; }
 .login-done { text-align: center; padding: 40px 0; color: var(--accent); font-size: 15px; }
+/* 登录状态条：三源登录态一目了然 */
+.login-status { display: flex; gap: 6px; padding: 4px 18px 0; flex-wrap: wrap; }
+.login-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 4px 9px; border-radius: 12px; background: var(--card); color: var(--txt-3); border: 1px solid var(--line); }
+.login-state .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--txt-3); flex: none; }
+.login-state.on { color: var(--accent); }
+.login-state.on .dot { background: #4ecb71; box-shadow: 0 0 0 2px rgba(78,203,113,.18); }
+/* 风控兜底入口 */
+.qr-alt { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 16px; display: flex; flex-direction: column; gap: 10px; }
+.qr-alt-title { font-size: 12px; color: var(--txt-2); text-align: center; }
+.alt-btn { height: 40px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 600; border: 1px solid rgba(255,138,61,.25); }
+.alt-btn:active { background: rgba(255,138,61,.24); }
+.alt-paste { display: flex; flex-direction: column; gap: 8px; }
+.alt-paste textarea { width: 100%; min-height: 64px; resize: none; border-radius: 10px; background: var(--card); border: 1px solid var(--line); color: var(--txt); font-size: 12px; padding: 10px; outline: none; line-height: 1.5; }
+.alt-paste textarea:focus { border-color: rgba(255,138,61,.5); }
+.alt-paste .alt-save { height: 38px; border-radius: 10px; background: var(--accent); color: #241408; font-size: 13px; font-weight: 700; }
+.alt-paste .alt-save:active { opacity: .85; }
+.alt-hint { font-size: 10px; color: var(--txt-3); line-height: 1.6; }
 
 /* ============ Toast / 启动遮罩 ============ */
 .toast { position: absolute; left: 50%; bottom: calc(var(--tab-h) + var(--mini-h) + 24px); transform: translate(-50%, 10px); background: rgba(45,35,28,.97); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border: 1px solid var(--line); color: var(--txt); padding: 10px 18px; border-radius: 20px; font-size: 12px; z-index: 90; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: 82%; text-align: center; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .boot { position: absolute; inset: 0; background: var(--bg); z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; transition: opacity .3s; }
 .boot.hide { opacity: 0; pointer-events: none; }
-.boot-logo { font-size: 56px; filter: drop-shadow(0 4px 12px rgba(255,138,61,.4)); animation: float 2s ease-in-out infinite; }
+.boot-logo { width: 96px; height: 96px; filter: drop-shadow(0 4px 12px rgba(255,138,61,.4)); animation: float 2s ease-in-out infinite; display: block; }
 @keyframes float { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
 .boot-text { font-size: 13px; color: var(--txt-2); }
 
