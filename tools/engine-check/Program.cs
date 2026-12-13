@@ -610,6 +610,18 @@ namespace OrangeJuiceMusic.Engine
                 return !ok && !logged && msg.Length > 0;
             });
 
+            await Check("云端扫码：走真实浏览器指纹取码（绕 8821）", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/nc/qr/generate");
+                var key = node?["key"]?.ToString() ?? "";
+                var png = node?["png"]?.ToString() ?? "";
+                var info = await GetJson(http, baseUrl + "api/nc/scan-info");
+                Console.WriteLine("    key=" + (key.Length > 8) + " | png 长度 " + png.Length
+                                  + " | 浏览器存活 " + info?["alive"]);
+                // 浏览器桥起来后 key 应是它取的；即便退回直连，也要求能出码
+                return key.Length > 8 && png.StartsWith("data:image/svg+xml;base64,", StringComparison.Ordinal);
+            });
+
             Console.WriteLine();
             Console.WriteLine($"通过 {_pass} / {_pass + _fail}");
             return _fail == 0 ? 0 : 1;

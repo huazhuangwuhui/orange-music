@@ -9,6 +9,9 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="System.Management" Version="9.0.0" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="..\..\src\Engine\*.cs" />
     <Compile Include="..\..\src\Engine\Sources\*.cs" />
     <Compile Include="Program.cs" />

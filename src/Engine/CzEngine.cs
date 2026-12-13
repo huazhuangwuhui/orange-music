@@ -289,7 +289,13 @@ namespace OrangeJuiceMusic.Engine
             }
         }
 
-        public void Dispose() => _server.Dispose();
+        public void Dispose()
+        {
+            // 源可能持有外部资源（后台浏览器、临时文件），退出时一并收掉
+            foreach (var s in _sources)
+                if (s is IDisposable d) { try { d.Dispose(); } catch { } }
+            _server.Dispose();
+        }
     }
 
     /// <summary>向 /api/status 提供登录态的源可实现此接口</summary>

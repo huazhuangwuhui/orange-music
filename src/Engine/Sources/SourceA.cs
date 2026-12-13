@@ -36,6 +36,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private readonly CloudHttp _http;
         private readonly CzEngine _engine;
+        private readonly BrowserBridge _bridge = new();
         private JsonNode _profile;
         private readonly object _profileLock = new();
 
@@ -50,6 +51,8 @@ namespace OrangeJuiceMusic.Engine.Sources
             MigrateLegacyCookieFile(file);
             _http = new CloudHttp(file, Base + "/");
         }
+
+        public void Dispose() => _bridge.Dispose();
 
         /// <summary>兼容升级：旧引擎的登录态直接接管，用户不用重新登录</summary>
         private static void MigrateLegacyCookieFile(string target)
@@ -159,21 +162,11 @@ namespace OrangeJuiceMusic.Engine.Sources
                     return true;
 
                 case "/api/nc/browser-login":
-                    res.SetJson(new JsonObject
-                    {
-                        ["ok"] = false,
-                        ["message"] = "内置浏览器登录已停用，请使用「粘贴 Cookie」或扫码登录"
-                    });
+                    res.SetJson(await BrowserLoginAsync());
                     return true;
 
                 case "/api/nc/scan-info":
-                    res.SetJson(new JsonObject
-                    {
-                        ["logged"] = IsLogged(),
-                        ["profile"] = _profile?.DeepClone(),
-                        ["alive"] = false,
-                        ["message"] = "后台浏览器桥未启用"
-                    });
+                    res.SetJson(await ScanInfoAsync());
                     return true;
             }
 
@@ -253,6 +246,11 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             _http.Clear();
             lock (_profileLock) _profile = null;
+            lock (QrLock) _qr = null;
+
+            // 同步清掉后台浏览器里的登录态，否则下次扫码会被旧账号直接顶回来
+            try { _bridge.ClearAsync().GetAwaiter().GetResult(); } catch { }
+
             return new JsonObject { ["ok"] = true };
         }
 
@@ -269,16 +267,28 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private async Task<JsonObject> QrGenerateAsync()
         {
-            var r = await _http.SendAsync(Iface + "/api/login/qrcode/unikey?type=1", absorbCookies: true);
-            var key = J.Str(r.Json, "unikey");
+            // 先用后台浏览器（真实指纹）去拿 key：直连接口常常直接被账号级风控拦掉
+            var key = "";
+            try
+            {
+                var b = await _bridge.UnikeyAsync();
+                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true") key = J.Str(b, "key");
+            }
+            catch { }
+
             if (string.IsNullOrEmpty(key))
             {
-                return new JsonObject
+                var r = await _http.SendAsync(Iface + "/api/login/qrcode/unikey?type=1", absorbCookies: true);
+                key = J.Str(r.Json, "unikey");
+                if (string.IsNullOrEmpty(key))
                 {
-                    ["code"] = -1,
-                    ["png"] = "",
-                    ["message"] = J.Str(r.Json, "message", "获取登录 key 失败，请稍后重试")
-                };
+                    return new JsonObject
+                    {
+                        ["code"] = -1,
+                        ["png"] = "",
+                        ["message"] = J.Str(r.Json, "message", "获取登录 key 失败，请稍后重试")
+                    };
+                }
             }
 
             var url = "https://music.163.com/login?codekey=" + key;
@@ -305,41 +315,42 @@ namespace OrangeJuiceMusic.Engine.Sources
                 lock (QrLock) _qr = st;
             }
 
-            var r = await _http.SendAsync(
-                Iface + "/api/login/qrcode/client/login?key=" + Uri.EscapeDataString(key) + "&type=1",
-                absorbCookies: true);
-            var d = r.Json;
-            int code = (int)J.Num(d, "code", -1);
-            _http.AbsorbCookies(r, J.Str(d, "cookie"));
+            // ① 浏览器里可能已经有登录态（上一次开过登录窗口），先收一次
+            if (await TakeBrowserCookiesAsync()) return await LoginOk();
 
-            if (IsLogged())
+            // ② 让隐藏浏览器在它自己的页面上下文里轮询（带完整指纹与站点 cookie）
+            long? code = null;
+            try
             {
-                lock (QrLock) _qr = null;
-                var p = await GetProfileAsync(true);
-                return new JsonObject
+                var b = await _bridge.PollAsync(key);
+                if (J.At(b, "ok") != null && J.Str(b, "ok") == "true")
                 {
-                    ["status"] = "ok",
-                    ["message"] = "登录成功",
-                    ["profile"] = p?.DeepClone() ?? new JsonObject { ["name"] = "用户" }
-                };
+                    code = J.Num(b, "code", -1);
+                    ImportCookies(J.At(b, "cookies") as JsonObject);
+                }
             }
+            catch { }
+
+            // ③ 浏览器不可用时退回接口轮询
+            if (code == null)
+            {
+                var r = await _http.SendAsync(
+                    Iface + "/api/login/qrcode/client/login?key=" + Uri.EscapeDataString(key) + "&type=1",
+                    absorbCookies: true);
+                var d = r.Json;
+                code = J.Num(d, "code", -1);
+                _http.AbsorbCookies(r, J.Str(d, "cookie"));
+            }
+
+            if (IsLogged()) return await LoginOk();
 
             switch (code)
             {
                 case 803:
+                    // 成功码但凭证还没落地：稍等再读一次浏览器 cookie
                     await Task.Delay(800);
-                    _http.AbsorbCookies(r, J.Str(d, "cookie"));
-                    if (IsLogged())
-                    {
-                        lock (QrLock) _qr = null;
-                        var p = await GetProfileAsync(true);
-                        return new JsonObject
-                        {
-                            ["status"] = "ok",
-                            ["message"] = "登录成功",
-                            ["profile"] = p?.DeepClone() ?? new JsonObject { ["name"] = "用户" }
-                        };
-                    }
+                    if (await TakeBrowserCookiesAsync()) return await LoginOk();
+                    if (IsLogged()) return await LoginOk();
                     return Msg("scanned", "已确认，正在写入登录凭证…");
                 case 801:
                     return Msg("waiting", "请用手机 App 扫码");
@@ -347,24 +358,113 @@ namespace OrangeJuiceMusic.Engine.Sources
                     return Msg("scanned", "已扫码，请在手机上确认");
                 case 800:
                     lock (QrLock) _qr = null;
+                    await CloseBrowserQuietly();
                     return Msg("expired", "二维码已过期，请刷新");
                 case 8821:
+                    // 账号级风控拦截签发凭证：扫码链路本身是通的，但最后一步被拒
                     lock (QrLock) _qr = null;
+                    await CloseBrowserQuietly();
                     return new JsonObject
                     {
                         ["status"] = "risk",
                         ["risk"] = true,
-                        ["message"] = "对方风控拦截了扫码登录，请改用「粘贴 Cookie」"
+                        ["message"] = "对方风控拦截了扫码登录（8821），请改用「浏览器登录」"
                     };
             }
 
             if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - st.At > 180000)
             {
                 lock (QrLock) _qr = null;
+                await CloseBrowserQuietly();
                 return Msg("expired", "二维码已过期，请刷新");
             }
 
-            return new JsonObject { ["status"] = "unknown", ["message"] = "等待扫码确认…", ["code"] = code };
+            return new JsonObject { ["status"] = "unknown", ["message"] = "等待扫码确认…", ["code"] = code ?? -1 };
+        }
+
+        private async Task<JsonObject> LoginOk()
+        {
+            lock (QrLock) _qr = null;
+            var p = await GetProfileAsync(true);
+            return new JsonObject
+            {
+                ["status"] = "ok",
+                ["message"] = "登录成功",
+                ["profile"] = p?.DeepClone() ?? new JsonObject { ["name"] = "用户" }
+            };
+        }
+
+        /// <summary>可见窗口登录：用户自己在真实浏览器里输账号密码，成功后取凭证</summary>
+        private async Task<JsonObject> BrowserLoginAsync()
+        {
+            JsonObject r;
+            try { r = await _bridge.VisibleLoginAsync(); }
+            catch (Exception ex) { return new JsonObject { ["ok"] = false, ["message"] = "打开登录窗口失败：" + ex.Message }; }
+
+            if (J.At(r, "ok") != null && J.Str(r, "ok") == "true")
+            {
+                ImportCookies(J.At(r, "cookies") as JsonObject);
+                await GetProfileAsync(true);
+                if (IsLogged())
+                    return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = Profile()?.DeepClone() };
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["message"] = "已读取到 Cookie，但没有登录凭证 MUSIC_U，请确认是否登录成功"
+                };
+            }
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["cancelled"] = true,
+                ["message"] = J.Str(r, "message", "登录窗口已关闭，未获取到登录凭证")
+            };
+        }
+
+        private async Task<JsonObject> ScanInfoAsync()
+        {
+            var info = new JsonObject();
+            try { info = await _bridge.InfoAsync(); } catch { }
+            return new JsonObject
+            {
+                ["logged"] = IsLogged(),
+                ["profile"] = Profile()?.DeepClone(),
+                ["alive"] = J.At(info, "alive") != null && J.Str(info, "alive") == "true",
+                ["url"] = J.Str(info, "url"),
+                ["cookies"] = J.At(info, "cookies")?.DeepClone()
+            };
+        }
+
+        /// <summary>把浏览器里的 cookie 收进本地罐（只认有登录价值的那些键）</summary>
+        private bool ImportCookies(JsonObject map)
+        {
+            if (map == null) return IsLogged();
+            var changed = false;
+            foreach (var kv in map)
+            {
+                var v = kv.Value?.ToString();
+                if (string.IsNullOrEmpty(v)) continue;
+                if (!KeepCookies.Contains(kv.Key)) continue;
+                if (_http.GetCookie(kv.Key) != v) { _http.SetCookie(kv.Key, v); changed = true; }
+            }
+            if (changed) _http.Save();
+            return IsLogged();
+        }
+
+        private async Task<bool> TakeBrowserCookiesAsync()
+        {
+            if (IsLogged()) return true;
+            try
+            {
+                var map = await _bridge.ReadAsync();
+                return ImportCookies(map);
+            }
+            catch { return false; }
+        }
+
+        private async Task CloseBrowserQuietly()
+        {
+            try { await _bridge.CloseAsync(); } catch { }
         }
 
         private static JsonObject Msg(string status, string message) =>
