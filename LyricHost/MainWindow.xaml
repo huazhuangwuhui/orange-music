@@ -1,0 +1,51 @@
+﻿<Window x:Class="LyricHost.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="桌面歌词"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        Topmost="True"
+        ResizeMode="NoResize"
+        ShowActivated="False"
+        SizeToContent="WidthAndHeight">
+
+    <!-- 完全透明：没有任何 Border/Card，只有文字浮在桌面上 -->
+    <Grid x:Name="Root" Background="Transparent">
+        <StackPanel x:Name="Stack" VerticalAlignment="Center" HorizontalAlignment="Left"
+                    Margin="14,8,14,8">
+
+            <!-- 当前行：白色文本 + 多重投影当描边；逐字高亮用「橙色层裁剪」实现 -->
+            <Grid x:Name="Line1Grid">
+                <!-- 描边/阴影层 -->
+                <TextBlock x:Name="Line1Shadow" FontFamily="Microsoft YaHei UI" FontWeight="Bold"
+                           Foreground="Black" IsHitTestVisible="False">
+                    <TextBlock.Effect>
+                        <DropShadowEffect BlurRadius="12" ShadowDepth="0" Direction="0"
+                                          Opacity="0.95" Color="Black" />
+                    </TextBlock.Effect>
+                </TextBlock>
+                <!-- 白色底字 -->
+                <TextBlock x:Name="Line1Base" FontFamily="Microsoft YaHei UI" FontWeight="Bold"
+                           Foreground="White" IsHitTestVisible="False" />
+                <!-- 橙色高亮层：裁剪到 progress 宽度，盖在白色字上面 -->
+                <TextBlock x:Name="Line1Lit" FontFamily="Microsoft YaHei UI" FontWeight="Bold"
+                           Foreground="#FFC13C" IsHitTestVisible="False">
+                    <TextBlock.Clip>
+                        <RectangleGeometry x:Name="LitClip" Rect="0,0,0,9999" />
+                    </TextBlock.Clip>
+                </TextBlock>
+            </Grid>
+
+            <!-- 下一行：小号、半透明、右移错落 -->
+            <TextBlock x:Name="Line2" FontFamily="Microsoft YaHei UI" FontWeight="SemiBold"
+                       Foreground="#D8FFFFFF" Margin="128,4,0,0" IsHitTestVisible="False">
+                <TextBlock.Effect>
+                    <DropShadowEffect BlurRadius="10" ShadowDepth="0" Direction="0"
+                                      Opacity="0.85" Color="Black" />
+                </TextBlock.Effect>
+            </TextBlock>
+        </StackPanel>
+    </Grid>
+</Window>

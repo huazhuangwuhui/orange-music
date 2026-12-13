@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- 双八分音符。目标：图案包围盒在画布内水平、垂直都居中。
+       当前排版天然偏左偏上，用整体 translate 补偿。白色填充 + 透明底。 -->
+  <g fill="#1a1a1a" transform="translate(-3.13, 1.50)">
+    <!-- 左符头 -->
+    <ellipse cx="19" cy="48" rx="8.6" ry="6.6" transform="rotate(-20 19 48)"/>
+    <!-- 右符头 -->
+    <ellipse cx="45" cy="43" rx="8.6" ry="6.6" transform="rotate(-20 45 43)"/>
+    <!-- 左符干 -->
+    <rect x="25.6" y="11" width="4.1" height="37" rx="1.1"/>
+    <!-- 右符干 -->
+    <rect x="51.6" y="6" width="4.1" height="37" rx="1.1"/>
+    <!-- 顶部斜杠 -->
+    <path d="M25.6 10.6 L55.7 4.6 L55.7 13.6 L25.6 19.6 Z"/>
+  </g>
+</svg>

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="OrangeJuiceMusic.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    Title="橙汁音乐">
+
+    <!-- 整窗一体：网页顶栏就是标题栏，系统最小化/最大化/关闭直接叠在右上角 -->
+    <Grid x:Name="RootGrid" Background="#13100D">
+        <WebView2 x:Name="Web" Visibility="Collapsed" />
+
+        <!-- 启动画面 -->
+        <Grid x:Name="Splash" Background="#13100D">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="18">
+                <Image Source="Assets/icon_256.png" Width="96" Height="96" />
+                <TextBlock x:Name="SplashTitle" Text="橙汁音乐" FontSize="22" FontWeight="SemiBold"
+                           HorizontalAlignment="Center" Foreground="#FFF3E4" />
+                <ProgressRing IsActive="True" Width="26" Height="26"
+                              Foreground="#FF9522" HorizontalAlignment="Center" />
+                <TextBlock x:Name="SplashText" Text="正在启动本地播放引擎…" FontSize="13"
+                           HorizontalAlignment="Center" Foreground="#9E9086" />
+            </StackPanel>
+        </Grid>
+
+        <!-- 启动失败提示 -->
+        <Grid x:Name="ErrorPanel" Background="#13100D" Visibility="Collapsed">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center"
+                        Spacing="14" MaxWidth="520">
+                <TextBlock x:Name="ErrorTitle" Text="播放引擎没能启动" FontSize="20" FontWeight="SemiBold"
+                           HorizontalAlignment="Center" Foreground="#FFF3E4" />
+                <TextBlock x:Name="ErrorText" Text="" FontSize="13" TextWrapping="Wrap"
+                           HorizontalAlignment="Center" TextAlignment="Center"
+                           Foreground="#B8A89B" />
+                <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
+                    <Button x:Name="BtnRetry" Content="重试" Click="OnRetry" />
+                    <Button x:Name="BtnLog" Content="查看日志" Click="OnOpenLog" />
+                </StackPanel>
+            </StackPanel>
+        </Grid>
+
+        <!-- 标题栏拖拽区：只盖住顶栏右侧的整段空白（搜索框右侧 → 主题按钮左侧），
+             必须避开右上角主题按钮的命中区（约距右 192~222px），否则按钮点击会被这层吞掉；
+             主题按钮右侧到系统按钮之间也保留一小段可拖拽区 -->
+        <Grid x:Name="DragBar" Height="48" Width="290"
+              HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,0,222,0"
+              Background="Transparent" />
+    </Grid>
+</Window>

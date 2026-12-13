@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>OrangeJuiceMusic</RootNamespace>
+    <AssemblyName>OrangeJuiceMusic</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
+    <Product>橙汁音乐</Product>
+    <Company>橙汁音乐</Company>
+    <AssemblyTitle>橙汁音乐</AssemblyTitle>
+    <FileVersion>1.9.25.0</FileVersion>
+    <Version>1.9.25</Version>
+    <EnableMsixTooling>true</EnableMsixTooling>
+  </PropertyGroup>
+
+  <!-- dotnet SDK 11 不再随附 VS 的打包任务程序集，改用 Windows App SDK 自带的 MSIX/PRI 任务链 -->
+  <PropertyGroup Condition="'$(EnableCoreMrtTooling)' == ''">
+    <EnableCoreMrtTooling>false</EnableCoreMrtTooling>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250401001" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\icon_256.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\icon_48.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 托盘图标要用 ico：ApplicationIcon 只作用于 exe 本身，不会复制到输出目录，
+         必须显式作为 Content 打包，否则运行时读不到、托盘图标空白 -->
+    <Content Include="Assets\AppIcon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="app.manifest" />
+  </ItemGroup>
+
+</Project>

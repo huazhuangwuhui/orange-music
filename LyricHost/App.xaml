@@ -1,0 +1,9 @@
+﻿<Application x:Class="LyricHost.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:LyricHost">
+    <!-- 注意：不要写 StartupUri，窗口在 App.OnStartup 里手动创建（要走单实例判断） -->
+    <Application.Resources>
+         
+    </Application.Resources>
+</Application>

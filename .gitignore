@@ -1,0 +1,42 @@
+# ===== 构建产物与发布包 =====
+dist/
+发布/
+build/msix-layout/
+build/msix-assets/
+build/candidates/
+build/dl-icons/
+src/bin/
+src/obj/
+LyricHost/bin/
+LyricHost/obj/
+
+# ===== 运行时数据：含登录凭据、下载内容、浏览器配置，严禁提交 =====
+engine/data/
+devdata/
+*.cookies.json
+cookies.json
+netease-cookies.json
+bili-cookies.json
+qq-cookies.json
+*.cookie
+*.jar
+
+# ===== 依赖 =====
+engine/node_modules/
+node_modules/
+
+# ===== 临时与中间文件 =====
+*.log
+*.tmp
+*.zip
+*.msix
+*.cer
+*.nupkg
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ===== 图标设计中间产物 =====
+*.png
+!src/Assets/*.png
+build/_ico256.png

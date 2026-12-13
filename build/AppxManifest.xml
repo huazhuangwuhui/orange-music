@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity Name="OrangeJuiceMusic.ChengzhiMusic"
+            Publisher="CN=Orange Juice Music"
+            Version="1.9.25.0"
+            ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>橙汁音乐</DisplayName>
+    <PublisherDisplayName>橙汁音乐</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>B站 + 网易云双音源桌面音乐播放器</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-CN" />
+  </Resources>
+
+  <Applications>
+    <Application Id="App" Executable="OrangeJuiceMusic.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="橙汁音乐"
+        Description="B站 + 网易云 + QQ 音乐 三音源桌面音乐播放器"
+        BackgroundColor="#FF8A1F"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="default">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+    </Application>
+    <!-- 桌面歌词已改为主进程内的 Win32 分层窗口（src/LyricHost.cs），
+         不再注册独立的 WPF 入口 —— 那个入口自带一整套运行时，占包体 136MB。 -->
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
