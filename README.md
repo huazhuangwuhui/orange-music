@@ -45,7 +45,7 @@ tools/                  开发期验证程序（引擎自检、加密与二维�
 
 ```bash
 ./build.sh          # 编译外壳并组装输出目录
-./release.sh        # 生成绿色版压缩包与 MSIX
+./release.sh        # 生成 MSIX 安装包（只出安装版）
 ```
 
 打包前会先跑引擎自检（含真实网络全链路）：
@@ -58,8 +58,8 @@ dotnet run --project tools/engine-check/engine-check.csproj -c Release
 
 安装包见 [Releases](https://github.com/huazhuangwuhui/orange-music/releases)。
 
-- **绿色版**：解压即用，无需安装
-- **MSIX**：需先把 `OrangeJuiceMusic.cer` 导入「受信任的根证书颁发机构」，再安装
+- **MSIX**：需先把 `OrangeJuiceMusic.cer` 导入「受信任的根证书颁发机构」，再安装（运行 `安装-橙汁音乐.bat` 会自动完成这两步）
+- 不再提供绿色版（免安装包），只发安装版
 
 ## 声明
 

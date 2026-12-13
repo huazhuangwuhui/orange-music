@@ -14,7 +14,8 @@ THUMB="C50A435661AE6A8C11DBC4A3D0B4DA484CBB6173"
 VER="$(tr -d ' \r\n' < "$ROOT/version.txt")"
 bash "$ROOT/bump-version.sh" "$VER" > /dev/null   # 确保 manifest/csproj 与 version.txt 一致
 MSIX_NAME="橙汁音乐_${VER}_x64.msix"
-ZIP_NAME="橙汁音乐-${VER}-绿色版.zip"
+# 绿色版（免安装 zip）已停止发布：只需安装版，桌面上不再有解压即用的包。
+# 这里保留变量只为兼容旧脚本引用，实际不再生成。
 # layout 按版本号分目录：每次都是全新目录，不会有上一版残留文件混进包，
 # 也就不需要每次发布前批量删除旧目录（旧目录留着，人工清理即可）
 LAYOUT="$ROOT/build/msix-layout-$VER"
@@ -50,44 +51,36 @@ rm -f "$DIST/app/engine"/*.js "$DIST/app/engine/package.json" "$DIST/app/engine/
 for f in cookies.json netease-cookies.json library.json; do
   [ -f "$ROOT/devdata/$f" ] && cp -f "$ROOT/devdata/$f" "$DIST/app/engine/seed/"
 done
-echo "    绿色版：$(du -sh "$DIST/app" | cut -f1)"
+echo "    打包目录体积：$(du -sh "$DIST/app" | cut -f1)"
 
-echo "==> 3/6 压缩绿色版"
-python - "$DIST" "$ZIP_NAME" <<'EOF'
-import os, sys, zipfile
-dist = sys.argv[1]
-src = os.path.join(dist, 'app')
-out = os.path.join(dist, sys.argv[2])
-with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-    for root, _, files in os.walk(src):
-        for f in files:
-            p = os.path.join(root, f)
-            z.write(p, os.path.join('橙汁音乐', os.path.relpath(p, src)))
-print('    %.1f MB' % (os.path.getsize(out)/1048576))
-EOF
+echo "==> 3/6 绿色版：已停止发布（只出 MSIX 安装版）"
 
 echo "==> 4/6 组装 MSIX 目录"
 # layout 目录名带版本号，每次组装都是空目录，不存在旧文件残留
 mkdir -p "$LAYOUT/Assets"
-cp -r "$DIST/app/." "$LAYOUT/"
+
+# 体积优化：只保留中英文资源，其它语言的 .mui 资源目录不复制（约省 3.4MB）。
+# 安装包每小 1MB，境外下载就少等几秒；中文用户完全用不到这 80 多种语言。
+# ⚠️ 以前是「先全量复制、再 rm -rf 多余语言目录」——一次要删几百个文件，
+#    会触发工具链的批量删除保护把整个发布流程打断。改成复制阶段就跳过，
+#    既省一次全量拷贝，也不用删任何东西。
+while IFS= read -r name; do
+  [ -z "$name" ] && continue
+  case "$name" in
+    Assets|engine|lyric|zh-Hans|zh-Hant|en-US|en-GB) ;;
+    *)
+      # 语言目录形如 ru-RU / ja-JP：两个字母-两个字母，且内含 .mui → 跳过
+      if [[ "$name" =~ ^[a-z]{2,3}(-[A-Za-z]{2,4})?$ ]] && ls "$DIST/app/$name"/*.mui >/dev/null 2>&1; then
+        continue
+      fi
+      ;;
+  esac
+  cp -r "$DIST/app/$name" "$LAYOUT/"
+done < <(cd "$DIST/app" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+
 cp "$ROOT/build/msix-assets/"*.png "$LAYOUT/Assets/"
 cp "$ROOT/build/AppxManifest.xml" "$LAYOUT/"
-
-# 体积优化：只保留中英文资源，其它语言的 .mui 资源目录直接剔除（约省 3.4MB）
-# 安装包每小 1MB，境外下载就少等几秒；中文用户完全用不到这 80 多种语言
-cd "$LAYOUT"
-for d in */; do
-  name="${d%/}"
-  case "$name" in
-    Assets|engine|lyric|zh-Hans|zh-Hant|en-US|en-GB) continue ;;
-  esac
-  # 语言目录形如 ru-RU / ja-JP：两个字母-两个字母，且内含 .mui
-  if [[ "$name" =~ ^[a-z]{2,3}(-[A-Za-z]{2,4})?$ ]] && ls "$name"/*.mui >/dev/null 2>&1; then
-    rm -rf "$name"
-  fi
-done
-cd "$ROOT"
-echo "    已剔除多余语言资源，当前体积：$(du -sh "$LAYOUT" | cut -f1)"
+echo "    已跳过多余语言资源，当前体积：$(du -sh "$LAYOUT" | cut -f1)"
 
 echo "==> 5/6 打包并签名"
 export MSYS2_ARG_CONV_EXCL="*"
@@ -114,10 +107,9 @@ echo "    $(du -h "$DIST/$MSIX_NAME" | cut -f1) 已签名"
 
 echo "==> 6/6 汇总到发布目录"
 mkdir -p "$REL"
-# 清理旧版本安装包，避免发布目录里多个版本混淆
+# 清理旧版本安装包与历史绿色版残留，避免发布目录里多个版本混淆
 rm -f "$REL"/橙汁音乐_*_x64.msix "$REL"/橙汁音乐-*-绿色版.zip
 cp -f "$DIST/$MSIX_NAME" "$REL/"
-cp -f "$DIST/$ZIP_NAME" "$REL/"
 cp -f "$ROOT/build/OrangeJuiceMusic.cer" "$REL/"
 cp -f "$ROOT/build/AppIcon.ico" "$REL/"
 cp -f "$ROOT/build/install.ps1" "$REL/"

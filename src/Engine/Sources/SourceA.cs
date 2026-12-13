@@ -137,8 +137,16 @@ namespace OrangeJuiceMusic.Engine.Sources
                     res.SetJson(await LyricAsync(req.Q("id")));
                     return true;
 
+                case "/api/nc/search-artist":
+                    res.SetJson(await SearchArtistsAsync(req.Q("keyword") ?? "", req.QInt("page", 1)));
+                    return true;
+
+                case "/api/nc/artist-songs":
+                    res.SetJson(await ArtistSongsAsync(req.Q("id")));
+                    return true;
+
                 case "/api/nc/lyric-match":
-                    res.SetJson(await MatchLyricAsync(req.Q("title"), req.Q("author"), req.Q("duration")));
+                    res.SetJson(await MatchLyricAsync(req.Q("title"), req.Q("author"), req.Q("duration"), req.Q("exclude")));
                     return true;
 
                 case "/api/nc/comments":
@@ -758,6 +766,132 @@ namespace OrangeJuiceMusic.Engine.Sources
             };
         }
 
+        /// <summary>歌手搜索：云搜索 type=100，结果在 result.artists。
+        /// 与歌单搜索同一套重试（本机 POST 偶发 200 空响应，单次失败会整列表空白）。</summary>
+        private async Task<JsonNode> SearchArtistsAsync(string keyword, int page)
+        {
+            page = page < 1 ? 1 : page;
+
+            JsonNode d = null;
+            for (var round = 0; round < 2; round++)
+            {
+                d = await WeapiPostAsync("/weapi/cloudsearch/pc", new JsonObject
+                {
+                    ["s"] = keyword ?? "",
+                    ["type"] = 100,
+                    ["offset"] = (page - 1) * 30,
+                    ["limit"] = 30,
+                    ["total"] = true
+                });
+                if (Usable(d)) break;
+
+                d = await WeapiPostAsync("/weapi/search/get", new JsonObject
+                {
+                    ["s"] = keyword ?? "",
+                    ["type"] = 100,
+                    ["offset"] = (page - 1) * 30,
+                    ["limit"] = 30
+                });
+                if (Usable(d)) break;
+            }
+
+            var code = J.Num(d, "code", -1);
+            if (code != 0 && code != 200)
+                return new JsonObject
+                {
+                    ["code"] = code,
+                    ["message"] = J.Str(d, "message", "搜索失败"),
+                    ["list"] = new JsonArray()
+                };
+
+            var list = new JsonArray();
+            if (J.At(d, "result.artists") is JsonArray arr)
+                foreach (var a in arr)
+                {
+                    if (a == null) continue;
+                    var id = J.Num(a, "id");
+                    var name = Strip(J.Str(a, "name"));
+                    if (id <= 0 || name.Length == 0) continue;
+
+                    var alias = new List<string>();
+                    if (J.At(a, "alias") is JsonArray al)
+                        foreach (var x in al)
+                        {
+                            var s = x?.ToString() ?? "";
+                            if (s.Length > 0) alias.Add(s);
+                        }
+
+                    list.Add(new JsonObject
+                    {
+                        ["id"] = "ncar-" + id,
+                        ["rawId"] = id,
+                        ["source"] = "netease",
+                        ["name"] = name,
+                        ["cover"] = Https(J.Str(a, "picUrl")),
+                        ["songCount"] = J.Num(a, "musicSize"),
+                        ["albumCount"] = J.Num(a, "albumSize"),
+                        ["alias"] = string.Join(" / ", alias)
+                    });
+                }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["list"] = list,
+                ["page"] = page,
+                ["total"] = J.Num(J.At(d, "result"), "artistCount"),
+                ["more"] = list.Count >= 30
+            };
+        }
+
+        /// <summary>歌手热门歌曲：/weapi/v1/artist/{id} 给 artist + hotSongs。
+        /// hotSongs 是新版结构（ar/al/dt），MapSong 两种都兼容。</summary>
+        private async Task<JsonNode> ArtistSongsAsync(string id)
+        {
+            var raw = (id ?? "").Trim();
+            if (raw.StartsWith("ncar-", StringComparison.Ordinal)) raw = raw.Substring(5);
+            if (!long.TryParse(raw, out var aid) || aid <= 0)
+                return new JsonObject { ["code"] = -1, ["message"] = "歌手 id 无效", ["list"] = new JsonArray() };
+
+            var d = await WeapiPostAsync("/weapi/v1/artist/" + aid, new JsonObject());
+
+            JsonArray hot = J.At(d, "hotSongs") as JsonArray;
+            if (hot == null || hot.Count == 0)
+            {
+                // 兜底：热门 50 首接口（返回结构略有不同，字段仍在 songs 下）
+                var d2 = await WeapiPostAsync("/weapi/artist/top/song", new JsonObject { ["id"] = aid });
+                hot = J.At(d2, "songs") as JsonArray;
+                if (hot == null || hot.Count == 0)
+                {
+                    var code = J.Num(d, "code", -1);
+                    return new JsonObject
+                    {
+                        ["code"] = code == 0 ? 0 : code,
+                        ["message"] = code == 0 ? "这个歌手暂时没有可播放的歌曲" : J.Str(d, "message", "读取歌手歌曲失败"),
+                        ["list"] = new JsonArray()
+                    };
+                }
+            }
+
+            var list = new JsonArray();
+            foreach (var s in hot)
+            {
+                var song = MapSong(s);
+                if (song != null) list.Add(song);
+            }
+
+            var artist = J.At(d, "artist");
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["list"] = list,
+                ["name"] = Strip(J.Str(artist, "name")),
+                ["cover"] = Https(J.Str(artist, "picUrl")),
+                ["desc"] = Strip(J.Str(artist, "briefDesc")),
+                ["count"] = list.Count
+            };
+        }
+
         private async Task<JsonNode> SuggestAsync(string keyword)
         {
             var kw = (keyword ?? "").Trim();
@@ -1360,11 +1494,20 @@ namespace OrangeJuiceMusic.Engine.Sources
             return list;
         }
 
-        private async Task<JsonNode> MatchLyricAsync(string title, string author, string duration)
+        private async Task<JsonNode> MatchLyricAsync(string title, string author, string duration, string exclude)
         {
             var raw = title ?? "";
             if (raw.Trim().Length == 0)
                 return new JsonObject { ["code"] = -1, ["lines"] = new JsonArray(), ["type"] = "", ["message"] = "歌名为空" };
+
+            /* 用户点「重新匹配」时会把已经试过的结果传进来，用来跳过旧候选换下一个。
+             * 传逗号分隔的 id（如 nc-123,qq-456），与 matchedId 同一套写法。 */
+            var skip = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var one in (exclude ?? "").Split(','))
+            {
+                var k = one.Trim();
+                if (k.Length > 0) skip.Add(k);
+            }
 
             double dur = double.TryParse(duration, NumberStyles.Any, CultureInfo.InvariantCulture, out var dv) ? dv : 0;
             var uploader = Regex.Replace(author ?? "", @"\s*[（(].*?[)）]", "").Trim();
@@ -1382,6 +1525,8 @@ namespace OrangeJuiceMusic.Engine.Sources
                 .ToList();
 
             string fallbackMsg = "";
+            /* 一行歌词的候选（纯音乐提示之类）先兜着，实在没有像样的再用 */
+            JsonObject poor = null;
 
             foreach (var prov in providers)
             {
@@ -1420,6 +1565,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
                 foreach (var s in scored.Take(4))
                 {
+                    if (skip.Count > 0 && skip.Contains(J.Str(s.c, "id"))) continue;
                     (string type, JsonArray lines) p;
                     try { p = await prov.LyricByIdAsync(J.Str(s.c, "rawId")); }
                     catch { continue; }
@@ -1427,7 +1573,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
                     var t = J.Str(s.c, "title");
                     var a = J.Str(s.c, "author");
-                    return new JsonObject
+                    var hit = new JsonObject
                     {
                         ["code"] = 0,
                         ["type"] = p.type,
@@ -1438,6 +1584,10 @@ namespace OrangeJuiceMusic.Engine.Sources
                         ["score"] = s.sc,
                         ["durationDelta"] = s.delta < 9e9 ? s.delta : null
                     };
+                    /* 有的候选只有一行（「纯音乐，请欣赏」之类），拿它当结果等于没歌词。
+                     * 先记下来，等所有候选都试完了还没有像样的再退回它。 */
+                    if (p.lines.Count < 3) { if (poor == null) poor = hit; continue; }
+                    return hit;
                 }
 
                 if (scored.Count > 0)
@@ -1448,12 +1598,14 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
             }
 
-            return new JsonObject
+            return poor ?? new JsonObject
             {
                 ["code"] = 0,
                 ["lines"] = new JsonArray(),
                 ["type"] = "",
-                ["message"] = fallbackMsg.Length > 0 ? fallbackMsg : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词"
+                ["message"] = skip.Count > 0
+                    ? "已经试过 " + skip.Count + " 个匹配结果，没有更多可换的了"
+                    : (fallbackMsg.Length > 0 ? fallbackMsg : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词")
             };
         }
 

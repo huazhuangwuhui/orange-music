@@ -5,6 +5,9 @@
   --text:#f3ebe4; --sub:#9b8c82; --line:#2d251f; --hover:#2b211b; --green:#ff9522;
   --green-2:#f2780a; --shadow:0 18px 44px rgba(0,0,0,.55); --radius:14px;
   --accent-soft:rgba(255,149,34,.14); --glass:rgba(19,16,13,.82);
+  /* 底部播放条高度：.app 的底部留白、歌词页与抽屉的下边界都跟着它走，
+     改高度只改这一处，避免以前四处硬编码 82px 各改一遍 */
+  --player-h:100px;
   /* 今日推荐大卡的浅橘渐变：深色主题下略微压暗一档，避免整块亮色跳眼 */
   --dr-grad:linear-gradient(108deg,#ffd2a4 0%,#ffe3cc 48%,#ffeedd 100%);
 }
@@ -29,7 +32,7 @@ button{cursor:pointer;border:0;background:none}
 ::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px}
 ::-webkit-scrollbar-track{background:transparent}
 
-.app{display:grid;grid-template-columns:212px 1fr;height:100vh;padding-bottom:82px;background:var(--bg)}
+.app{display:grid;grid-template-columns:212px 1fr;height:100vh;padding-bottom:var(--player-h);background:var(--bg)}
 
 /* 侧边栏 */
 .sidebar{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
@@ -148,6 +151,11 @@ button{cursor:pointer;border:0;background:none}
 .song-row .name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   display:flex;align-items:center;min-width:0}
 .song-row .name .txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* 带推荐理由的行（今日推荐完整列表）：歌名一行、理由一行，整体高度仍与普通行一致 */
+.song-row .name.two-line{flex-direction:column;align-items:flex-start;justify-content:center;gap:1px}
+.song-row .name.two-line .nm-l1{display:flex;align-items:center;min-width:0;max-width:100%}
+.song-row .name .name-reason{font-size:11px;font-weight:400;line-height:1.3;color:var(--sub);opacity:.75;
+  max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* 来源小标签：告诉用户这首歌原本出自哪个平台 / 已换源 */
 .src-tag{display:inline-block;margin-left:7px;padding:1px 5px;border-radius:4px;
@@ -307,7 +315,7 @@ button{cursor:pointer;border:0;background:none}
 .dl-color::-moz-color-swatch{border:none;border-radius:5px}
 
 /* 歌词页 */
-.lyric-page{position:fixed;inset:0 0 82px 212px;background:var(--panel);z-index:30;transform:translateY(102%);transition:transform .35s cubic-bezier(.2,.8,.2,1);overflow:hidden}
+.lyric-page{position:fixed;inset:0 0 var(--player-h) 212px;background:var(--panel);z-index:30;transform:translateY(102%);transition:transform .35s cubic-bezier(.2,.8,.2,1);overflow:hidden}
 .lyric-page.show{transform:none}
 .lyric-bg{position:absolute;inset:-60px;background-size:cover;background-position:center;filter:blur(70px) brightness(.45);opacity:.75}
 .lyric-page:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.25),rgba(0,0,0,.55))}
@@ -325,7 +333,7 @@ button{cursor:pointer;border:0;background:none}
 .lyric-empty{color:rgba(255,255,255,.6);font-size:15px;padding:40px 14px}
 
 /* 抽屉 */
-.drawer{position:fixed;right:0;top:0;bottom:82px;width:370px;background:var(--panel);border-left:1px solid var(--line);z-index:28;transform:translateX(102%);transition:transform .3s;box-shadow:var(--shadow)}
+.drawer{position:fixed;right:0;top:0;bottom:var(--player-h);width:370px;background:var(--panel);border-left:1px solid var(--line);z-index:28;transform:translateX(102%);transition:transform .3s;box-shadow:var(--shadow)}
 .drawer.show{transform:none}
 .drawer-head{display:flex;justify-content:space-between;align-items:center;padding:18px 20px;border-bottom:1px solid var(--line)}
 .drawer-head h3{font-size:15px}
@@ -651,8 +659,6 @@ input[type=range]:hover{background:rgba(255,149,34,.35)}
 .p-cover:hover:after,.p-cover:hover .p-cover-hint{opacity:1}
 .p-song{gap:12px}
 .p-right{gap:6px}
-.p-right .icon-btn{order:4}
-.p-right .quality{order:3}
 .p-controls{gap:10px}
 .p-progress{width:min(430px,100%)}
 
@@ -792,7 +798,7 @@ button .ico{pointer-events:none}
 /* ---- 底部播放条：通栏铺满，与侧栏连成一体 ---- */
 .app{padding-bottom:0}
 .app:after{display:none!important}
-.content,#content{padding-bottom:104px}
+.content,#content{padding-bottom:calc(var(--player-h) + 4px)}
 .player{
   position:fixed;left:212px;right:0;bottom:0;top:auto;
   width:auto;margin:0;height:78px;padding:0 22px 0 20px;
@@ -901,6 +907,15 @@ button .ico{pointer-events:none}
 }
 .ly-comment .ico{width:16px;height:16px}
 .ly-comment:hover{color:var(--green);border-color:rgba(255,149,34,.5)}
+/* 歌词脚注 + 「重新匹配歌词」：脚注左、按钮右，同一行不换行 */
+.lyric-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  margin-top:12px;flex:0 0 auto}
+.lyric-foot .lyric-note{margin-top:0}
+.ly-rematch{flex:0 0 auto;font-size:11.5px;color:var(--sd-sub);letter-spacing:.2px;
+  border:1px solid rgba(127,127,127,.28);border-radius:14px;padding:4px 11px;transition:.15s;
+  background:transparent;cursor:pointer}
+.ly-rematch:hover{color:var(--green);border-color:rgba(255,149,34,.5)}
+.ly-rematch:disabled{opacity:.55;cursor:default}
 .ly-info{flex:1;min-height:0;overflow-y:auto;padding-top:4px}
 .ly-row{display:flex;gap:18px;padding:13px 0;border-bottom:1px solid rgba(127,127,127,.14);font-size:13px;line-height:1.6}
 .ly-row:last-of-type{border-bottom:0}
@@ -943,13 +958,9 @@ button .ico{pointer-events:none}
 .side-foot .side-tip{font-size:10px;line-height:1.55;opacity:.72;padding-top:1px;border-top:1px solid var(--line);margin-top:2px;padding-top:8px}
 
 /* ================= 细节收口 ================= */
-/* 播放条右段固定顺序：音量 → 滑块 → EQ → 码率 → 队列 */
-.p-right > *{order:0}
-#btnVol{order:1}
-#volume{order:2}
-#btnEqTag{order:3}
-#qualityTag{order:4}
-#btnDrawer{order:5}
+/* 播放条右段原按「音量→滑块→EQ→码率→队列」用 ID 排 order。
+   播放条 v2 已改成 DOM 顺序（音质/音效/歌词/队列），这里必须去掉那些
+   #id{order:n} —— ID 选择器优先级高于类，留着会把新顺序打乱。 */
 .play-btn .ico{width:21px;height:21px}
 
 /* 列表内图标尺寸跟随行高 */
@@ -1202,8 +1213,14 @@ button .ico{pointer-events:none}
   background:linear-gradient(135deg,var(--card),var(--card2))}
 .dr-cover-ph .ico{width:34px;height:34px;color:var(--sub);opacity:.45}
 
-/* 单曲卡：方形封面 + 三行文字 */
-.dr-card-song{display:flex;flex-direction:column;gap:0}
+/* 单曲卡：方形封面 + 三行文字。
+ * 卡片本身 overflow:hidden，文字行一旦「行盒高度 < 字形高度」，字尾就会被裁掉。
+ * 用户两次反馈"字被挡了"，第二次定位到被裁的是**第二行歌手名**：
+ * 它原来用 line-height:normal，11.5px 字号算出来只有 15px 行盒，
+ * 中文字形的 descent 超出行盒，被三行共有的 overflow:hidden 切掉下半截。
+ * 所以三行统一给显式行高（≥1.45），并用 flex:0 0 auto 禁止被竖向压缩。 */
+.dr-card-song{display:flex;flex-direction:column;gap:0;padding-bottom:4px}
+.dr-card-song>*{flex:0 0 auto}
 .dr-card-song .dr-card-cover{width:100%;aspect-ratio:1/1;height:auto;flex:none;
   border-radius:12px;position:relative;overflow:hidden;
   background-size:cover;background-position:center}
@@ -1211,11 +1228,11 @@ button .ico{pointer-events:none}
   background:rgba(0,0,0,.55);color:#fff;font-size:11px;display:flex;align-items:center;
   justify-content:center;opacity:0;transition:.16s}
 .dr-card-song:hover .dr-card-play{opacity:1}
-.dr-card-name{font-size:13px;font-weight:600;margin-top:8px;line-height:1.4;
+.dr-card-name{font-size:13px;font-weight:600;margin-top:8px;line-height:1.45;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dr-card-artist{font-size:11.5px;color:var(--sub);margin-top:2px;
+.dr-card-artist{font-size:11.5px;color:var(--sub);margin-top:3px;line-height:1.5;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dr-card-reason{font-size:11px;color:var(--sub);opacity:.75;margin-top:2px;
+.dr-card-reason{font-size:11px;color:var(--sub);opacity:.75;margin-top:3px;line-height:1.55;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* 骨架 / 空态 */
@@ -1227,3 +1244,143 @@ button .ico{pointer-events:none}
 .dr-reason{font-size:11px;color:var(--sub);opacity:.85;
   padding:0 0 6px 42px;line-height:1.5;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ==================== 播放条 v2 ====================
+ * 按用户给的参考图重排：左侧「封面 + 歌名·歌手 + 第二行小操作」，
+ * 中间「走带 + 音量」上面压一条进度，右侧「音质 / 音效 / 歌词 / 队列」。
+ * 这一段放在文件末尾，靠声明顺序盖掉前面几轮迭代留下的 .player 规则；
+ * 旧规则里只保留配色、阴影这类还想沿用的部分，尺寸一律在这里重定。 */
+.player{
+  height:var(--player-h);
+  display:grid;
+  grid-template-columns:minmax(0,330px) minmax(0,1fr) auto;
+  align-items:center;
+  column-gap:20px;
+  padding:0 18px;
+  background:var(--glass);
+  backdrop-filter:blur(18px) saturate(140%);
+  border-top:1px solid var(--line);
+  box-shadow:0 -14px 40px rgba(0,0,0,.42);
+}
+
+/* —— 左：封面跨两行，右边上行歌名、下行操作 —— */
+.p-song{
+  display:grid;
+  grid-template-columns:56px minmax(0,1fr);
+  grid-template-rows:auto auto;
+  column-gap:12px;
+  row-gap:3px;
+  align-items:center;
+  min-width:0;
+}
+.p-song .p-cover{
+  grid-row:1 / span 2;
+  width:56px;height:56px;flex:none;border-radius:11px;
+  box-shadow:0 6px 16px rgba(0,0,0,.42);
+}
+.p-song .p-meta{
+  grid-column:2;grid-row:1;
+  display:flex;align-items:baseline;gap:7px;min-width:0;
+}
+.p-song .p-title{
+  min-width:0;flex:0 1 auto;
+  font-size:13.5px;font-weight:700;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.p-song .p-artist{
+  flex:0 1 auto;min-width:0;margin-top:0;
+  font-size:11.5px;color:var(--sub);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.p-song .p-artist:before{content:"- ";opacity:.7}
+.p-song .p-actions{
+  grid-column:2;grid-row:2;
+  display:flex;align-items:center;gap:12px;
+}
+.player .p-song .p-actions .icon-btn{width:26px;height:26px;color:var(--sub)}
+.player .p-song .p-actions .icon-btn:hover{color:var(--text)}
+.player .p-song .p-actions .icon-btn.like{font-size:17px}
+.player .p-song .p-actions .icon-btn.like.liked{color:var(--green)}
+
+/* —— 中：走带（模式/上一首/播放/下一首/音量）+ 进度 —— */
+.p-center{display:flex;flex-direction:column;align-items:stretch;gap:2px;min-width:0}
+.p-controls{
+  display:flex;align-items:center;justify-content:center;gap:12px;
+  min-width:0;
+}
+.p-controls .icon-btn{width:30px;height:30px;color:var(--sub)}
+.p-controls .icon-btn:hover{color:var(--text)}
+.p-controls .icon-btn.big{width:34px;height:34px;color:var(--text)}
+.p-controls .play-btn{
+  width:40px;height:40px;margin:0 4px;
+  background:linear-gradient(135deg,#ffb14e,#f1780a);
+  box-shadow:0 8px 20px rgba(241,120,10,.38);
+}
+.p-controls .play-btn .ico{width:21px;height:21px}
+/* 音量推到走带右端，和参考图一致（不再散落在右下角） */
+.p-controls .p-gap{flex:0 0 10px}
+.p-controls #volume{width:84px;height:3px;flex:0 0 auto}
+.p-center .p-progress{width:100%;max-width:620px;margin:0 auto;gap:10px}
+.p-center .p-progress .time{font-size:11px;color:var(--sub);font-variant-numeric:tabular-nums;line-height:1}
+
+/* —— 右：音质 / 音效 / 词 / 队列 —— */
+.p-right{
+  display:flex;align-items:center;justify-content:flex-end;gap:10px;
+  min-width:0;
+}
+/* 右侧元素按 DOM 顺序排（音质 → 音效 → 词 → 队列）。
+   旧规则给 .p-right .icon-btn / .quality 设过 order（3/4/5），
+   选择器必须写足两级才压得住，否则顺序还是乱的。 */
+.player .p-right > *{order:0}
+.p-right .quality{
+  font-size:10.5px;padding:3px 8px;border-radius:6px;
+  color:var(--green);background:var(--accent-soft);
+  border:1px solid rgba(255,149,34,.28);white-space:nowrap;
+}
+.p-right .icon-btn{width:30px;height:30px;color:var(--sub)}
+.p-right .icon-btn:hover{color:var(--text)}
+.p-right .icon-btn .ico{width:19px;height:19px}
+
+/* 窄窗口：先把右侧工具和音量收起来，别把中间挤变形 */
+@media (max-width:1180px){
+  .player{grid-template-columns:minmax(0,264px) minmax(0,1fr) auto;column-gap:14px}
+  .p-controls #volume{display:none}
+  .p-right .quality{display:none}
+}
+@media (max-width:980px){
+  .p-right{display:none}
+  .p-center .p-progress{max-width:none}
+}
+
+/* ==================== 歌手卡片（搜索-歌手分类） ====================
+ * 骨架与歌单卡片完全一致（.pl-card），只把方形封面换成圆形头像。
+ * 头像外层 .pl-cover 本来是 aspect-ratio:1/1 + overflow:hidden，
+ * 直接给 50% 圆角即可；img 也补一份，免得某版 WebView 里圆角被裁成方角。 */
+.ar-card .pl-cover,
+.ar-card .pl-cover img{border-radius:50%}
+.ar-card .pl-cover-ph{border-radius:50%}
+.ar-card .pl-name{text-align:center}
+.ar-card .pl-count{text-align:center}
+
+/* 歌手网格沿用歌单那套两列分源结构；卡片宽度必须压住，
+ * 否则 auto-fill(minmax(180px,1fr)) 在两列 500px 时只放得下 1 个，
+ * 头像被拉到整列宽（实测一张脸占满半屏）。歌手卡比歌单卡窄，可以多排几列。 */
+#searchArGrid{display:block}
+#searchArGrid.sr-grid{display:grid}
+#searchArGrid .pl-col-body{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:12px;padding:10px}
+#searchArGrid .pl-card{padding:8px}
+#searchArGrid .pl-card .pl-name{font-size:12.5px;line-height:1.35;margin-top:8px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#searchArGrid .pl-card .pl-count{font-size:11px;color:var(--sub);margin-top:3px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* 窄屏：歌手/歌单的两列分源挤成"每列只放 1 个卡片"，头像和字号反而偏大。
+ * 手机上改成单列串行（每源一个区块，卡片多列排），
+ * 列内滚动页去掉高度上限，交给整页滚动，避免"页内再套一个滚动条"。 */
+@media (max-width:760px){
+  #searchArGrid.sr-grid,
+  #searchPlGrid.sr-grid{grid-template-columns:1fr;gap:12px}
+  #searchArGrid .sr-col-body,
+  #searchPlGrid .sr-col-body{max-height:none;overflow:visible}
+  #searchArGrid .pl-col-body{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
+}

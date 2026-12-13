@@ -39,3 +39,6 @@ desktop.ini
 *.png
 !src/Assets/*.png
 build/_ico256.png
+
+# ===== 调试工具的临时输出 =====
+.playwright-cli/
