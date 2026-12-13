@@ -5,10 +5,8 @@ build/msix-layout/
 build/msix-assets/
 build/candidates/
 build/dl-icons/
-src/bin/
-src/obj/
-LyricHost/bin/
-LyricHost/obj/
+bin/
+obj/
 
 # ===== 运行时数据：含登录凭据、下载内容、浏览器配置，严禁提交 =====
 engine/data/
