@@ -12,8 +12,8 @@
     <RootNamespace>OrangeJuiceMusic.Android</RootNamespace>
     <AssemblyName>OrangeJuiceMusic.Android</AssemblyName>
     <ApplicationId>cn.chengzhi.orangejuicemusic</ApplicationId>
-    <ApplicationVersion>10</ApplicationVersion>
-    <ApplicationDisplayVersion>1.10.0</ApplicationDisplayVersion>
+    <ApplicationVersion>11</ApplicationVersion>
+    <ApplicationDisplayVersion>1.11.0</ApplicationDisplayVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
     <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
 
@@ -22,8 +22,8 @@
 
     <Product>橙汁音乐</Product>
     <Company>橙汁音乐</Company>
-    <AssemblyVersion>1.10.0.1</AssemblyVersion>
-    <FileVersion>1.10.0.1</FileVersion>
+    <AssemblyVersion>1.11.0.0</AssemblyVersion>
+    <FileVersion>1.11.0.0</FileVersion>
 
     <!-- 引擎大量使用强类型代码，SDK 级裁剪即可；
          激进裁剪会把 System.Text.Json 的元数据剪掉，表现为接口返回空对象 -->
