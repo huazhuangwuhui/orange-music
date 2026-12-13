@@ -182,16 +182,20 @@
     box-shadow: 0 -10px 28px rgba(0, 0, 0, .38);
     backdrop-filter: blur(20px) saturate(140%);
   }
-  .p-song { grid-area: song; gap: 9px; min-width: 0; }
-  .p-cover { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 8px; }
+  .p-song { grid-area: song; display: flex; align-items: center; gap: 9px; min-width: 0; }
+  /* 选择器要写到 .p-song .p-cover：styles.css 里播放条 v2 用的就是两级，
+     只写 .p-cover 压不住，手机上封面还是 56px、播放条会变高 */
+  .p-song .p-cover { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 8px; }
   .p-title { font-size: 12.5px; }
-  .p-artist { font-size: 10.5px; margin-top: 3px; }
+  .p-artist { font-size: 10.5px; margin-top: 0; }
   /* 收藏/评论/MV/下载在手机上太挤，收进播放详情页 */
-  .p-song .icon-btn { display: none; }
+  .p-song .p-actions { display: none; }
 
   .p-center { display: contents; }        /* 让控件与进度条分别落到父网格 */
   .p-controls { grid-area: ctrl; gap: 2px; }
   #btnMode { display: none; }
+  /* 音量交给系统音量键；静音按钮也一起去掉，否则这行挤成四个图标 */
+  .p-controls #volume, .p-controls .p-gap, .p-controls #btnVol { display: none; }
   .play-btn { width: 38px; height: 38px; }
   .play-btn .ico { width: 19px; height: 19px; }
 
@@ -205,6 +209,9 @@
   .p-progress input[type=range] { height: 4px; }
 
   .p-right { display: none; }             /* 音量/音效/品质/队列：手机上用系统音量 + 详情页 */
+
+  /* 播放条在手机上高度自适应（不是 --player-h 的 100px），内容区留白要跟着收 */
+  .app { padding-bottom: 74px; }
 
   /* ---------- 浮层：详情页 / 歌词页 / 队列 ---------- */
   .lyric-page { inset: 0 !important; }

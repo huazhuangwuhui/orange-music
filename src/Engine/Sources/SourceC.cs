@@ -928,6 +928,134 @@ namespace OrangeJuiceMusic.Engine.Sources
             };
         }
 
+        /* ================= 歌手 ================= */
+
+        /// <summary>歌手搜索：DoSearchForQQMusicDesktop 的 search_type=1 返回 singer 列表。
+        /// 实测枚举：0=单曲 1=歌手 2=专辑 3=歌单。匿名也能出结果，但高频会被上游 code 2001 拦，
+        /// 所以登录态下更稳（登录后 CgiAsync 会带 uin）。</summary>
+        private async Task<JsonNode> SearchArtistsAsync(string keyword, int page, int n)
+        {
+            page = page < 1 ? 1 : page;
+
+            /* 未登录时匿名也能搜到歌手，但点进去的歌基本都放不了，
+             * 而且匿名请求容易撞上游限流（code 2001），不如直接说清要先登录。 */
+            if (!IsLogged())
+                return new JsonObject
+                {
+                    ["code"] = -1,
+                    ["message"] = "QQ 音乐需要先登录才能搜歌手",
+                    ["list"] = new JsonArray()
+                };
+
+            var d = await CgiAsync("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", new JsonObject
+            {
+                ["query"] = keyword ?? "",
+                ["num_per_page"] = n,
+                ["page_num"] = page,
+                ["search_type"] = 1
+            });
+
+            // CgiAsync 返回的是整个 musicu 应答，业务字段在 req 下面
+            var code = J.Num(d, "req.code", -1);
+            var sg = J.At(d, "req.data.body.singer");
+            if (code != 0 || sg == null)
+                return new JsonObject
+                {
+                    ["code"] = code == 0 ? -1 : code,
+                    ["message"] = code == 2001
+                        ? "QQ 音乐搜索被限流了，稍等一会再试"
+                        : ("QQ 音乐歌手搜索不可用" + (code > 0 ? "（code " + code + "）" : "")),
+                    ["list"] = new JsonArray()
+                };
+
+            var list = new JsonArray();
+            if (J.At(sg, "list") is JsonArray arr)
+                foreach (var a in arr)
+                {
+                    if (a == null) continue;
+                    var mid = First(J.Str(a, "singerMID"), J.Str(a, "singerMid"), J.Str(a, "mid"));
+                    var name = HtmlTag.Replace(First(J.Str(a, "singerName"), J.Str(a, "name")), "");
+                    if (mid.Length == 0 || name.Length == 0) continue;
+
+                    var pic = First(J.Str(a, "singerPic"), J.Str(a, "pic"), J.Str(a, "avatarUrl"))
+                        .Replace("http://", "https://");
+
+                    list.Add(new JsonObject
+                    {
+                        ["id"] = "qqar-" + mid,
+                        ["rawId"] = mid,
+                        ["source"] = "qq",
+                        ["name"] = name,
+                        ["cover"] = pic,
+                        ["songCount"] = J.Num(a, "songNum"),
+                        ["albumCount"] = J.Num(a, "albumNum"),
+                        ["alias"] = ""
+                    });
+                }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["list"] = list,
+                ["page"] = page,
+                ["total"] = J.Num(sg, "total"),
+                ["more"] = list.Count >= n
+            };
+        }
+
+        /// <summary>歌手热门歌曲：取前 50 首（order=1 = 按热度）。
+        /// 注意模块名：music.web_singer_info_srv.WebSingerInfoSrv 的 GetSingerSongList
+        /// 现在固定返回 500003（上游把方法废了），能用的同签名接口在
+        /// music.musichallSong.SongListInter 下，返回 songList[].songInfo，
+        /// 字段与搜索单曲一致，可直接复用 Song()。</summary>
+        private async Task<JsonNode> ArtistSongsAsync(string id)
+        {
+            if (!IsLogged())
+                return new JsonObject { ["code"] = -1, ["message"] = "QQ 音乐需要先登录才能看歌手歌曲", ["list"] = new JsonArray() };
+
+            var mid = (id ?? "").Trim();
+            if (mid.StartsWith("qqar-", StringComparison.Ordinal)) mid = mid.Substring(5);
+            if (mid.Length == 0)
+                return new JsonObject { ["code"] = -1, ["message"] = "歌手标识无效", ["list"] = new JsonArray() };
+
+            var res = await MusicuAsync("music.musichallSong.SongListInter", "GetSingerSongList",
+                new JsonObject { ["singerMid"] = mid, ["begin"] = 0, ["num"] = 50, ["order"] = 1 });
+
+            if (res == null)
+                return new JsonObject { ["code"] = -1, ["message"] = "歌手歌曲接口无响应，请稍后重试", ["list"] = new JsonArray() };
+
+            var code = J.Num(res, "code", -1);
+            var data = J.At(res, "data");
+            var songs = new JsonArray();
+            if (J.At(data, "songList") is JsonArray arr)
+                foreach (var it in arr)
+                {
+                    if (it == null) continue;
+                    var si = J.At(it, "songInfo") ?? it;
+                    var smid = J.Str(si, "mid");
+                    var title = HtmlTag.Replace(J.Str(si, "name"), "");
+                    if (title.Length == 0) title = HtmlTag.Replace(J.Str(si, "title"), "");
+                    if (smid.Length == 0 || title.Length == 0) continue;
+                    songs.Add(Song(smid, title, J.Str(si, "album.mid"), si));
+                }
+
+            var o = new JsonObject
+            {
+                ["code"] = (code == 0 || songs.Count > 0) ? 0 : code,
+                ["list"] = songs,
+                ["count"] = songs.Count,
+                ["total"] = J.Num(data, "totalNum")
+            };
+            if (songs.Count == 0)
+            {
+                var why = J.Str(res, "message");
+                o["message"] = code != 0 && why.Length > 0
+                    ? "读取歌手歌曲失败：" + why
+                    : "这个歌手暂时没有可播放的歌曲（可能没登录或歌曲都无版权）";
+            }
+            return o;
+        }
+
         /* ================= 播放地址 ================= */
 
         /// <summary>给下载管理用：直接取原始音频地址（不换本地代理 token）</summary>
@@ -1417,6 +1545,14 @@ namespace OrangeJuiceMusic.Engine.Sources
 
                 case "/api/qq/search-playlist":
                     res.SetJson(await SearchPlaylistsAsync(req.Q("keyword") ?? "", req.QInt("page", 1), 30));
+                    return true;
+
+                case "/api/qq/search-artist":
+                    res.SetJson(await SearchArtistsAsync(req.Q("keyword") ?? "", req.QInt("page", 1), 30));
+                    return true;
+
+                case "/api/qq/artist-songs":
+                    res.SetJson(await ArtistSongsAsync(req.Q("id")));
                     return true;
 
                 case "/api/qq/url":

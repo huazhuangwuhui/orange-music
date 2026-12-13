@@ -74,6 +74,8 @@ let source = 'bili';
 let presetSong = null;   // 启动时随机挑的待播歌曲：只展示，不播放
 let presetPool = [];     // 待播候选池，用户点播放时顺着播
 let queue = [], qIndex = -1, current = null, mode = 0, lyricLines = [], lyricActive = -1;
+/* 「重新匹配歌词」已经试过的候选 id：点一次换一个，换完自动清空（见 rematchLyric） */
+let lyricExclude = [];
 /* 用户是否希望"有声音在放"。开 MV 时音频被暂停但意图未变，从 MV 返回时据此恢复播放；
  * 用户主动点暂停才置 false。必须声明在文件顶部：stopVideo 里会读它。 */
 let wantPlay = false;
@@ -498,11 +500,14 @@ function clearFinalize(picked) {
 
 /* ============ 主入口 ============ */
 let _recBuilding = null;
+/* 「换一批」预生成用：已经推给过用户的歌曲 id，避免几批之间重复推同一首 */
+let recSeenIds = new Set();
 /* 今日推荐缓存版本：曲目映射/封面规则改了以后要让旧缓存作废，
    否则用户当天看到的还是旧数据（例如封面空着）。改规则就把这个数 +1。 */
 const REC_CACHE_V = 2;
 
-async function buildDailyRecommend(force = false) {
+async function buildDailyRecommend(force = false, opts) {
+  const keepCache = !!(opts && opts.keepCache);
   const today = todayStr();
   // 同一天已有缓存且不是强制重建 → 直接用
   if (!force && library.dailyRec && library.dailyRec.date === today
@@ -545,7 +550,7 @@ async function buildDailyRecommend(force = false) {
      * —— 用户看到的《七里香》《蒲公英的约定》《发如雪》就是这么来的。
      * Spotify Discover Weekly 的硬约束原文：「过滤掉你已经播放或收藏过的曲目，
      * 目标是探索发现，而非重复」。这里照做：已知库 + 近期播放 双重过滤。 */
-    const fresh = pool.filter(x => !isKnown(x) && !insideRecent(x));
+    const fresh = pool.filter(x => !isKnown(x) && !insideRecent(x) && !recSeenIds.has(x.id));
 
     // 打分排序
     const scored = fresh.map(x => ({ x, s: scoreCandidate(x, profile, rnd) })).sort((a, b) => b.s - a.s);
@@ -582,14 +587,16 @@ async function buildDailyRecommend(force = false) {
       const perf = noData ? raw : await fetchHotBySources(srcs, 300);
       for (const x of perf) {
         if (picked.length >= REC_SIZE) break;
-        // 补齐也不能破规矩：已知歌曲和近期听过的照样排除
-        if (!x || !x.id || have.has(x.id) || isKnown(x) || insideRecent(x)) continue;
+        // 补齐也不能破规矩：已知歌曲、近期听过的、前几批已经推过的照样排除
+        if (!x || !x.id || have.has(x.id) || isKnown(x) || insideRecent(x) || recSeenIds.has(x.id)) continue;
         have.add(x.id);
         picked.push({ ...x, _reason: '近期热门', _sources: ['热门保底'], _affinity: 0.3 });
       }
     }
 
     const list = clearFinalize(picked);
+    // 记进「已经推给过用户」的名单：预生成好几批时，批与批之间不能重复推同一首歌
+    picked.forEach(x => { if (x && x.id) recSeenIds.add(x.id); });
     const rec = {
       date: today,
       v: REC_CACHE_V,
@@ -598,8 +605,9 @@ async function buildDailyRecommend(force = false) {
       artists: profile.topArtists.slice(0, 8),
       builtAt: Date.now()
     };
-    library.dailyRec = rec;
-    saveLibrary();
+    /* 预生成的批次不写 dailyRec：那是「当前展示的这一批」的缓存，
+     * 让预生成覆盖它会导致重启后又看到队列里的其它批。 */
+    if (!keepCache) { library.dailyRec = rec; saveLibrary(); }
     return rec;
   })().finally(() => { _recBuilding = null; });
 
@@ -1201,11 +1209,20 @@ function prev() {
   let i = qIndex - 1; if (i < 0) i = queue.length - 1;
   playSong(queue[i], queue, i);
 }
-function cycleMode() {
-  mode = (mode + 1) % 3;
+/* 播放模式：0 列表循环 / 1 单曲循环 / 2 随机播放。
+ * 必须落盘到 library.settings.playMode —— 以前只存在 mode 这个内存变量里，
+ * 重启后回到列表循环，用户每次都得重设一遍（用户反馈过这个问题）。 */
+const MODE_NAMES = ['列表循环', '单曲循环', '随机播放'];
+function applyMode(next, persist) {
+  mode = ((Number(next) || 0) % 3 + 3) % 3;
   setIco('#btnMode', ['repeat', 'repeat1', 'shuffle'][mode]);
-  $('#btnMode').title = ['列表循环', '单曲循环', '随机播放'][mode];
-  toast('播放模式：' + ['列表循环', '单曲循环', '随机播放'][mode]);
+  const b = $('#btnMode');
+  if (b) b.title = MODE_NAMES[mode];
+  if (persist) { library.settings.playMode = mode; saveLibrary(); }
+}
+function cycleMode() {
+  applyMode(mode + 1, true);
+  toast('播放模式：' + MODE_NAMES[mode]);
 }
 audio.addEventListener('timeupdate', () => {
   // MV 播放中进度条归视频管，这里直接让位，避免两个时间源互相覆盖
@@ -1431,6 +1448,7 @@ async function matchLyricFallback(title, author, durationMs) {
 async function loadLyrics(id, cid, title, author, isNCExplicit, durationMs, isQQExplicit) {
   const myReq = ++lyricReq;
   lyricLines = []; lyricActive = -1;
+  lyricExclude = [];                // 换歌了，上一首试过的匹配名单要清掉
   dlLastIdx = -1;                   // 换歌了，桌面歌词的缓存行号要重置
   pushDesktopLyric(true);
   $('#lyricLines').scrollTop = 0;   // 换歌时别沿用上一首的滚动位置
@@ -1446,8 +1464,12 @@ async function loadLyrics(id, cid, title, author, isNCExplicit, durationMs, isQQ
     r = await api('/api/nc/lyric?id=' + encodeURIComponent(String(id).replace(/^nc-/, '')));
     via = 'netease';
   } else {
-    r = await api('/api/subtitle?bvid=' + encodeURIComponent(id) + '&cid=' + cid);
-    via = 'cc';
+    /* B 站源不用视频 CC 字幕当歌词。
+     * CC 字幕是视频内容本身（开箱、解说、剧情片段），跟这首歌没关系：
+     * 实测播放「轨迹」时，字幕页面显示的是某段开锁视频的对白
+     * （「兄弟们啊」「来开锁了」「你看我这款锁能不能开啊」），用户直接反馈了这个问题。
+     * 所以 B 站源也统一走「歌名 + 歌手 + 时长」到正版曲库匹配，匹配不到就明说没歌词。 */
+    r = null; via = '';
   }
   // 统一降级：任何音源歌词为空都走匹配兜底（原来的 B站专属逻辑扩展到 QQ/网易云）
   if (!((r && r.lines) || []).length && title) {
@@ -1457,16 +1479,25 @@ async function loadLyrics(id, cid, title, author, isNCExplicit, durationMs, isQQ
     if (m && (m.lines || []).length) { r = m; via = 'match'; }
   }
   if (myReq !== lyricReq) return;
+  applyLyricResult(r, via);
+}
+
+/* 把一份歌词结果渲染到歌词页。换歌走 loadLyrics，用户点「重新匹配」走 rematchLyric，
+ * 两边共用这一段，避免两处各写一套 note 文案和渲染逻辑。 */
+function applyLyricResult(r, via) {
   lyricLines = (r && r.lines) || [];
   lyricType = (r && r.type) || via;
   const srcName = (r && r.source) === 'qq' ? 'QQ音乐' : '网易云';
   const note = lyricType === 'yrc' || lyricType === 'ttml'
     ? '逐字歌词 · ' + lyricType.toUpperCase() + ' · 点击跳转'
     : (via === 'match' ? '歌词来自' + srcName + '匹配 · ' + ((r && r.matched) || '') + ' · 点击跳转'
-    : (isQQ ? 'QQ 音乐歌词 · 点击跳转' : (isNC ? '网易云歌词 · 点击跳转' : 'B站 CC 字幕 · 点击跳转')));
+    : (via === 'qq' ? 'QQ 音乐歌词 · 点击跳转' : (via === 'netease' ? '网易云歌词 · 点击跳转'
+    : (via === 'cc' ? '视频字幕 · 点击跳转' : '没有匹配到歌词'))));
   $('#lyricNote').textContent = note;
   if (!lyricLines.length) {
-    $('#lyricLines').innerHTML = '<div class="lyric-empty">没有可用歌词<br>' + esc((r && r.message) || '该视频无字幕，且未匹配到歌词') + '</div>';
+    const why = (r && r.message) || '';
+    $('#lyricLines').innerHTML = '<div class="lyric-empty">没有可用歌词<br>'
+      + esc(why || '可以点右下角「重新匹配歌词」换一个候选') + '</div>';
     pushDesktopLyric(true);            // 没歌词也要让悬浮窗显示歌名，而不是上一首的残留
     return;
   }
@@ -1478,7 +1509,48 @@ async function loadLyrics(id, cid, title, author, isNCExplicit, durationMs, isQQ
     const trans = l.trans ? '<span class="lyric-trans">' + esc(l.trans) + '</span>' : '';
     return '<div class="lyric-line" data-i="' + i + '"><span class="lyric-text">' + words + '</span>' + tag + trans + '</div>';
   }).join('');
+  lyricActive = -1;
+  $('#lyricLines').scrollTop = 0;
   pushDesktopLyric(true);              // 歌词就绪，立刻把第一句推给桌面歌词
+}
+
+/* 歌词不对时的「重新匹配」：带着已试过的结果再去匹配一次，点一次换一个候选。
+ * 试完了就把名单清空，下次从头再来。 */
+async function rematchLyric() {
+  const s = current;
+  if (!s) { toast('还没有播放歌曲'); return; }
+  const btn = $('#lyRematch');
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '匹配中…'; }
+  try {
+    const dur = Number(s.durationMs) || (isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0);
+    const r = await api('/api/nc/lyric-match?title=' + encodeURIComponent(s.title || '')
+      + '&author=' + encodeURIComponent(s.author || '')
+      + '&duration=' + (dur || 0)
+      + '&exclude=' + encodeURIComponent(lyricExclude.join(',')));
+    if (!r || !((r.lines) || []).length) {
+      if (lyricExclude.length) {
+        lyricExclude = [];                     // 换了一圈，下次从第一个重新开始
+        toast((r && r.message) || '没有更多匹配结果，已重置');
+      } else {
+        toast((r && r.message) || '没有匹配到歌词');
+      }
+      return;
+    }
+    if (r.matchedId) lyricExclude.push(String(r.matchedId));
+    lyTabsToLyric();                           // 有结果就切回歌词页，别停在「歌曲信息」
+    applyLyricResult(r, 'match');
+    toast('已换一个匹配结果：' + ((r.matched) || ''));
+  } catch (e) {
+    toast('重新匹配失败：' + (e.message || ''));
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = old || '重新匹配歌词'; }
+  }
+}
+/* 歌词页有两个标签，重新匹配成功后要保证用户看得到结果 */
+function lyTabsToLyric() {
+  const tab = document.querySelector('.ly-tabs button[data-ly="lyric"]');
+  if (tab && !tab.classList.contains('on')) tab.click();
 }
 function updateLyricHighlight() {
   if (!lyricLines.length) return;
@@ -2690,7 +2762,7 @@ async function loadFolders() {
 }
 
 /* ---------- 歌单详情（二级页面） ---------- */
-const PD_KIND = { nc: '网易云歌单', bili: 'B 站收藏夹', local: '本机歌单' };
+const PD_KIND = { nc: '网易云歌单', bili: 'B 站收藏夹', local: '本机歌单', artist: '歌手' };
 function renderPdHead() {
   const s = pdState;
   const img = $('#pdCover');
@@ -3101,7 +3173,17 @@ function renderDailyRec(rec, loadingText) {
       const row = songRow(s2, i, 'dailyRecList');
       const reason = s2._reason || '';
       if (!reason) return row;
-      return row.replace(/<\/div>\s*$/, '') + '<div class="dr-reason">' + esc(reason) + '</div></div>';
+      /* 推荐理由不能作为网格的第 8 个子元素追加在行尾：.song-row 是 7 列网格，
+       * 第 8 个元素会被挤到隐式第二行（只占第 1 列 42px 宽），每行凭空高出 35px，
+       * 表现就是「行距太大」。改为塞进歌名格子做第二行，行高与普通列表一致。 */
+      const a = row.indexOf('<div class="name">');
+      const b = row.indexOf('</div><div class="artist">');
+      if (a < 0 || b < a) return row;
+      const inner = row.slice(a + '<div class="name">'.length, b);
+      return row.slice(0, a)
+        + '<div class="name two-line"><span class="nm-l1">' + inner + '</span>'
+        + '<span class="name-reason">' + esc(reason) + '</span></div>'
+        + row.slice(b + '</div>'.length);
     }).join('');
   }
 
@@ -3132,15 +3214,57 @@ async function loadDailyRec(force) {
 
   if (isToday && !force) {
     renderDailyRec(cached);
+    (cached.list || []).forEach(x => { if (x && x.id) recSeenIds.add(x.id); });
+    prefetchRecBatches();          // 首屏渲染完就在后台先备好下一批
     return;
   }
   renderDailyRec(null, '正在按你的口味生成今日推荐…');
   try {
     const rec = await buildDailyRecommend(!!force);
     renderDailyRec(rec);
+    prefetchRecBatches();          // 同上：先把下一批备好，换的时候就不用等
   } catch (e) {
     box.innerHTML = '<div class="empty">推荐生成失败：' + esc(e.message || '未知错误') + '</div>';
   }
+}
+
+/* ==================== 「换一批」预生成 ====================
+ * 用户反馈：点「换一批」要现算，得干等几秒才出新歌。
+ * 做法：渲染完当批之后，在后台排队把后面几批先算好（recBatches）。
+ * 点换一批时直接从队列里取，取完再补一个，正常使用永远是秒切。
+ * 预生成的批次用 recSeenIds 去重，保证批与批之间不重复推歌。 */
+const REC_PREFETCH = 2;      // 常备几批
+let recBatches = [];
+let recPrefetching = false;
+
+function prefetchRecBatches() {
+  if (recPrefetching) return;
+  recPrefetching = true;
+  (async () => {
+    try {
+      while (recBatches.length < REC_PREFETCH) {
+        const rec = await buildDailyRecommend(true, { keepCache: true });
+        if (!rec || !(rec.list || []).length) break;
+        recBatches.push(rec);
+      }
+    } catch (e) {
+      /* 预生成失败无所谓，用户点「换一批」时会走同步生成 */
+    } finally {
+      recPrefetching = false;
+    }
+  })();
+}
+
+/* 取下一批：队列里有就秒切；没有就现算（并把它从队列里摘掉，避免重复出现） */
+async function nextRecBatch() {
+  if (recBatches.length) {
+    const rec = recBatches.shift();
+    prefetchRecBatches();          // 立刻补一个，保持常备
+    return rec;
+  }
+  const rec = await buildDailyRecommend(true);
+  recBatches = recBatches.filter(r => r !== rec);
+  return rec;
 }
 
 async function loadDiscoverMix() {
@@ -3288,6 +3412,9 @@ let searchType = 'song';
 let searchPlResults = [];
 /* 歌单双源累积状态：QQ / 网易云 各自一列，翻页往对应列追加 */
 let plMix = { qq: [], nc: [], more: { qq: true, nc: true } };
+/* 歌手双源累积状态：结构与歌单一致（B站没有歌手概念，只查 QQ / 网易云） */
+let arMix = { qq: [], nc: [], more: { qq: true, nc: true }, err: { qq: '', nc: '' } };
+let searchArResults = [];
 /* 无限滚动状态：滑到底自动加载下一页，结果累加而不是替换 */
 let srchMore = false;      // 还有没有更多
 let srchBusy = false;      // 正在加载，防重复触发
@@ -3412,6 +3539,11 @@ async function doSearch(page = 1) {
   $('#searchTitle').textContent = '搜索「' + searchKeyword + '」';
   const kw = encodeURIComponent(searchKeyword);
 
+  /* 三种结果类型共用这一块区域：进门前先把非当前类型的容器全收起来，
+   * 否则「歌单 → 歌手」切换时会残留上一类的空网格撑出高度。 */
+  ['#searchPlGrid', '#searchArGrid'].forEach(s => { const el = $(s); if (el) el.style.display = 'none'; });
+  ['#searchPlMore', '#searchArMore'].forEach(s => setLoadMore(s, 'none'));
+
   /* ---------- 歌曲：三源聚合（不再需要手动换源） ---------- */
   if (searchType === 'song' && searchAggregate()) {
     return doSearchMix(kw, isFirst, page);
@@ -3454,6 +3586,53 @@ async function doSearch(page = 1) {
     }
     renderSearchPlaylists();
     updateLoadMore('#searchPlMore', searchPlResults.length, '个歌单');
+    return;
+  }
+
+  /* ---------- 歌手搜索（QQ + 网易云 双源聚合） ----------
+   * 与歌单同一套形态：两源各一列、卡片网格、触底加载。
+   * B 站没有"歌手"这个维度，所以不参与（歌单同理）。 */
+  if (searchType === 'artist') {
+    $('#searchList').style.display = 'none';
+    $('#searchMore').style.display = 'none';
+    $('#searchArGrid').style.display = 'grid';
+    $('#searchPager').style.display = 'none';
+
+    if (isFirst) {
+      $('#searchSub').textContent = '正在同时搜索 QQ音乐 / 网易云 歌手…';
+      arMix = { qq: [], nc: [], more: { qq: true, nc: true }, err: { qq: '', nc: '' } };
+    }
+
+    const [qqR, ncR] = await Promise.all([
+      arMix.more.qq ? fetchSafe(() => api('/api/qq/search-artist?keyword=' + kw + '&page=' + page)) : null,
+      arMix.more.nc ? fetchSafe(() => api('/api/nc/search-artist?keyword=' + kw + '&page=' + page)) : null
+    ]);
+
+    const qqList = (qqR && qqR.list) || [];
+    const ncList = (ncR && ncR.list) || [];
+    if (qqList.length) arMix.qq = arMix.qq.concat(qqList); else arMix.more.qq = false;
+    if (ncList.length) arMix.nc = arMix.nc.concat(ncList); else arMix.more.nc = false;
+
+    // 记下失败原因：QQ 未登录/被限流时要在副标题里说清楚，而不是让用户以为"没这个人"
+    if (!qqList.length && qqR && qqR.code !== 0) arMix.err.qq = qqR.message || 'QQ 音乐歌手搜索失败';
+    else if (!qqR) arMix.err.qq = 'QQ 音乐歌手搜索请求失败';
+    if (!ncList.length && ncR && ncR.code !== 0) arMix.err.nc = ncR.message || '网易云歌手搜索失败';
+
+    srchMore = arMix.more.qq || arMix.more.nc;
+    searchArResults = arMix.qq.concat(arMix.nc);
+
+    if (!searchArResults.length) {
+      const msg = arMix.err.qq || arMix.err.nc || '';
+      $('#searchArGrid').innerHTML = '<div class="empty">没有找到相关歌手'
+        + (msg ? '<br><span class="sub">' + esc(msg) + '</span>' : '') + '</div>';
+      $('#searchSub').textContent = msg || '没有找到相关歌手';
+    } else {
+      let sub = '共 ' + searchArResults.length + ' 位歌手 · QQ ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
+      if (arMix.err.qq) sub += ' · QQ 音乐：' + arMix.err.qq;
+      $('#searchSub').textContent = sub;
+    }
+    renderSearchArtists();
+    updateLoadMore('#searchArMore', searchArResults.length, '位歌手');
     return;
   }
 
@@ -3510,17 +3689,20 @@ function updateLoadMore(sel, cur, unit) {
 async function tryLoadMoreSearch() {
   if (srchBusy || !srchMore || view !== 'search' || !searchKeyword) return;
   srchBusy = true;
-  const sel = searchType === 'playlist' ? '#searchPlMore' : '#searchMore';
-  updateLoadMore(sel, searchType === 'playlist' ? searchPlResults.length : (window._searchResults || []).length,
-    searchType === 'playlist' ? '个歌单' : '条');
+  const isPl = searchType === 'playlist';
+  const isAr = searchType === 'artist';
+  const sel = isPl ? '#searchPlMore' : (isAr ? '#searchArMore' : '#searchMore');
+  const cur = isPl ? searchPlResults.length : (isAr ? searchArResults.length : (window._searchResults || []).length);
+  const unit = isPl ? '个歌单' : (isAr ? '位歌手' : '条');
+  updateLoadMore(sel, cur, unit);
   try {
     await doSearch(searchPage + 1);
   } catch (e) {
     srchMore = false;
   } finally {
     srchBusy = false;
-    updateLoadMore(sel, searchType === 'playlist' ? searchPlResults.length : (window._searchResults || []).length,
-      searchType === 'playlist' ? '个歌单' : '条');
+    const cur2 = isPl ? searchPlResults.length : (isAr ? searchArResults.length : (window._searchResults || []).length);
+    updateLoadMore(sel, cur2, unit);
   }
 }
 (function bindSearchScroll() {
@@ -3617,6 +3799,94 @@ function renderSearchPlaylists() {
       if (p) toggleSaveSearchPlaylist(p);
     };
   });
+}
+
+/* ============ 歌手搜索结果（与歌单同形态：两源分列 + 卡片网格） ============ */
+function renderSearchArtists() {
+  const grid = $('#searchArGrid');
+  if (!grid) return;
+  if (!searchArResults.length) {
+    grid.innerHTML = '<div class="empty">没有找到相关歌手</div>';
+    return;
+  }
+
+  const cardHtml = (a, idx) => {
+    const alias = a.alias || '';
+    const bits = [];
+    if (a.songCount) bits.push(a.songCount + ' 首');
+    if (a.albumCount) bits.push(a.albumCount + ' 张专辑');
+    const sub = alias || bits.join(' · ');
+    /* 不叠来源角标：列头已经写了「QQ 音乐 / 网易云」，圆形头像上压角标反而糊住脸。
+     * 歌曲数/专辑数放到名字下面一行。 */
+    return '<div class="pl-card ar-card" data-sar="' + idx + '" title="查看 ' + esc(a.name) + ' 的热门歌曲">'
+      + '<div class="pl-cover">'
+      + (a.cover ? '<img src="' + esc(pic(a.cover)) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : '')
+      + '<div class="pl-cover-ph">' + ico('user') + '</div>'
+      + '</div>'
+      + '<div class="pl-name">' + esc(a.name) + '</div>'
+      + '<div class="pl-count">' + esc(sub) + '</div>'
+      + '</div>';
+  };
+
+  const cols = [];
+  let idx = 0;
+  if (arMix.qq.length) {
+    const cards = arMix.qq.map(a => cardHtml(a, idx++)).join('');
+    cols.push({ key: 'qq', name: 'QQ 音乐', n: arMix.qq.length, html: cards });
+  }
+  if (arMix.nc.length) {
+    const cards = arMix.nc.map(a => cardHtml(a, idx++)).join('');
+    cols.push({ key: 'nc', name: '网易云', n: arMix.nc.length, html: cards });
+  }
+
+  grid.className = 'sr-grid ' + (cols.length === 1 ? 'sr-grid-1' : 'sr-grid-2');
+  grid.innerHTML = cols.map(c =>
+    '<div class="sr-col">'
+    + '<div class="sr-col-head"><span class="sr-col-name">' + c.name + '</span>'
+    + '<span class="sr-col-n">' + c.n + ' 位</span></div>'
+    + '<div class="sr-col-body pl-col-body" data-col="' + c.key + '">' + c.html + '</div>'
+    + '</div>'
+  ).join('');
+
+  // 列内触底加载（与歌单一致）
+  grid.querySelectorAll('.sr-col-body').forEach(b => {
+    b.addEventListener('scroll', () => {
+      if (b.scrollTop + b.clientHeight < b.scrollHeight - 80) return;
+      tryLoadMoreSearch();
+    }, { passive: true });
+  });
+
+  $$('#searchArGrid .ar-card').forEach(card => {
+    card.onclick = () => {
+      const a = searchArResults[Number(card.dataset.sar)];
+      if (a) openArtist(a.source === 'qq' ? 'qq' : 'nc', a.id, a);
+    };
+  });
+}
+
+/* 歌手页：复用歌单详情那套页面（封面 + 标题 + 歌曲列表 + 播放全部）。
+ * 只把 kind 换掉，让标题栏显示「歌手」。 */
+async function openArtist(src, id, fallback) {
+  const f = fallback || {};
+  const srcName = src === 'qq' ? 'QQ 音乐' : '网易云';
+  pdState = {
+    kind: 'artist', id: String(id), name: f.name || '歌手', cover: f.cover || '',
+    count: f.songCount || 0, creator: srcName, desc: '', play: null, list: []
+  };
+  go('pl-detail');
+  renderPdHead();
+  $('#pdList').innerHTML = '<div class="loading">正在加载歌手的热门歌曲…</div>';
+
+  const url = (src === 'qq' ? '/api/qq/artist-songs?id=' : '/api/nc/artist-songs?id=') + encodeURIComponent(id);
+  const r = await api(url).catch(e => ({ code: -1, message: '加载失败：' + (e.message || ''), list: [] }));
+  if (String(pdState.id) !== String(id)) return;   // 期间已切到别的页面
+  pdState.list = r.list || [];
+  if (r.name) pdState.name = r.name;
+  if (r.cover && !pdState.cover) pdState.cover = r.cover;
+  if (r.desc) pdState.desc = r.desc;
+  if (pdState.list.length) pdState.count = pdState.list.length;
+  renderPdHead();
+  renderSimple($('#pdList'), pdState.list, r.message || '这个歌手暂时没有可播放的歌曲');
 }
 
 /* 收藏 / 取消收藏搜索出来的歌单（按来源归到「网易云歌单」或「QQ 音乐歌单」分类） */
@@ -4186,6 +4456,7 @@ function bind() {
   };
   $('#lyricClose').onclick = () => toggleLyric(false);
   $('#lyComment').onclick = () => openComments(current);
+  if ($('#lyRematch')) $('#lyRematch').onclick = () => rematchLyric();
   $$('.ly-tabs button').forEach(b => b.onclick = () => switchLyTab(b.dataset.ly));
   $('#cmBack').onclick = () => back();
   $('#cmMore').onclick = () => loadComments(cmState.page + 1);
@@ -4274,7 +4545,12 @@ function bind() {
     try { m.currentTime = d * e.target.value / 1000; } catch (x) {}
     if (m === audio) updateLyricHighlight();
   });
-  $('#volume').addEventListener('input', e => { audio.volume = Number(e.target.value) / 100; });
+  // 音量一并落盘：以前每次启动都回到 80%，调过音量的用户每次都要重调
+  $('#volume').addEventListener('input', e => {
+    audio.volume = Number(e.target.value) / 100;
+    library.settings.volume = Number(e.target.value);
+    saveLibrary();
+  });
   $('#drawerList').addEventListener('click', e => {
     const del = e.target.closest('[data-del]');
     if (del) { e.stopPropagation(); queue.splice(Number(del.dataset.del), 1); if (qIndex >= queue.length) qIndex = queue.length - 1; renderDrawer(); return; }
@@ -4644,7 +4920,13 @@ async function init() {
     });
     if (dirty) saveLibrary();
   })();
-  applyTheme(); audio.volume = 0.8;
+  applyTheme();
+  // 音量恢复：设置里存的是 0-100，缺省 80
+  const vol = Number(library.settings.volume);
+  const volPct = Number.isFinite(vol) && vol >= 0 && vol <= 100 ? vol : 80;
+  audio.volume = volPct / 100;
+  { const ve = $('#volume'); if (ve) ve.value = volPct; }
+  applyMode(library.settings.playMode || 0, false);   // 恢复上次的播放模式（随机/单曲循环）
   viewStack = ['discover']; viewPos = 0;
   bind(); syncLoginUI(); loadDiscover();
   initDrNav();   // 今日推荐横排的左右翻页按钮
@@ -4675,12 +4957,15 @@ async function init() {
   const rdShuffle = $('#dailyRecShuffle');
   if (rdShuffle) {
     rdShuffle.onclick = async () => {
-      rdShuffle.disabled = true;
-      rdShuffle.textContent = '生成中…';
+      // 队列里备好了就直接切，不闪「生成中…」，这是预生成的全部意义
+      const ready = recBatches.length > 0;
+      if (!ready) { rdShuffle.disabled = true; rdShuffle.textContent = '生成中…'; }
       try {
         _knownCache = null;              // 重建前先让已知库失效
-        const rec = await buildDailyRecommend(true);
-        renderDailyRec(rec);             // 必须重绘，否则界面还是旧数据
+        const rec = await nextRecBatch(); // 优先取预生成的批次
+        library.dailyRec = rec;           // 切过去的那批才是「今天看到的」，重启后要还原它
+        saveLibrary();
+        renderDailyRec(rec);              // 必须重绘，否则界面还是旧数据
         toast('今日推荐换好了');
       } catch (e) { toast('换一批失败：' + (e.message || '')); }
       finally { rdShuffle.disabled = false; rdShuffle.textContent = '换一批'; }

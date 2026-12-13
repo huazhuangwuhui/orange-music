@@ -157,16 +157,19 @@
       <!-- 搜索结果 -->
       <div class="view" id="view-search" style="display:none">
         <div class="page-head"><h2 id="searchTitle">搜索音乐</h2><div class="sub" id="searchSub">在上方输入关键词，搜索 B 站视频音源</div></div>
-        <!-- 搜索类型切换：默认搜歌曲；切到歌单只对网易云/QQ 生效（B站没有歌单） -->
+        <!-- 搜索类型切换：歌曲 / 歌单 / 歌手；歌单与歌手只对网易云/QQ 生效（B站没有这俩概念） -->
         <div class="search-tabs" id="searchTabs">
           <button class="st-tab on" data-st="song">歌曲</button>
           <button class="st-tab" data-st="playlist">歌单</button>
+          <button class="st-tab" data-st="artist">歌手</button>
           <span class="st-hint" id="stHint"></span>
         </div>
         <div class="song-list" id="searchList"></div>
         <div class="load-more" id="searchMore" style="display:none"></div>
         <div class="playlist-grid" id="searchPlGrid" style="display:none"></div>
         <div class="load-more" id="searchPlMore" style="display:none"></div>
+        <div class="playlist-grid" id="searchArGrid" style="display:none"></div>
+        <div class="load-more" id="searchArMore" style="display:none"></div>
         <div class="pager" id="searchPager" style="display:none"><button class="btn" id="searchPrev">上一页</button><span id="searchPageInfo"></span><button class="btn" id="searchNext">下一页</button></div>
       </div>
 
@@ -390,7 +393,11 @@
         </div>
         <div class="lyric-right" id="lyricLines"><div class="lyric-empty">播放歌曲后显示歌词</div></div>
         <div class="ly-info" id="lyInfo" style="display:none"></div>
-        <div class="lyric-note" id="lyricNote">逐字歌词 · 点击歌词可跳转</div>
+        <div class="lyric-foot">
+          <div class="lyric-note" id="lyricNote">逐字歌词 · 点击歌词可跳转</div>
+          <!-- 歌词对不上时点这里：带走已试过的结果再匹配一次，点一次换一个 -->
+          <button class="ly-rematch" id="lyRematch" type="button" title="歌词不对？换一个匹配结果">重新匹配歌词</button>
+        </div>
       </div>
     </div>
   </div>
@@ -401,15 +408,19 @@
     <div class="drawer-body" id="drawerList"></div>
   </div>
 
-  <!-- 底部播放条（通栏铺满，类似 QQ 音乐） -->
+  <!-- 底部播放条（通栏铺满）。布局参照用户给的参考图：
+       左＝封面 + 歌名/歌手 + 第二行小操作；中＝走带控制（含音量）+ 进度条；
+       右＝音质 / 音效 / 桌面歌词 / 播放队列。 -->
   <footer class="player">
     <div class="p-song">
       <div class="p-cover" id="pCover" title="点击查看歌词"><span class="p-cover-hint">词</span></div>
       <div class="p-meta"><div class="p-title" id="pTitle">还没有播放的歌曲</div><div class="p-artist" id="pArtist">选择音源开始收听</div></div>
-      <button class="icon-btn like" id="btnLike" title="收藏"><svg class="ico"><use href="#i-heart"/></svg></button>
-      <button class="icon-btn has-badge" id="btnComment" title="查看评论"><svg class="ico"><use href="#i-comment"/></svg><i class="cnt-badge" id="cmCount"></i></button>
-      <button class="icon-btn" id="btnMv" title="看这首歌的 MV"><svg class="ico"><use href="#i-mv"/></svg><i class="mv-dot" id="mvDot"></i></button>
-      <button class="icon-btn" id="btnDownload" title="下载当前歌曲"><svg class="ico"><use href="#i-download"/></svg></button>
+      <div class="p-actions">
+        <button class="icon-btn like" id="btnLike" title="收藏"><svg class="ico"><use href="#i-heart"/></svg></button>
+        <button class="icon-btn has-badge" id="btnComment" title="查看评论"><svg class="ico"><use href="#i-comment"/></svg><i class="cnt-badge" id="cmCount"></i></button>
+        <button class="icon-btn" id="btnMv" title="看这首歌的 MV"><svg class="ico"><use href="#i-mv"/></svg><i class="mv-dot" id="mvDot"></i></button>
+        <button class="icon-btn" id="btnDownload" title="下载当前歌曲"><svg class="ico"><use href="#i-download"/></svg></button>
+      </div>
     </div>
     <div class="p-center">
       <div class="p-controls">
@@ -417,6 +428,9 @@
         <button class="icon-btn big" id="btnPrev" title="上一首"><svg class="ico"><use href="#i-prev"/></svg></button>
         <button class="play-btn" id="btnPlay" title="播放/暂停"><svg class="ico fill"><use href="#i-play"/></svg></button>
         <button class="icon-btn big" id="btnNext" title="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
+        <span class="p-gap"></span>
+        <button class="icon-btn" id="btnVol" title="静音/取消静音"><svg class="ico"><use href="#i-volume"/></svg></button>
+        <input type="range" id="volume" min="0" max="100" value="80">
       </div>
       <div class="p-progress">
         <span class="time" id="curTime">00:00</span>
@@ -425,11 +439,9 @@
       </div>
     </div>
     <div class="p-right">
-      <button class="icon-btn" id="btnVol" title="静音/取消静音"><svg class="ico"><use href="#i-volume"/></svg></button>
-      <input type="range" id="volume" min="0" max="100" value="80">
+      <span class="quality" id="qualityTag">标准</span>
       <button class="eq-tag" id="btnEqTag" title="音效均衡">EQ</button>
       <button class="dl-toggle" id="btnDesktopLyric" title="桌面歌词">词</button>
-      <span class="quality" id="qualityTag">标准</span>
       <button class="icon-btn" id="btnDrawer" title="播放队列"><svg class="ico"><use href="#i-queue"/></svg></button>
     </div>
   </footer>

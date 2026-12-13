@@ -24,7 +24,6 @@ const ROOT = path.join(__dirname, '..');
 // GitHub 会把 asset 名里的非 ASCII 字符直接剔除，所以远端统一用英文名
 const ASSETS = [
   { file: path.join(ROOT, 'dist', `橙汁音乐_${VERSION}_x64.msix`), name: `OrangeJuiceMusic_${VERSION}_x64.msix` },
-  { file: path.join(ROOT, 'dist', `橙汁音乐-${VERSION}-绿色版.zip`), name: `OrangeJuiceMusic_${VERSION}_portable.zip` },
   { file: path.join(ROOT, '发布', 'OrangeJuiceMusic.cer'), name: 'OrangeJuiceMusic.cer' }
 ];
 
@@ -44,8 +43,8 @@ const BODY = [
   '',
   '### 安装说明',
   '',
-  '- **绿色版**：下载 zip 解压即用，无需安装',
   '- **MSIX**：需先导入 `OrangeJuiceMusic.cer` 证书到「受信任的根证书颁发机构」，再安装 msix',
+  '- 只提供安装版，不再发布绿色版（免安装包）',
   '',
   '### 声明',
   '',

@@ -30,7 +30,7 @@ print(json.dumps({
         "## 这次最大的变化：播放引擎不再是独立进程\n\n"
         "- 原来要额外拉起一个 Node 运行时跑引擎；现在引擎编译进主程序，进程内直接监听 127.0.0.1，"
         "省掉一整套运行时和约 30MB 安装体积。\n"
-        "- 安装包 98MB → 66MB，绿色版 98MB → 66MB，解压后 252MB → 170MB。\n"
+        "- 安装包 98MB → 66MB，解压后 252MB → 170MB。\n"
         "- 播放、搜索、歌词、下载、更新全部走本机回环地址，不再占用额外端口进程。\n\n"
         "## 你不需要做任何迁移\n\n"
         "- 登录态、歌单、听歌记录、下载历史都在原位置，覆盖安装后直接沿用。\n\n"
@@ -42,8 +42,8 @@ print(json.dumps({
         "- 改成左右翻页按钮（鼠标移上去才浮出，一次翻一屏，到头自动收起）。\n"
         "- 修掉部分曲目没有封面导致的空白方块：能借到同名专辑封面就补上，借不到显示音符占位。\n\n"
         "## 安装\n\n"
-        "1. 解压后先运行「安装-橙汁音乐.bat」（会自动请求管理员权限并导入证书）。\n"
-        "2. 也可以走绿色版压缩包，解压即用。\n"
+        "1. 运行「安装-橙汁音乐.bat」（会自动请求管理员权限并导入证书）。\n"
+        "2. 只提供安装版，绿色版已停止发布。\n"
     ),
 }, ensure_ascii=False))
 PY
@@ -80,7 +80,6 @@ upload() {   # upload <本地文件> <远端文件名> <Content-Type>
 }
 
 upload "$REL/橙汁音乐_${VER}_x64.msix"          "OrangeJuiceMusic_${VER}_x64.msix"        "application/octet-stream"
-upload "$REL/橙汁音乐-${VER}-绿色版.zip"        "OrangeJuiceMusic_${VER}_portable.zip"    "application/zip"
 upload "$REL/OrangeJuiceMusic.cer"              "OrangeJuiceMusic.cer"                    "application/x-x509-ca-cert"
 
 echo "完成：草稿 Release「$TAG」已就绪，去网页点 Publish 即可公开"
