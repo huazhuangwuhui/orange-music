@@ -633,22 +633,35 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             // 收藏的别人的歌单不在 GetPlaylistByUin 里，要单独读一次；失败不影响自建歌单
             var fav = new JsonArray();
+            string favErr = "";
             try
             {
-                var favRes = await FavPlaylistsAsync();
+                fav = await FavPlaylistsAsync();
+                var seenFav = new HashSet<string>();
+                var uniq = new JsonArray();
                 foreach (var x in fav)
                 {
                     var id = J.Str(x, "id");
-                    if (id.Length > 0 && seen.Add(id)) fav.Add(x.DeepClone());
+                    if (id.Length > 0 && !seen.Contains(id) && seenFav.Add(id)) uniq.Add(x.DeepClone());
                 }
+                /* 说明：这里必须覆盖 fav 本身，不能再 fav.Add 到 fav 上——
+                 * 原来写成 foreach (var x in fav) { fav.Add(...) }，
+                 * 边遍历边往同一个集合加元素，JsonArray 会抛「集合已修改」，
+                 * 被外层 catch 静默吞掉，结果收藏歌单永远读不出来（用户反馈过）。
+                 * 现在改成先收集到 uniq 再赋值，并且把错误带出去给人看。 */
+                fav = uniq;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                favErr = ex.Message;
+                CzLog.Error("warn", "qq", "读取收藏歌单失败", ex.Message);
+            }
 
             var list = new JsonArray();
             foreach (var x in own) list.Add(x.DeepClone());
             foreach (var x in fav) list.Add(x.DeepClone());
 
-            return new JsonObject
+            var ok = new JsonObject
             {
                 ["code"] = 0,
                 ["list"] = list,
@@ -656,6 +669,8 @@ namespace OrangeJuiceMusic.Engine.Sources
                 ["own"] = own.Count,
                 ["fav"] = fav.Count
             };
+            if (favErr.Length > 0) ok["favError"] = favErr;
+            return ok;
         }
 
         /// <summary>

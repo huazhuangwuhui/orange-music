@@ -19,7 +19,7 @@
     <Product>橙汁音乐</Product>
     <Company>橙汁音乐</Company>
     <AssemblyTitle>橙汁音乐</AssemblyTitle>
-    <FileVersion>1.12.0.0</FileVersion>
+    <FileVersion>1.12.0.1</FileVersion>
     <Version>1.12.0</Version>
     <EnableMsixTooling>true</EnableMsixTooling>
   </PropertyGroup>
