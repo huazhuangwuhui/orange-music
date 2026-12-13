@@ -1,0 +1,1449 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+
+namespace OrangeJuiceMusic.Engine
+{
+    /// <summary>能按歌名搜歌、按 id 取歌词的源，用于跨源歌词兜底匹配</summary>
+    internal interface ILyricProvider
+    {
+        string SourceId { get; }
+        Task<List<JsonObject>> SearchForLyricAsync(string query, int limit);
+        Task<(string type, JsonArray lines)> LyricByIdAsync(string rawId);
+    }
+}
+
+namespace OrangeJuiceMusic.Engine.Sources
+{
+    /// <summary>
+    /// 云端音源 A（路由前缀 /api/nc）—— 与旧引擎 netease-core.js 行为一一对应。
+    ///
+    /// 路由前缀保持 "nc" 不变：前端 4200 行 JS 与歌曲 id 前缀（nc-）都依赖它。
+    /// </summary>
+    internal sealed class SourceA : ICzSource, ICzStatusProvider, ILyricProvider
+    {
+        public const string Base = "https://music.163.com";
+        public const string Iface = "https://interface.music.163.com";
+
+        private static readonly string[] KeepCookies =
+            { "MUSIC_U", "MUSIC_R_T", "MUSIC_A", "__csrf", "NMTID", "_ntes_nuid", "__remember_me", "_iuqxldmzr_" };
+
+        private readonly CloudHttp _http;
+        private readonly CzEngine _engine;
+        private JsonNode _profile;
+        private readonly object _profileLock = new();
+
+        public string SourceId => "nc";
+
+        public SourceA(CzEngine engine)
+        {
+            _engine = engine;
+            var file = Path.Combine(CzPaths.DataDir, "cloudA-cookies.json");
+            MigrateLegacyCookieFile(file);
+            _http = new CloudHttp(file, Base + "/");
+        }
+
+        /// <summary>兼容升级：旧引擎的登录态直接接管，用户不用重新登录</summary>
+        private static void MigrateLegacyCookieFile(string target)
+        {
+            try
+            {
+                if (File.Exists(target)) return;
+                var legacy = Path.Combine(CzPaths.DataDir, "netease" + "-cookies.json");
+                if (!File.Exists(legacy)) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(legacy, target, false);
+            }
+            catch { }
+        }
+
+        /* ================= 路由 ================= */
+
+        public async Task<bool> HandleAsync(CzRequest req, string p, CzResponse res)
+        {
+            // 通用评论入口：按 source 分流
+            if (p == "/api/comments")
+            {
+                var src = (req.Q("source") ?? "bili").ToLowerInvariant();
+                if (src != "nc" && src != "netease") return false;
+                res.SetJson(await CommentsAsync(req.Q("id"), req.QInt("page", 1)));
+                return true;
+            }
+
+            if (!p.StartsWith("/api/nc/", StringComparison.Ordinal)) return false;
+
+            switch (p)
+            {
+                case "/api/nc/status":
+                    res.SetJson(new JsonObject
+                    {
+                        ["logged"] = IsLogged(),
+                        ["profile"] = await GetProfileAsync()
+                    });
+                    return true;
+
+                case "/api/nc/search":
+                    res.SetJson(await SearchAsync(req.Q("keyword") ?? "", req.QInt("page", 1)));
+                    return true;
+
+                case "/api/nc/search-playlist":
+                    res.SetJson(await SearchPlaylistsAsync(req.Q("keyword") ?? "", req.QInt("page", 1)));
+                    return true;
+
+                case "/api/nc/suggest":
+                    res.SetJson(await SuggestAsync(req.Q("keyword") ?? ""));
+                    return true;
+
+                case "/api/nc/recommend":
+                    res.SetJson(await RecommendAsync());
+                    return true;
+
+                case "/api/nc/playlist":
+                    res.SetJson(await PlaylistDetailAsync(req.Q("id")));
+                    return true;
+
+                case "/api/nc/toplist":
+                    res.SetJson(await ToplistAsync(req.Q("id")));
+                    return true;
+
+                case "/api/nc/user-playlists":
+                    res.SetJson(await UserPlaylistsAsync());
+                    return true;
+
+                case "/api/nc/likelist":
+                    res.SetJson(await LikeListAsync());
+                    return true;
+
+                case "/api/nc/songurl":
+                    res.SetJson(await SongUrlAsync(req.Q("id"), req.Q("level")));
+                    return true;
+
+                case "/api/nc/stream":
+                    res.SetJson(await StreamAsync(req.Q("id"), req.Q("level")));
+                    return true;
+
+                case "/api/nc/lyric":
+                    res.SetJson(await LyricAsync(req.Q("id")));
+                    return true;
+
+                case "/api/nc/lyric-match":
+                    res.SetJson(await MatchLyricAsync(req.Q("title"), req.Q("author"), req.Q("duration")));
+                    return true;
+
+                case "/api/nc/comments":
+                    res.SetJson(await CommentsAsync(req.Q("id"), req.QInt("page", 1)));
+                    return true;
+
+                case "/api/nc/import-cookie":
+                    res.SetJson(await ImportCookieAsync(req.Q("cookie") ?? ""));
+                    return true;
+
+                case "/api/nc/logout":
+                    res.SetJson(Logout());
+                    return true;
+
+                case "/api/nc/qr/generate":
+                    res.SetJson(await QrGenerateAsync());
+                    return true;
+
+                case "/api/nc/qr/poll":
+                    res.SetJson(await QrPollAsync(req.Q("key")));
+                    return true;
+
+                case "/api/nc/browser-login":
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = false,
+                        ["message"] = "内置浏览器登录已停用，请使用「粘贴 Cookie」或扫码登录"
+                    });
+                    return true;
+
+                case "/api/nc/scan-info":
+                    res.SetJson(new JsonObject
+                    {
+                        ["logged"] = IsLogged(),
+                        ["profile"] = _profile?.DeepClone(),
+                        ["alive"] = false,
+                        ["message"] = "后台浏览器桥未启用"
+                    });
+                    return true;
+            }
+
+            return false;
+        }
+
+        /* ================= 登录态 ================= */
+
+        public bool IsLogged()
+        {
+            return _http.GetCookie("MUSIC_U") != null
+                || _http.GetCookie("MUSIC_R_T") != null
+                || _http.GetCookie("__csrf") != null;
+        }
+
+        public JsonNode Profile()
+        {
+            lock (_profileLock) return _profile?.DeepClone();
+        }
+
+        private async Task<JsonNode> GetProfileAsync(bool force = false)
+        {
+            if (!force)
+            {
+                lock (_profileLock) if (_profile != null) return _profile.DeepClone();
+            }
+            if (!IsLogged())
+            {
+                lock (_profileLock) _profile = null;
+                return null;
+            }
+
+            var d = await WeapiPostAsync("/weapi/w/nuser/account/get", new JsonObject());
+            var acc = d?["account"];
+            if (acc != null)
+            {
+                var p = new JsonObject
+                {
+                    ["uid"] = J.Num(acc, "id"),
+                    ["name"] = J.Str(d, "profile.nickname", "用户"),
+                    ["avatar"] = J.Str(d, "profile.avatarUrl"),
+                    ["vip"] = J.Num(acc, "vipType") > 0
+                };
+                lock (_profileLock) _profile = p;
+            }
+            return Profile();
+        }
+
+        private async Task<JsonObject> ImportCookieAsync(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return new JsonObject { ["ok"] = false, ["logged"] = IsLogged(), ["message"] = "Cookie 为空" };
+
+            foreach (var seg in Regex.Split(raw, @";\s*"))
+            {
+                int i = seg.IndexOf('=');
+                if (i <= 0) continue;
+                _http.SetCookie(seg.Substring(0, i), seg.Substring(i + 1));
+            }
+            _http.Save();
+            if (IsLogged()) await GetProfileAsync(true);
+
+            var logged = IsLogged();
+            var prof = Profile();
+            return new JsonObject
+            {
+                ["ok"] = logged,
+                ["logged"] = logged,
+                ["profile"] = prof?.DeepClone(),
+                ["message"] = logged
+                    ? (prof != null ? "登录成功" : "凭证已保存，但没能验证通过，可能已失效")
+                    : "Cookie 里没有找到登录凭证，请把整段 Cookie 都复制过来"
+            };
+        }
+
+        private JsonObject Logout()
+        {
+            _http.Clear();
+            lock (_profileLock) _profile = null;
+            return new JsonObject { ["ok"] = true };
+        }
+
+        /* ================= 扫码登录 ================= */
+
+        private sealed class QrState
+        {
+            public string Key = "";
+            public long At;
+        }
+
+        private static QrState _qr;
+        private static readonly object QrLock = new();
+
+        private async Task<JsonObject> QrGenerateAsync()
+        {
+            var r = await _http.SendAsync(Iface + "/api/login/qrcode/unikey?type=1", absorbCookies: true);
+            var key = J.Str(r.Json, "unikey");
+            if (string.IsNullOrEmpty(key))
+            {
+                return new JsonObject
+                {
+                    ["code"] = -1,
+                    ["png"] = "",
+                    ["message"] = J.Str(r.Json, "message", "获取登录 key 失败，请稍后重试")
+                };
+            }
+
+            var url = "https://music.163.com/login?codekey=" + key;
+            lock (QrLock) _qr = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+
+            return new JsonObject
+            {
+                ["key"] = key,
+                ["url"] = url,
+                ["png"] = QrCode.DataUrl(url, 240)
+            };
+        }
+
+        private async Task<JsonObject> QrPollAsync(string key)
+        {
+            QrState st;
+            lock (QrLock) st = _qr;
+
+            if (string.IsNullOrEmpty(key) || (st != null && st.Key != key))
+                return Msg("expired", "二维码已失效，请刷新");
+            if (st == null)
+            {
+                st = new QrState { Key = key, At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                lock (QrLock) _qr = st;
+            }
+
+            var r = await _http.SendAsync(
+                Iface + "/api/login/qrcode/client/login?key=" + Uri.EscapeDataString(key) + "&type=1",
+                absorbCookies: true);
+            var d = r.Json;
+            int code = (int)J.Num(d, "code", -1);
+            _http.AbsorbCookies(r, J.Str(d, "cookie"));
+
+            if (IsLogged())
+            {
+                lock (QrLock) _qr = null;
+                var p = await GetProfileAsync(true);
+                return new JsonObject
+                {
+                    ["status"] = "ok",
+                    ["message"] = "登录成功",
+                    ["profile"] = p?.DeepClone() ?? new JsonObject { ["name"] = "用户" }
+                };
+            }
+
+            switch (code)
+            {
+                case 803:
+                    await Task.Delay(800);
+                    _http.AbsorbCookies(r, J.Str(d, "cookie"));
+                    if (IsLogged())
+                    {
+                        lock (QrLock) _qr = null;
+                        var p = await GetProfileAsync(true);
+                        return new JsonObject
+                        {
+                            ["status"] = "ok",
+                            ["message"] = "登录成功",
+                            ["profile"] = p?.DeepClone() ?? new JsonObject { ["name"] = "用户" }
+                        };
+                    }
+                    return Msg("scanned", "已确认，正在写入登录凭证…");
+                case 801:
+                    return Msg("waiting", "请用手机 App 扫码");
+                case 802:
+                    return Msg("scanned", "已扫码，请在手机上确认");
+                case 800:
+                    lock (QrLock) _qr = null;
+                    return Msg("expired", "二维码已过期，请刷新");
+                case 8821:
+                    lock (QrLock) _qr = null;
+                    return new JsonObject
+                    {
+                        ["status"] = "risk",
+                        ["risk"] = true,
+                        ["message"] = "对方风控拦截了扫码登录，请改用「粘贴 Cookie」"
+                    };
+            }
+
+            if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - st.At > 180000)
+            {
+                lock (QrLock) _qr = null;
+                return Msg("expired", "二维码已过期，请刷新");
+            }
+
+            return new JsonObject { ["status"] = "unknown", ["message"] = "等待扫码确认…", ["code"] = code };
+        }
+
+        private static JsonObject Msg(string status, string message) =>
+            new() { ["status"] = status, ["message"] = message };
+
+        /* ================= 搜索 ================= */
+
+        private async Task<JsonNode> WeapiPostAsync(string endpoint, JsonObject data, int retry = 2)
+        {
+            data ??= new JsonObject();
+            var csrf = _http.GetCookie("__csrf") ?? "";
+            data["csrf_token"] = csrf;
+
+            JsonNode result = null;
+            for (int attempt = 0; attempt <= retry; attempt++)
+            {
+                // 每次重试都重新生成签名：同一份签名重放更容易被判为空响应
+                var body = ParamCrypto.Build(data.ToJsonString());
+                var r = await _http.SendAsync(Base + endpoint, "POST", body);
+                result = r.Json;
+
+                bool empty = r.Status == 200 && string.IsNullOrEmpty(r.Text);
+                var code = J.Num(result, "code", 0);
+                if (empty || code == -2)
+                {
+                    if (attempt < retry) await Task.Delay(180 * (attempt + 1));
+                    continue;
+                }
+                // 405 是频控，退避重试
+                if (code == 405 && attempt < retry)
+                {
+                    await Task.Delay(700);
+                    continue;
+                }
+                break;
+            }
+            return result;
+        }
+
+        private async Task<JsonNode> GetJsonAsync(string url, int retry = 2)
+        {
+            JsonNode result = null;
+            for (int attempt = 0; attempt <= retry; attempt++)
+            {
+                var r = await _http.SendAsync(url);
+                result = r.Json;
+                if (r.Status == 200 && !string.IsNullOrEmpty(r.Text) && J.Num(result, "code", 0) != -2)
+                    return result;
+                if (attempt < retry) await Task.Delay(180 * (attempt + 1));
+            }
+            return result;
+        }
+
+        private static string Strip(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var t = Regex.Replace(s, "<[^>]*>", "");
+            return t.Replace("&amp;", "&");
+        }
+
+        private static string Sec(double ms)
+        {
+            var secs = (long)Math.Max(0, Math.Floor(ms / 1000.0));
+            return (secs / 60).ToString("00") + ":" + (secs % 60).ToString("00");
+        }
+
+        private static string Https(string u) =>
+            string.IsNullOrEmpty(u) ? "" : u.StartsWith("http://", StringComparison.Ordinal) ? "https://" + u.Substring(7) : u;
+
+        private static JsonObject MapSong(JsonNode s)
+        {
+            if (s == null) return null;
+
+            var artistsNode = J.At(s, "artists") ?? J.At(s, "ar");
+            var names = new List<string>();
+            if (artistsNode is JsonArray arr)
+                foreach (var a in arr)
+                {
+                    var n = J.Str(a, "name");
+                    if (!string.IsNullOrEmpty(n)) names.Add(n);
+                }
+
+            var albumNode = J.At(s, "album") ?? J.At(s, "al");
+            var albumName = Strip(J.Str(albumNode, "name"));
+            var pic = Https(J.Str(albumNode, "picUrl"));
+            if (string.IsNullOrEmpty(pic)) pic = Https(J.Str(s, "picUrl"));
+
+            double durMs = J.Dbl(s, "duration");
+            if (durMs <= 0) durMs = J.Dbl(s, "dt");
+
+            var o = new JsonObject
+            {
+                ["id"] = "nc-" + J.Str(s, "id"),
+                ["rawId"] = J.Num(s, "id"),
+                ["source"] = "netease",
+                ["title"] = Strip(J.Str(s, "name")),
+                ["author"] = Strip(string.Join(" / ", names)),
+                ["album"] = albumName,
+                ["pic"] = pic,
+                ["duration"] = Sec(durMs),
+                ["durationMs"] = (long)durMs,
+                ["play"] = J.Num(s, "popularity"),
+                ["desc"] = ""
+            };
+            var fee = J.At(s, "fee");
+            if (fee != null) o["fee"] = J.Num(s, "fee");
+            return o;
+        }
+
+        private async Task<JsonNode> SearchAsync(string keyword, int page)
+        {
+            page = page < 1 ? 1 : page;
+            var d = await WeapiPostAsync("/weapi/search/get", new JsonObject
+            {
+                ["s"] = keyword ?? "",
+                ["type"] = 1,
+                ["offset"] = (page - 1) * 30,
+                ["limit"] = 30
+            });
+
+            var code = J.Num(d, "code", -1);
+            if (code != 0 && code != 200)
+                return new JsonObject
+                {
+                    ["code"] = code,
+                    ["message"] = J.Str(d, "message", "搜索失败"),
+                    ["list"] = new JsonArray()
+                };
+
+            var rawSongs = new List<JsonNode>();
+            if (J.At(d, "result.songs") is JsonArray songsArr)
+                foreach (var s in songsArr) if (s != null) rawSongs.Add(s);
+
+            var songs = rawSongs.Select(MapSong).Where(x => x != null).ToList();
+
+            // 搜索结果不再直接给封面，批量补一次
+            if (rawSongs.Count > 0)
+            {
+                try
+                {
+                    var ids = rawSongs.Select(s => J.Num(s, "id")).Where(x => x > 0).ToList();
+                    if (ids.Count > 0)
+                    {
+                        var cJson = "[" + string.Join(",", ids.Select(i => "{\"id\":" + i + "}")) + "]";
+                        var idsJson = "[" + string.Join(",", ids) + "]";
+                        var det = await WeapiPostAsync("/weapi/v3/song/detail", new JsonObject
+                        {
+                            ["c"] = cJson,
+                            ["ids"] = idsJson
+                        });
+
+                        var byId = new Dictionary<long, string>();
+                        if (J.At(det, "songs") is JsonArray detSongs)
+                            foreach (var ds in detSongs)
+                            {
+                                var u = Https(J.Str(ds, "al.picUrl"));
+                                if (!string.IsNullOrEmpty(u)) byId[J.Num(ds, "id")] = u;
+                            }
+
+                        for (int i = 0; i < songs.Count && i < rawSongs.Count; i++)
+                        {
+                            if (string.IsNullOrEmpty(J.Str(songs[i], "pic"))
+                                && byId.TryGetValue(J.Num(rawSongs[i], "id"), out var u2))
+                                songs[i]["pic"] = u2;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            var list = new JsonArray();
+            foreach (var s in songs) list.Add(s);
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["list"] = list,
+                ["page"] = page,
+                ["more"] = J.At(d, "result.hasMore") != null && J.Str(d, "result.hasMore") == "true",
+                ["count"] = J.Num(d, "result.songCount")
+            };
+        }
+
+        private async Task<JsonNode> SearchPlaylistsAsync(string keyword, int page)
+        {
+            page = page < 1 ? 1 : page;
+            var d = await WeapiPostAsync("/weapi/search/get", new JsonObject
+            {
+                ["s"] = keyword ?? "",
+                ["type"] = 1000,
+                ["offset"] = (page - 1) * 30,
+                ["limit"] = 30
+            });
+
+            var code = J.Num(d, "code", -1);
+            if (code != 0 && code != 200)
+                return new JsonObject
+                {
+                    ["code"] = code,
+                    ["message"] = J.Str(d, "message", "搜索失败"),
+                    ["list"] = new JsonArray()
+                };
+
+            var list = new JsonArray();
+            if (J.At(d, "result.playlists") is JsonArray arr)
+                foreach (var p in arr)
+                {
+                    if (p == null) continue;
+                    var cover = Https(J.Str(p, "coverImgUrl"));
+                    if (string.IsNullOrEmpty(cover)) cover = Https(J.Str(p, "picUrl"));
+                    var desc = Strip(J.Str(p, "description"));
+                    if (desc.Length > 120) desc = desc.Substring(0, 120);
+                    list.Add(new JsonObject
+                    {
+                        ["id"] = "ncp-" + J.Str(p, "id"),
+                        ["rawId"] = J.Num(p, "id"),
+                        ["source"] = "netease",
+                        ["name"] = Strip(J.Str(p, "name")),
+                        ["cover"] = cover,
+                        ["count"] = J.Num(p, "trackCount"),
+                        ["playCount"] = J.Num(p, "playCount"),
+                        ["creator"] = Strip(J.Str(p, "creator.nickname")),
+                        ["desc"] = desc
+                    });
+                }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["list"] = list,
+                ["page"] = page,
+                ["more"] = J.Str(d, "result.hasMore") == "true",
+                ["count"] = J.Num(d, "result.playlistCount")
+            };
+        }
+
+        private async Task<JsonNode> SuggestAsync(string keyword)
+        {
+            var kw = (keyword ?? "").Trim();
+            if (kw.Length == 0) return new JsonObject { ["code"] = 0, ["list"] = new JsonArray() };
+
+            var d = await WeapiPostAsync("/weapi/search/suggest/web", new JsonObject
+            {
+                ["s"] = kw,
+                ["limit"] = 8
+            });
+
+            var code = J.Num(d, "code", -1);
+            if (code != 0 && code != 200)
+            {
+                var fb = await SearchAsync(kw, 1);
+                var outList = new JsonArray();
+                if (J.At(fb, "list") is JsonArray fl)
+                    foreach (var x in fl.Take(6)) outList.Add(x?.DeepClone());
+                return new JsonObject { ["code"] = 0, ["list"] = outList };
+            }
+
+            var list = new JsonArray();
+            if (J.At(d, "result.songs") is JsonArray arr)
+                foreach (var s in arr.Take(6))
+                {
+                    if (s == null) continue;
+                    var names = new List<string>();
+                    if (J.At(s, "artists") is JsonArray ars)
+                        foreach (var a in ars)
+                        {
+                            var n = J.Str(a, "name");
+                            if (!string.IsNullOrEmpty(n)) names.Add(n);
+                        }
+                    list.Add(new JsonObject
+                    {
+                        ["id"] = "nc-" + J.Str(s, "id"),
+                        ["rawId"] = J.Num(s, "id"),
+                        ["source"] = "netease",
+                        ["title"] = Strip(J.Str(s, "name")),
+                        ["author"] = Strip(string.Join(" / ", names)),
+                        ["album"] = Strip(J.Str(s, "album.name")),
+                        ["pic"] = Https(J.Str(s, "album.picUrl")),
+                        ["durationMs"] = J.Num(s, "duration"),
+                        ["duration"] = Sec(J.Dbl(s, "duration")),
+                        ["play"] = 0
+                    });
+                }
+
+            return new JsonObject { ["code"] = 0, ["list"] = list };
+        }
+
+        /* ================= 歌单 ================= */
+
+        private async Task<JsonNode> RecommendAsync()
+        {
+            var toplistTask = GetJsonAsync(Base + "/api/toplist/detail");
+            var personalizedTask = WeapiPostAsync("/weapi/personalized", new JsonObject { ["limit"] = 8 });
+            await Task.WhenAll(toplistTask, personalizedTask);
+
+            var toplist = toplistTask.Result;
+            var personalized = personalizedTask.Result;
+
+            var hot = new JsonArray();
+            long firstHotId = 0;
+            var hl = J.At(toplist, "list") as JsonArray;
+            if (hl != null)
+                foreach (var l in hl.Take(6))
+                {
+                    if (l == null) continue;
+                    if (firstHotId == 0) firstHotId = J.Num(l, "id");
+                    hot.Add(new JsonObject
+                    {
+                        ["id"] = J.Num(l, "id"),
+                        ["name"] = J.Str(l, "title"),
+                        ["cover"] = J.Str(l, "coverImgUrl"),
+                        ["count"] = J.Num(l, "trackCount")
+                    });
+                }
+            var songs = new JsonArray();
+            if (firstHotId > 0)
+            {
+                var top = await ToplistAsync(firstHotId.ToString(CultureInfo.InvariantCulture));
+                if (J.At(top, "list") is JsonArray tracks)
+                    foreach (var t in tracks.Take(20)) songs.Add(t?.DeepClone());
+            }
+
+            var playlists = new JsonArray();
+            if (J.At(personalized, "result") is JsonArray pl)
+                foreach (var p in pl)
+                {
+                    if (p == null) continue;
+                    playlists.Add(new JsonObject
+                    {
+                        ["id"] = J.Num(p, "id"),
+                        ["name"] = J.Str(p, "name"),
+                        ["cover"] = J.Str(p, "picUrl"),
+                        ["count"] = J.Num(p, "trackCount")
+                    });
+                }
+
+            return new JsonObject { ["code"] = 0, ["hot"] = hot, ["songs"] = songs, ["playlists"] = playlists };
+        }
+
+        /// <summary>
+        /// 歌单详情。
+        /// ⚠️ 必须用 v6 接口：老接口对同一歌单返回残缺的 trackCount/trackIds（"只显示 20 首"的根因）。
+        /// 拿到 trackIds 后按 200 一批走 song/detail 补齐，再按原始顺序还原。
+        /// </summary>
+        private async Task<JsonNode> PlaylistDetailAsync(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return new JsonObject { ["code"] = -1, ["message"] = "缺少歌单 ID" };
+
+            var raw = await GetJsonAsync(Base + "/api/v6/playlist/detail?id=" + Uri.EscapeDataString(id) + "&n=1000");
+            var res = J.At(raw, "playlist");
+
+            if (res == null)
+            {
+                var old = await GetJsonAsync(Base + "/api/playlist/detail?id=" + Uri.EscapeDataString(id));
+                res = J.At(old, "result");
+                if (res == null)
+                    return new JsonObject { ["code"] = J.Num(raw, "code", -1), ["message"] = "歌单读取失败" };
+            }
+
+            var trackIds = new List<long>();
+            if (J.At(res, "trackIds") is JsonArray tids)
+                foreach (var t in tids)
+                {
+                    var v = t is JsonObject ? J.Num(t, "id") : J.Num(new JsonObject { ["v"] = t?.DeepClone() }, "v");
+                    if (v > 0) trackIds.Add(v);
+                }
+
+            var list = new JsonArray();
+            if (trackIds.Count > 0)
+            {
+                const int Batch = 200;
+                var byId = new Dictionary<long, JsonObject>();
+                for (int i = 0; i < trackIds.Count; i += Batch)
+                {
+                    var ids = trackIds.Skip(i).Take(Batch).ToList();
+                    try
+                    {
+                        var det = await WeapiPostAsync("/weapi/v3/song/detail", new JsonObject
+                        {
+                            ["c"] = "[" + string.Join(",", ids.Select(x => "{\"id\":" + x + "}")) + "]",
+                            ["ids"] = "[" + string.Join(",", ids) + "]"
+                        });
+                        if (J.At(det, "songs") is JsonArray songs)
+                            foreach (var sd in songs)
+                            {
+                                var m = MapSong(sd);
+                                if (m != null) byId[J.Num(sd, "id")] = m;
+                            }
+                    }
+                    catch { }
+                }
+
+                foreach (var tid in trackIds)
+                    if (byId.TryGetValue(tid, out var m)) list.Add(m);
+
+                // 封面兜底：detail 偶尔缺封面，用歌单里自带的 tracks 补
+                var missing = false;
+                foreach (var x in list) if (string.IsNullOrEmpty(J.Str(x, "pic"))) { missing = true; break; }
+                if (missing)
+                {
+                    var fallback = new Dictionary<long, string>();
+                    if (J.At(res, "tracks") is JsonArray rt)
+                        foreach (var t in rt)
+                        {
+                            var u = Https(J.Str(t, "al.picUrl"));
+                            if (!string.IsNullOrEmpty(u)) fallback[J.Num(t, "id")] = u;
+                        }
+                    foreach (var x in list)
+                        if (string.IsNullOrEmpty(J.Str(x, "pic")) && fallback.TryGetValue(J.Num(x, "rawId"), out var u))
+                            x["pic"] = u;
+                }
+            }
+            else if (J.At(res, "tracks") is JsonArray tracks)
+            {
+                foreach (var t in tracks)
+                {
+                    var m = MapSong(t);
+                    if (m != null) list.Add(m);
+                }
+            }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["name"] = J.Str(res, "name"),
+                ["cover"] = J.Str(res, "coverImgUrl"),
+                ["creator"] = J.Str(res, "creator.nickname"),
+                ["playCount"] = J.Num(res, "playCount"),
+                ["trackCount"] = J.Num(res, "trackCount", list.Count),
+                ["description"] = J.Str(res, "description"),
+                ["list"] = list
+            };
+        }
+
+        private async Task<JsonNode> ToplistAsync(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) id = "3778678";
+            var d = await GetJsonAsync(Base + "/api/v6/playlist/detail?id=" + Uri.EscapeDataString(id) + "&n=1000");
+            var list = new JsonArray();
+            var ids = new List<long>();
+            if (J.At(d, "playlist.trackIds") is JsonArray tids)
+                foreach (var t in tids)
+                {
+                    var v = t is JsonObject ? J.Num(t, "id") : 0;
+                    if (v > 0) ids.Add(v);
+                }
+
+            if (ids.Count > 0)
+            {
+                var det = await WeapiPostAsync("/weapi/v3/song/detail", new JsonObject
+                {
+                    ["c"] = "[" + string.Join(",", ids.Take(100).Select(x => "{\"id\":" + x + "}")) + "]",
+                    ["ids"] = "[" + string.Join(",", ids.Take(100)) + "]"
+                });
+                if (J.At(det, "songs") is JsonArray songs)
+                    foreach (var s in songs)
+                    {
+                        var m = MapSong(s);
+                        if (m != null) list.Add(m);
+                    }
+            }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["name"] = J.Str(d, "playlist.name"),
+                ["list"] = list,
+                ["songs"] = list.DeepClone()
+            };
+        }
+
+        private async Task<JsonNode> UserPlaylistsAsync()
+        {
+            if (!IsLogged())
+                return new JsonObject { ["code"] = -1, ["message"] = "请先登录", ["list"] = new JsonArray() };
+
+            var prof = await GetProfileAsync();
+            var d = await WeapiPostAsync("/weapi/user/playlist", new JsonObject
+            {
+                ["uid"] = J.Num(prof, "uid"),
+                ["limit"] = 100,
+                ["offset"] = 0
+            });
+
+            var code = J.Num(d, "code", -1);
+            if (code != 0 && code != 200)
+                return new JsonObject { ["code"] = code, ["message"] = "用户歌单读取失败", ["list"] = new JsonArray() };
+
+            var items = new List<(JsonObject o, bool like)>();
+            if (J.At(d, "playlist") is JsonArray arr)
+                foreach (var p in arr)
+                {
+                    if (p == null) continue;
+                    var like = J.Num(p, "specialType") == 5;
+                    items.Add((new JsonObject
+                    {
+                        ["id"] = J.Num(p, "id"),
+                        ["name"] = J.Str(p, "name"),
+                        ["cover"] = J.Str(p, "coverImgUrl"),
+                        ["count"] = J.Num(p, "trackCount"),
+                        ["like"] = like
+                    }, like));
+                }
+
+            var list = new JsonArray();
+            foreach (var it in items.OrderByDescending(x => x.like ? 1 : 0)) list.Add(it.o);
+            return new JsonObject { ["code"] = 0, ["list"] = list };
+        }
+
+        private async Task<JsonNode> LikeListAsync()
+        {
+            if (!IsLogged())
+                return new JsonObject { ["code"] = -1, ["message"] = "请先登录", ["list"] = new JsonArray() };
+
+            var prof = await GetProfileAsync();
+            var d = await WeapiPostAsync("/weapi/user/playlist", new JsonObject
+            {
+                ["uid"] = J.Num(prof, "uid"),
+                ["limit"] = 100,
+                ["offset"] = 0
+            });
+
+            long likeId = 0;
+            if (J.At(d, "playlist") is JsonArray arr)
+                foreach (var p in arr)
+                    if (J.Num(p, "specialType") == 5) { likeId = J.Num(p, "id"); break; }
+
+            if (likeId == 0) return new JsonObject { ["code"] = 0, ["ids"] = new JsonArray() };
+
+            var det = await GetJsonAsync(Base + "/api/playlist/detail?id=" + likeId);
+            var res = J.At(det, "result");
+            var ids = new JsonArray();
+
+            var tids = J.At(res, "trackIds") as JsonArray;
+            if (tids != null && tids.Count > 0)
+                foreach (var t in tids)
+                {
+                    var v = t is JsonObject ? J.Num(t, "id") : 0;
+                    if (v > 0) ids.Add(v);
+                }
+            else if (J.At(res, "tracks") is JsonArray tracks)
+                foreach (var s in tracks)
+                {
+                    var v = J.Num(s, "id");
+                    if (v > 0) ids.Add(v);
+                }
+
+            return new JsonObject { ["code"] = 0, ["ids"] = ids, ["playlistId"] = likeId };
+        }
+
+        /* ================= 播放地址 ================= */
+
+        private async Task<JsonNode> SongUrlAsync(string id, string level)
+        {
+            var raw = Regex.Replace(id ?? "", "^nc-", "");
+            if (string.IsNullOrEmpty(raw)) return new JsonObject { ["code"] = -1, ["message"] = "缺少歌曲 ID" };
+            var lv = string.IsNullOrEmpty(level) ? "exhigh" : level;
+
+            var d = await WeapiPostAsync("/weapi/song/enhance/player/url/v1", new JsonObject
+            {
+                ["ids"] = "[" + raw + "]",
+                ["level"] = lv,
+                ["encodeType"] = "mp3"
+            });
+            var item = J.At(d, "data.0");
+
+            if (string.IsNullOrEmpty(J.Str(item, "url")) && lv != "standard")
+            {
+                d = await WeapiPostAsync("/weapi/song/enhance/player/url/v1", new JsonObject
+                {
+                    ["ids"] = "[" + raw + "]",
+                    ["level"] = "standard",
+                    ["encodeType"] = "mp3"
+                });
+                item = J.At(d, "data.0");
+            }
+
+            if (string.IsNullOrEmpty(J.Str(item, "url")))
+            {
+                var r = await GetJsonAsync(Base + "/api/song/enhance/player/url/v1?id=" + raw
+                    + "&ids=%5B" + raw + "%5D&level=standard&encodeType=mp3");
+                item = J.At(r, "data.0");
+            }
+
+            var url = J.Str(item, "url");
+            if (string.IsNullOrEmpty(url))
+                return new JsonObject
+                {
+                    ["code"] = -2,
+                    ["message"] = J.Str(item, "message", "没有可用音源（该歌曲可能需要登录/会员或已下架）")
+                };
+
+            var quality = J.Str(item, "level", lv) + " · " + Math.Round(J.Dbl(item, "br") / 1000) + " kbps";
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["url"] = url,
+                ["quality"] = quality,
+                ["size"] = J.Num(item, "size"),
+                ["fee"] = J.Num(item, "fee")
+            };
+        }
+
+        /// <summary>把真实地址换成短期 token，前端只看到 /audio/xxx</summary>
+        private async Task<JsonNode> StreamAsync(string id, string level)
+        {
+            var r = await SongUrlAsync(id, level);
+            if (J.Num(r, "code", -1) != 0) return r;
+
+            var url = J.Str(r, "url");
+            var token = _engine.Tokens.AddAudio(url, Base + "/", netease: true);
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["src"] = "/audio/" + token,
+                ["quality"] = J.Str(r, "quality")
+            };
+        }
+
+        /* ================= 歌词 ================= */
+
+        private static string LyricCacheFile(string key) =>
+            Path.Combine(CzPaths.DataDir, "cache", "lyric", CzPaths.Md5Hex(key) + ".json");
+
+        private async Task<(string type, JsonArray lines)> FetchLyricAsync(string rawId)
+        {
+            var url = Base + "/api/song/lyric?id=" + Regex.Replace(rawId ?? "", "^nc-", "")
+                      + "&lv=1&kv=1&tv=-1&rv=-1&yv=1";
+
+            LyricParsers.Parsed best = null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                var r = await _http.SendAsync(url);
+                var p = LyricParsers.Pick(r.Json ?? new JsonObject());
+                if (!p.Empty) return (p.Type, p.Lines);
+                best = p;
+                if (attempt < 2) await Task.Delay(150 * (attempt + 1));
+            }
+            return (best?.Type ?? "", best?.Lines ?? new JsonArray());
+        }
+
+        public async Task<(string type, JsonArray lines)> LyricByIdAsync(string rawId) =>
+            await FetchLyricAsync(rawId);
+
+        private async Task<JsonNode> LyricAsync(string id)
+        {
+            var rawId = Regex.Replace(id ?? "", "^nc-", "");
+            if (string.IsNullOrEmpty(rawId))
+                return new JsonObject { ["code"] = -1, ["message"] = "缺少歌曲 ID", ["lines"] = new JsonArray() };
+
+            var cf = LyricCacheFile("nc-" + rawId);
+            JsonNode outJson = null;
+
+            try
+            {
+                var (type, lines) = await FetchLyricAsync(rawId);
+                outJson = new JsonObject { ["code"] = 0, ["type"] = type, ["lines"] = lines?.DeepClone() ?? new JsonArray() };
+
+                if (lines != null && lines.Count > 0)
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(cf)!);
+                        File.WriteAllText(cf, outJson.ToJsonString(), new UTF8Encoding(false));
+                    }
+                    catch { }
+                    return outJson;
+                }
+            }
+            catch (Exception ex)
+            {
+                outJson = new JsonObject { ["code"] = -1, ["message"] = ex.Message, ["lines"] = new JsonArray() };
+            }
+
+            // 接口异常或空结果 → 读缓存兜底，断网时仍能看到上次的歌词
+            try
+            {
+                if (File.Exists(cf))
+                {
+                    var cached = Json.Parse(File.ReadAllText(cf));
+                    if (J.At(cached, "lines") is JsonArray cl && cl.Count > 0)
+                    {
+                        var o = cached.DeepClone() as JsonObject;
+                        if (o != null) o["fromCache"] = true;
+                        return o ?? cached;
+                    }
+                }
+            }
+            catch { }
+
+            return outJson;
+        }
+
+        /* ================= 跨源歌词匹配 ================= */
+
+        private static readonly Regex CoverWords = new(
+            @"(翻唱|cover|dj|remix|伴奏|纯音乐|type\s*beat|beat|inst\.?|instrumental|降调|升调|加速|减速|slowed|reverb|夜店|串烧|合集|试听|片段|钢琴版|吉他版|八音盒|口琴|纯享|饭制|ai翻唱)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static string CleanTitle(string title)
+        {
+            var s = title ?? "";
+            var quoted = Regex.Match(s, "[《〈]([^》〉]{1,30})[》〉]");
+            s = Regex.Replace(s, "【[^】]*】", " ");
+            s = Regex.Replace(s, @"\[[^\]]*\]", " ");
+            s = Regex.Replace(s, @"\([^)]*\)", " ");
+            s = Regex.Replace(s, "（[^）]*）", " ");
+            s = Regex.Replace(s, "[《》〈〉\"'“”‘’`]", " ");
+            s = Regex.Replace(s, @"(4K|8K|2160P|1080P|720P|60FPS|修复版|高清|超清|官方|完整版|现场版|Live|MV)", " ",
+                RegexOptions.IgnoreCase);
+
+            if (Regex.IsMatch(s, @"\s[-–—]\s"))
+            {
+                var parts = Regex.Split(s, @"\s[-–—]\s+").Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+                if (parts.Count >= 2) s = parts[^1];
+            }
+
+            s = Regex.Replace(s, "[|｜·•]", " ");
+            s = Regex.Replace(s, @"\s+", " ").Trim();
+
+            if (quoted.Success && quoted.Groups[1].Value.Trim().Length > 0)
+            {
+                var q = quoted.Groups[1].Value.Trim();
+                return q.Length > 40 ? q.Substring(0, 40) : q;
+            }
+            return s.Length > 40 ? s.Substring(0, 40) : s;
+        }
+
+        private static string NormText(string v)
+        {
+            var s = v ?? "";
+            try { s = s.Normalize(NormalizationForm.FormKC); } catch { }
+            s = s.ToLowerInvariant();
+            s = Regex.Replace(s, "现场|現場|演唱会|演唱會|live版", " live ");
+            s = s.Replace("&", " and ");
+            s = Regex.Replace(s, @"\b(feat|ft|featuring)\.?\b", " ");
+            s = Regex.Replace(s, "[()\\[\\]{}【】（）《》〈〉\"'“”‘’]", " ");
+            s = Regex.Replace(s, @"[^\p{L}\p{N}]+", " ");
+            s = Regex.Replace(s, @"\s+", " ").Trim();
+            return s;
+        }
+
+        private static List<string> SplitArtists(string s)
+        {
+            return Regex.Split(s ?? "", @"\s*[/,，、&]\s*|\s+(?:feat\.?|ft\.?|x)\s+", RegexOptions.IgnoreCase)
+                .Select(NormText).Where(x => x.Length > 0).ToList();
+        }
+
+        private static bool DurationCompatible(double expected, double candidate)
+        {
+            if (expected <= 0 || candidate <= 0) return false;
+            var tol = Math.Min(Math.Max(7000, Math.Round(expected * 0.06)), 15000);
+            return Math.Abs(expected - candidate) <= tol;
+        }
+
+        private sealed class TitleCandidate
+        {
+            public string Name = "";
+            public string Artist = "";
+        }
+
+        private static List<TitleCandidate> ParseTitleCandidates(string title, string uploader)
+        {
+            var raw = title ?? "";
+            var list = new List<TitleCandidate>();
+
+            void Push(string name, string artist)
+            {
+                name = Regex.Replace(name ?? "", "[《》〈〉]", "").Trim();
+                if (name.Length == 0 || name.Length > 40) return;
+                if (list.Any(o => NormText(o.Name) == NormText(name))) return;
+                list.Add(new TitleCandidate { Name = name, Artist = (artist ?? "").Trim() });
+            }
+
+            var stripped = Regex.Replace(raw, "【[^】]*】", " ");
+            stripped = Regex.Replace(stripped, @"\[[^\]]*\]", " ");
+            stripped = Regex.Replace(stripped, @"\([^)]*\)", " ");
+            stripped = Regex.Replace(stripped, "（[^）]*）", " ");
+            stripped = Regex.Replace(stripped,
+                @"(4K|8K|2160P|1080P|720P|60FPS|修复版|高清|超清|完整版|官方|MV|音乐视频|无损|高音质|动态歌词|字幕版|收藏级|画质)",
+                " ", RegexOptions.IgnoreCase);
+            stripped = stripped.Replace("|", " ").Replace("｜", " ");
+            stripped = Regex.Replace(stripped, @"\s+", " ").Trim();
+
+            var quoted = Regex.Match(raw, "[《〈]([^》〉]{1,30})[》〉]");
+            if (quoted.Success)
+            {
+                var artist = stripped.Replace(quoted.Value, " ");
+                artist = Regex.Replace(artist, "[-–—·•:：]", " ");
+                artist = Regex.Replace(artist, @"\s+", " ").Trim();
+                Push(quoted.Groups[1].Value, artist);
+            }
+
+            var parts = Regex.Split(stripped, @"\s*[-–—]\s*|\s*[·•]\s*").Select(x => x.Trim())
+                .Where(x => x.Length > 0).ToList();
+
+            if (parts.Count >= 2)
+            {
+                Push(string.Join(" ", parts.Skip(1)), parts[0]);
+                Push(parts[0], string.Join(" ", parts.Skip(1)));
+            }
+            else if (parts.Count == 1)
+            {
+                Push(parts[0], uploader);
+            }
+
+            return list;
+        }
+
+        private async Task<JsonNode> MatchLyricAsync(string title, string author, string duration)
+        {
+            var raw = title ?? "";
+            if (raw.Trim().Length == 0)
+                return new JsonObject { ["code"] = -1, ["lines"] = new JsonArray(), ["type"] = "", ["message"] = "歌名为空" };
+
+            double dur = double.TryParse(duration, NumberStyles.Any, CultureInfo.InvariantCulture, out var dv) ? dv : 0;
+            var uploader = Regex.Replace(author ?? "", @"\s*[（(].*?[)）]", "").Trim();
+            var uploaderUsable = uploader.Length > 0 && !CoverWords.IsMatch(uploader)
+                                 && !Regex.IsMatch(uploader, @"[_|]|官方|频道|搬运|音乐无限|合集|歌单|\d{4}");
+            var targets = ParseTitleCandidates(raw, uploaderUsable ? uploader : "");
+            if (targets.Count == 0)
+                return new JsonObject { ["code"] = 0, ["lines"] = new JsonArray(), ["type"] = "", ["message"] = "歌名解析失败" };
+
+            var nRaw = NormText(raw);
+
+            // 源顺序：有正版曲库的一方优先（翻唱/无版权曲目常只有那边有词），再回自己
+            var providers = LyricProviders.All
+                .OrderBy(p => p.SourceId == "nc" ? 1 : 0)
+                .ToList();
+
+            string fallbackMsg = "";
+
+            foreach (var prov in providers)
+            {
+                var cands = new List<JsonObject>();
+                var seen = new HashSet<string>();
+
+                foreach (var tg in targets.Take(2))
+                {
+                    var q = string.IsNullOrEmpty(tg.Artist) ? tg.Name : tg.Name + " " + tg.Artist;
+                    List<JsonObject> got = null;
+                    try { got = await prov.SearchForLyricAsync(q, 12); } catch { }
+                    if ((got == null || got.Count == 0) && !string.IsNullOrEmpty(tg.Artist))
+                    {
+                        try { got = await prov.SearchForLyricAsync(tg.Name, 12); } catch { }
+                    }
+                    foreach (var c in got ?? new List<JsonObject>())
+                    {
+                        var key = J.Str(c, "id");
+                        if (!seen.Add(key)) continue;
+                        cands.Add(c);
+                    }
+                    if (cands.Count >= 20) break;
+                }
+
+                var scored = new List<(JsonObject c, int sc, double delta)>();
+                foreach (var c in cands)
+                {
+                    var one = ScoreOne(c, targets, nRaw, dur);
+                    if (one != null) scored.Add(one.Value);
+                }
+                scored.Sort((x, y) =>
+                {
+                    int d = y.sc.CompareTo(x.sc);
+                    return d != 0 ? d : x.delta.CompareTo(y.delta);
+                });
+
+                foreach (var s in scored.Take(4))
+                {
+                    (string type, JsonArray lines) p;
+                    try { p = await prov.LyricByIdAsync(J.Str(s.c, "rawId")); }
+                    catch { continue; }
+                    if (p.lines == null || p.lines.Count == 0) continue;
+
+                    var t = J.Str(s.c, "title");
+                    var a = J.Str(s.c, "author");
+                    return new JsonObject
+                    {
+                        ["code"] = 0,
+                        ["type"] = p.type,
+                        ["lines"] = p.lines.DeepClone(),
+                        ["source"] = prov.SourceId,
+                        ["matched"] = t + (a.Length > 0 ? " - " + a : ""),
+                        ["matchedId"] = J.Str(s.c, "id"),
+                        ["score"] = s.sc,
+                        ["durationDelta"] = s.delta < 9e9 ? s.delta : null
+                    };
+                }
+
+                if (scored.Count > 0)
+                {
+                    var top = scored[0].c;
+                    var a = J.Str(top, "author");
+                    fallbackMsg = "已找到「" + J.Str(top, "title") + (a.Length > 0 ? " - " + a : "") + "」，但该平台未提供歌词";
+                }
+            }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["lines"] = new JsonArray(),
+                ["type"] = "",
+                ["message"] = fallbackMsg.Length > 0 ? fallbackMsg : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词"
+            };
+        }
+
+        /// <summary>三重闸门打分：歌名相似 + 歌手命中 + 时长兼容，对不上直接排除（区分原版与翻唱的关键）</summary>
+        private static (JsonObject c, int sc, double delta)? ScoreOne(
+            JsonObject c, List<TitleCandidate> targets, string nRaw, double dur)
+        {
+            var t = J.Str(c, "title");
+            var a = J.Str(c, "author");
+            if (t.Length == 0) return null;
+            if (CoverWords.IsMatch(t) || CoverWords.IsMatch(a)) return null;
+
+            var nt = NormText(t);
+            var arts = SplitArtists(a);
+            var cd = J.Dbl(c, "durationMs");
+            var durOk = dur > 0 && cd > 0 && DurationCompatible(dur, cd);
+
+            (JsonObject c, int sc, double delta)? best = null;
+
+            foreach (var tg in targets)
+            {
+                var nName = NormText(tg.Name);
+                if (nName.Length == 0) continue;
+
+                int nameScore = 0;
+                if (nt == nName) nameScore = 100;
+                else if (nRaw == nt || nRaw.EndsWith(nt, StringComparison.Ordinal)) nameScore = 85;
+                else if (nt.Length >= 2 && nRaw.Contains(nt, StringComparison.Ordinal)) nameScore = 75;
+                else if (nt.Contains(nName, StringComparison.Ordinal) || nName.Contains(nt, StringComparison.Ordinal)) nameScore = 60;
+                if (nameScore == 0) continue;
+
+                var tgArts = SplitArtists(tg.Artist);
+                int artistScore = 0;
+                if (tgArts.Count > 0)
+                {
+                    if (arts.Any(x => tgArts.Contains(x))) artistScore = 40;
+                    else if (arts.Any(x => x.Length >= 2 && tgArts.Any(y => y.Length >= 2 &&
+                                 (x.Contains(y, StringComparison.Ordinal) || y.Contains(x, StringComparison.Ordinal)))))
+                        artistScore = 25;
+                    if (artistScore == 0) continue;   // 歌手对不上＝翻唱/他人版本，排除
+                }
+                else if (nameScore < 85) continue;
+
+                if (dur > 0 && cd > 0)
+                {
+                    if (!durOk) continue;
+                }
+                else if (nameScore < 85) continue;    // 没时长信息只认强匹配
+
+                int sc = nameScore + artistScore + (durOk ? 10 : 0);
+                var play = J.Num(c, "play");
+                if (play > 0) sc += (int)Math.Min(4, Math.Log10(play + 1));
+
+                var delta = (dur > 0 && cd > 0) ? Math.Abs(dur - cd) : 9e9;
+                if (best == null || sc > best.Value.sc) best = (c, sc, delta);
+            }
+
+            return best;
+        }
+
+        /* ================= 评论 ================= */
+
+        private static string FmtDate(double sec)
+        {
+            if (sec <= 0) return "";
+            var d = sec > 1e12
+                ? DateTimeOffset.FromUnixTimeMilliseconds((long)sec).LocalDateTime
+                : DateTimeOffset.FromUnixTimeSeconds((long)sec).LocalDateTime;
+            return d.ToString("yyyy-MM-dd");
+        }
+
+        private async Task<JsonNode> CommentsAsync(string id, int page)
+        {
+            var raw = Regex.Replace(id ?? "", "^nc-", "");
+            if (string.IsNullOrEmpty(raw))
+                return new JsonObject { ["code"] = -1, ["message"] = "缺少歌曲 ID", ["list"] = new JsonArray() };
+
+            page = page < 1 ? 1 : page;
+            const int limit = 30;
+            var offset = (page - 1) * limit;
+
+            var d = await WeapiPostAsync("/weapi/v1/resource/comments/R_SO_4_" + raw, new JsonObject
+            {
+                ["rid"] = raw,
+                ["offset"] = offset,
+                ["limit"] = limit,
+                ["total"] = true
+            });
+
+            var code = J.Num(d, "code", -1);
+            if (code != 200 && code != 0)
+                return new JsonObject
+                {
+                    ["code"] = code,
+                    ["message"] = J.Str(d, "message", "评论读取失败（可能需要登录）"),
+                    ["list"] = new JsonArray()
+                };
+
+            JsonObject MapOne(JsonNode c)
+            {
+                var replies = new JsonArray();
+                if (J.At(c, "beReplied") is JsonArray br)
+                    foreach (var x in br.Where(x => !string.IsNullOrEmpty(J.Str(x, "content"))).Take(3))
+                        replies.Add(new JsonObject
+                        {
+                            ["user"] = J.Str(x, "user.nickname"),
+                            ["text"] = J.Str(x, "content")
+                        });
+
+                var time = J.Dbl(c, "time");
+                return new JsonObject
+                {
+                    ["id"] = J.Num(c, "commentId"),
+                    ["user"] = J.Str(c, "user.nickname", J.Str(c, "user.userId", "用户")),
+                    ["avatar"] = Https(J.Str(c, "user.avatarUrl")),
+                    ["text"] = J.Str(c, "content"),
+                    ["like"] = J.Num(c, "likedCount"),
+                    ["time"] = time > 0 ? FmtDate(time) : J.Str(c, "timeStr"),
+                    ["replies"] = replies
+                };
+            }
+
+            var list = new JsonArray();
+            var seen = new HashSet<long>();
+
+            if (page == 1 && J.At(d, "hotComments") is JsonArray hot)
+                foreach (var c in hot)
+                {
+                    var o = MapOne(c);
+                    o["hot"] = 1;
+                    seen.Add(J.Num(c, "commentId"));
+                    list.Add(o);
+                }
+
+            if (J.At(d, "comments") is JsonArray cs)
+                foreach (var c in cs)
+                {
+                    var cid = J.Num(c, "commentId");
+                    if (seen.Contains(cid)) continue;
+                    seen.Add(cid);
+                    list.Add(MapOne(c));
+                }
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["list"] = list,
+                ["total"] = J.Num(d, "total"),
+                ["page"] = page,
+                ["more"] = J.Str(d, "more") == "true"
+            };
+        }
+
+        /* ================= 跨源搜索适配 ================= */
+
+        public async Task<List<JsonObject>> SearchForLyricAsync(string query, int limit)
+        {
+            var node = await SearchAsync(query, 1);
+            var list = new List<JsonObject>();
+            if (J.At(node, "list") is JsonArray arr)
+                foreach (var s in arr.Take(limit))
+                    if (s is JsonObject o) list.Add(o);
+            return list;
+        }
+    }
+
+    /// <summary>歌词兜底匹配时可用源的有序列表</summary>
+    internal static class LyricProviders
+    {
+        private static readonly List<ILyricProvider> Items = new();
+
+        public static void Register(ILyricProvider p)
+        {
+            if (p == null) return;
+            if (!Items.Any(x => x.SourceId == p.SourceId)) Items.Add(p);
+        }
+
+        public static IReadOnlyList<ILyricProvider> All => Items;
+    }
+}

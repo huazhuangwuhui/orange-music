@@ -10,6 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\Engine\*.cs" />
+    <Compile Include="..\..\src\Engine\Sources\*.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 </Project>
