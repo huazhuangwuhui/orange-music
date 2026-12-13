@@ -42,3 +42,8 @@ build/_ico256.png
 
 # ===== 调试工具的临时输出 =====
 .playwright-cli/
+
+# ===== 安卓工程已独立到 ../chengzhi-music-android，本仓库只留 PC 端 =====
+android/
+engine/src/m/
+src/Engine/IBrowserBridge.cs
