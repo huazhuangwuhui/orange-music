@@ -1,10 +1,9 @@
 /* ==========================================================================
    移动端交互补丁
 
-   只做三件事，不碰 app.js 的既有逻辑：
+   只做两件事，不碰 app.js 的既有逻辑：
      1. 往顶栏注入汉堡按钮，配合 mobile.css 把侧栏变成抽屉
-     2. 提供 window.czAndroidBack 给安卓返回键用（优先关浮层，而不是直接退应用）
-     3. 点导航项后自动收起抽屉
+     2. 点导航项后自动收起抽屉
 
    桌面端（宽屏）不会注入按钮，行为完全不变。
    ========================================================================== */
@@ -56,48 +55,6 @@
     window.__czCloseNav = function () { setOpen(false); };
     window.__czIsNavOpen = function () { return app.classList.contains('nav-open'); };
   }
-
-  /* ---------------- 安卓返回键 ---------------- */
-
-  /* 返回 true 表示这次返回被界面消费掉了（安卓侧就不再退应用） */
-  window.czAndroidBack = function () {
-    // 1. 弹窗 / 确认框
-    var mask = document.querySelector('.modal-mask.show');
-    if (mask) {
-      mask.classList.remove('show');
-      return true;
-    }
-
-    // 2. 播放详情 / 歌词页
-    var lyric = document.querySelector('#lyricPage.show');
-    if (lyric) {
-      lyric.classList.remove('show');
-      return true;
-    }
-
-    // 3. 队列抽屉
-    var drawer = document.querySelector('#drawer.show');
-    if (drawer) {
-      drawer.classList.remove('show');
-      return true;
-    }
-
-    // 4. 侧栏抽屉
-    if (window.__czIsNavOpen && window.__czIsNavOpen()) {
-      window.__czCloseNav();
-      return true;
-    }
-
-    // 5. 搜索建议面板
-    var sug = document.querySelector('#suggestPanel.show, #suggestPanel.open');
-    if (sug) {
-      sug.classList.remove('show');
-      sug.classList.remove('open');
-      return true;
-    }
-
-    return false;
-  };
 
   /* ---------------- 搜索建议：提交后必须收起来 ---------------- */
 

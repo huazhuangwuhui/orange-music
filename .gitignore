@@ -43,7 +43,9 @@ build/_ico256.png
 # ===== 调试工具的临时输出 =====
 .playwright-cli/
 
-# ===== 安卓工程已独立到 ../chengzhi-music-android，本仓库只留 PC 端 =====
+# ===== 本仓库只维护 PC 端；手机工程在独立仓库，不要往这里放 =====
+# 下面三条是防御性的：万一磁盘上残留了手机工程的副本，
+# git add -A 也不会再把它扫进提交（此前已发生过两次）。
 android/
 engine/src/m/
 src/Engine/IBrowserBridge.cs
