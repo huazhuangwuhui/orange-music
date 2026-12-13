@@ -498,10 +498,15 @@ function clearFinalize(picked) {
 
 /* ============ 主入口 ============ */
 let _recBuilding = null;
+/* 今日推荐缓存版本：曲目映射/封面规则改了以后要让旧缓存作废，
+   否则用户当天看到的还是旧数据（例如封面空着）。改规则就把这个数 +1。 */
+const REC_CACHE_V = 2;
+
 async function buildDailyRecommend(force = false) {
   const today = todayStr();
   // 同一天已有缓存且不是强制重建 → 直接用
   if (!force && library.dailyRec && library.dailyRec.date === today
+      && library.dailyRec.v === REC_CACHE_V
       && Array.isArray(library.dailyRec.list) && library.dailyRec.list.length) {
     return library.dailyRec;
   }
@@ -587,6 +592,7 @@ async function buildDailyRecommend(force = false) {
     const list = clearFinalize(picked);
     const rec = {
       date: today,
+      v: REC_CACHE_V,
       list,
       cold: noData,
       artists: profile.topArtists.slice(0, 8),
@@ -3052,6 +3058,7 @@ function renderDailyRec(rec, loadingText) {
   if (!list.length) {
     cards.innerHTML = '<div class="dr-empty">暂时生成不出推荐，先去听几首歌吧</div>';
     if (box) box.innerHTML = '<div class="empty">暂时生成不出推荐</div>';
+    if (window.__drNavSync) window.__drNavSync();
     return;
   }
 
@@ -3059,20 +3066,25 @@ function renderDailyRec(rec, loadingText) {
   const rest = list.slice(1, DR_CARD_COUNT);
 
   // 大卡：左文字（标题/说明/播放键）+ 右封面，整卡可点播放全部
-  let html = '<div class="dr-card dr-card-main" data-drplay="all" title="播放今日推荐">'
+  // 封面缺失时整卡不加右侧封面区：否则右半边会留一块空底色，看着像图裂了
+  const mainCover = first ? drCover(first) : '';
+  let html = '<div class="dr-card dr-card-main' + (mainCover ? '' : ' no-cover') + '" data-drplay="all" title="播放今日推荐">'
     + '<div class="dr-card-maintext">'
     + '<div class="dr-card-big">今日推荐</div>'
     + '<div class="dr-card-desc">' + list.length + ' 首 · ' + esc((rec && rec.artists || []).slice(0, 2).join('、') || '按你的口味') + '</div>'
     + '<button class="dr-playbtn" tabindex="-1"><span>▶</span></button>'
     + '</div>'
-    + '<div class="dr-card-cover"' + (first && first.pic ? ' style="background-image:url(\'' + drCover(first) + '\')"' : '') + '></div>'
+    + (mainCover ? '<div class="dr-card-cover" style="background-image:url(\'' + mainCover + '\')"></div>' : '')
     + '</div>';
 
   // 单曲小卡
   html += rest.map((s2, i) => {
     const idx = i + 1;
+    // 没有封面就放音符占位，避免留一个空白方块
+    const coverAttr = s2.pic ? ' style="background-image:url(\'' + drCover(s2) + '\')"' : '';
     return '<div class="dr-card dr-card-song" data-drsong="' + idx + '" title="' + esc(s2.title || '') + '">'
-      + '<div class="dr-card-cover"' + (s2.pic ? ' style="background-image:url(\'' + drCover(s2) + '\')"' : '') + '>'
+      + '<div class="dr-card-cover' + (s2.pic ? '' : ' dr-cover-ph') + '"' + coverAttr + '>'
+      + (s2.pic ? '' : '<svg class="ico"><use href="#i-music"/></svg>')
       + '<span class="dr-card-play">▶</span></div>'
       + '<div class="dr-card-name">' + esc(s2.title || '') + '</div>'
       + '<div class="dr-card-artist">' + esc(s2.author || '') + '</div>'
@@ -3081,6 +3093,7 @@ function renderDailyRec(rec, loadingText) {
   }).join('');
 
   cards.innerHTML = html;
+  if (window.__drNavSync) window.__drNavSync();   // 卡片数变了，重算翻页按钮的可用状态
 
   // 完整列表（折叠区内）
   if (box) {
@@ -3114,7 +3127,8 @@ async function loadDailyRec(force) {
   const box = $('#dailyRecList');
   if (!box) return;
   const cached = library.dailyRec;
-  const isToday = cached && cached.date === todayStr() && (cached.list || []).length;
+  const isToday = cached && cached.date === todayStr()
+    && cached.v === REC_CACHE_V && (cached.list || []).length;
 
   if (isToday && !force) {
     renderDailyRec(cached);
@@ -4582,6 +4596,37 @@ function renderPresetBar() {
   const la = $('#lyricArtist'); if (la) la.textContent = s.author || '-';
 }
 
+/* 今日推荐横排的左右翻页按钮（替代底部那根滚动条）
+   行为对齐常见音乐客户端：鼠标进入这一行才浮出，一次翻一屏，到头自动收起。 */
+function initDrNav() {
+  const wrap = $('#dailyRecWrap'), row = $('#dailyRecCards');
+  const prev = $('#drNavPrev'), next = $('#drNavNext');
+  if (!wrap || !row || !prev || !next) return;
+
+  // 一屏宽度：减去一点重叠，让用户能看出"还有下一张"
+  const pageStep = () => Math.max(220, row.clientWidth - 56);
+
+  const sync = () => {
+    const max = row.scrollWidth - row.clientWidth;
+    const atStart = row.scrollLeft <= 2;
+    const atEnd = max <= 2 || row.scrollLeft >= max - 2;
+    prev.classList.toggle('is-off', atStart);
+    next.classList.toggle('is-off', atEnd);
+    // 内容不够一屏时两个按钮都不出现
+    wrap.classList.toggle('dr-nav-none', max <= 2);
+  };
+
+  prev.onclick = e => { e.stopPropagation(); row.scrollBy({ left: -pageStep(), behavior: 'smooth' }); };
+  next.onclick = e => { e.stopPropagation(); row.scrollBy({ left: pageStep(), behavior: 'smooth' }); };
+
+  row.addEventListener('scroll', sync, { passive: true });
+  window.addEventListener('resize', sync);
+  // 卡片是异步渲染的，尺寸变了要重新判断一次"到没到头"
+  if (window.ResizeObserver) new ResizeObserver(sync).observe(row);
+  window.__drNavSync = sync;
+  sync();
+}
+
 async function init() {
   const lib = await api('/api/library');
   library = Object.assign(library, lib || {});
@@ -4602,6 +4647,7 @@ async function init() {
   applyTheme(); audio.volume = 0.8;
   viewStack = ['discover']; viewPos = 0;
   bind(); syncLoginUI(); loadDiscover();
+  initDrNav();   // 今日推荐横排的左右翻页按钮
 
   // 每日推荐：查看全部 / 收起
   const rdAll = $('#dailyRecAll');

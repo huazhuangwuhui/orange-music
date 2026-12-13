@@ -112,15 +112,24 @@
             <button class="more-btn" id="dailyRecAll">查看全部 ›</button>
           </div>
         </div>
-        <!-- 卡片横排：第 1 张是「今日 30 首」大卡，后面是单曲卡 -->
-        <div class="dr-row" id="dailyRecCards">
-          <div class="dr-card dr-card-main dr-skeleton">
-            <div class="dr-card-maintext">
-              <div class="dr-card-big">今日推荐</div>
-              <div class="dr-card-desc">正在按你的口味生成…</div>
+        <!-- 卡片横排：第 1 张是「今日 30 首」大卡，后面是单曲卡。
+             左右各一个翻页按钮（悬停浮出），不再用底部滚动条当进度的做法。 -->
+        <div class="dr-row-wrap" id="dailyRecWrap">
+          <div class="dr-row" id="dailyRecCards">
+            <div class="dr-card dr-card-main dr-skeleton">
+              <div class="dr-card-maintext">
+                <div class="dr-card-big">今日推荐</div>
+                <div class="dr-card-desc">正在按你的口味生成…</div>
+              </div>
+              <div class="dr-card-cover"></div>
             </div>
-            <div class="dr-card-cover"></div>
           </div>
+          <button class="dr-nav dr-nav-prev" id="drNavPrev" type="button" title="上一页" aria-label="上一页">
+            <svg class="ico"><use href="#i-back"/></svg>
+          </button>
+          <button class="dr-nav dr-nav-next" id="drNavNext" type="button" title="下一页" aria-label="下一页">
+            <svg class="ico"><use href="#i-fwd"/></svg>
+          </button>
         </div>
         <!-- 「查看全部」展开后的完整列表（默认隐藏） -->
         <div class="dr-full" id="dailyRecFull" style="display:none">

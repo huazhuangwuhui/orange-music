@@ -799,6 +799,18 @@ namespace OrangeJuiceMusic.Engine.Sources
             return new JsonObject { ["code"] = 0, ["name"] = name, ["list"] = songs, ["total"] = songs.Count };
         }
 
+        /// <summary>标题归一：砍掉「｜《…》」「【Hi-Res】」「(Live)」这类后缀，用于同名歌曲兜底</summary>
+        private static string TitleKey(string title)
+        {
+            var t = (title ?? "").Trim();
+            foreach (var sep in new[] { "｜", "|", "【", "[", "（", "(" })
+            {
+                var i = t.IndexOf(sep, StringComparison.Ordinal);
+                if (i > 0) t = t.Substring(0, i);
+            }
+            return t.Replace(" ", "").Trim().ToLowerInvariant();
+        }
+
         private async Task<JsonNode> SearchSongsAsync(string keyword, int page, int n)
         {
             // 旧的 client_search_cp 已下线（500 空 body），换 client_search 的 search_cp。
@@ -810,6 +822,18 @@ namespace OrangeJuiceMusic.Engine.Sources
             var songs = new JsonArray();
             if (J.At(r.Json, "data.song.list") is JsonArray raw)
             {
+                // 有些曲目（无专辑单曲、DJ 版、授权版）上游 albummid 直接是空的，
+                // 封面就拼不出来。用同一批结果里「同名歌曲」的专辑 mid 兜底：
+                // 例如「魔女大冒险｜《王者荣耀》…【Hi-Res】」可以借到「魔女大冒险」的专辑封面。
+                var albumByTitle = new Dictionary<string, string>();
+                foreach (var s in raw)
+                {
+                    var am = J.Str(s, "albummid");
+                    if (am.Length == 0) continue;
+                    var k = TitleKey(HtmlTag.Replace(J.Str(s, "songname"), ""));
+                    if (k.Length >= 2 && !albumByTitle.ContainsKey(k)) albumByTitle[k] = am;
+                }
+
                 foreach (var s in raw)
                 {
                     var mid = J.Str(s, "songmid");
@@ -818,7 +842,14 @@ namespace OrangeJuiceMusic.Engine.Sources
                     if (title.Length == 0) title = HtmlTag.Replace(J.Str(s, "name"), "");
                     if (mid.Length == 0 || title.Length == 0) continue;
 
-                    songs.Add(Song(mid, title, J.Str(s, "albummid"), s));
+                    var albumMid = J.Str(s, "albummid");
+                    if (albumMid.Length == 0)
+                    {
+                        var k = TitleKey(title);
+                        if (k.Length >= 2 && albumByTitle.TryGetValue(k, out var fallback)) albumMid = fallback;
+                    }
+
+                    songs.Add(Song(mid, title, albumMid, s));
                 }
             }
 

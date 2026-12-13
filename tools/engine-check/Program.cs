@@ -761,18 +761,35 @@ namespace OrangeJuiceMusic.Engine
             return node?[field]?.ToString() ?? "";
         }
 
-        private static async Task Check(string name, Func<Task<bool>> fn)
+        /// <summary>
+        /// 跑一项检查。默认失败后重试一次：
+        /// 本机网络对上游会偶发空响应/超时，单次失败不代表回归（实测同一项在多次运行中随机失败）。
+        /// 真回归会连两次都失败，所以这样做既抗抖动又不放过问题；重试通过会明确标注出来。
+        /// </summary>
+        private static async Task Check(string name, Func<Task<bool>> fn, int retries = 1)
         {
-            try
+            for (var attempt = 0; ; attempt++)
             {
-                var ok = await fn();
-                if (ok) { _pass++; Console.WriteLine("  ✓ " + name); }
-                else { _fail++; Console.WriteLine("  ✗ " + name); }
-            }
-            catch (Exception ex)
-            {
-                _fail++;
-                Console.WriteLine("  ✗ " + name + "  → " + ex.Message);
+                string err = null;
+                bool ok = false;
+                try { ok = await fn(); }
+                catch (Exception ex) { err = ex.Message; }
+
+                if (ok)
+                {
+                    _pass++;
+                    Console.WriteLine("  ✓ " + name + (attempt > 0 ? "（第 " + (attempt + 1) + " 次才通过）" : ""));
+                    return;
+                }
+                if (attempt >= retries)
+                {
+                    _fail++;
+                    Console.WriteLine("  ✗ " + name + (err == null ? "" : "  → " + err));
+                    return;
+                }
+                Console.WriteLine("    " + name + " 第 " + (attempt + 1) + " 次没通过"
+                    + (err == null ? "" : "（" + err + "）") + "，重试…");
+                await Task.Delay(900);
             }
         }
     }
