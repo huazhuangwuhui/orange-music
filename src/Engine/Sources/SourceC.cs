@@ -83,6 +83,8 @@ namespace OrangeJuiceMusic.Engine.Sources
             lock (_lock) return _profile?.DeepClone();
         }
 
+        public Task<JsonNode> ProfileAsync(bool force) => GetProfileAsync(force);
+
         private static string UinFrom(string s)
         {
             var t = Regex.Replace(s ?? "", @"^o0*", "");

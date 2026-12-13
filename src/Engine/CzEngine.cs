@@ -88,7 +88,7 @@ namespace OrangeJuiceMusic.Engine
                 }
 
                 if (p == "/api/version") { ApiVersion(res); return; }
-                if (p == "/api/status") { ApiStatus(res); return; }
+                if (p == "/api/status") { await ApiStatus(res); return; }
 
                 if (p == "/api/log")
                 {
@@ -165,7 +165,7 @@ namespace OrangeJuiceMusic.Engine
             res.SetJson(new JsonObject { ["version"] = string.IsNullOrEmpty(v) ? "0.0.0.0" : v });
         }
 
-        private void ApiStatus(CzResponse res)
+        private async Task ApiStatus(CzResponse res)
         {
             // /api/status 是主账号（视频源）的登录态；云端音源有自己的 /api/nc/status
             var logged = false;
@@ -181,6 +181,12 @@ namespace OrangeJuiceMusic.Engine
             {
                 logged = target.IsLogged();
                 profile = target.Profile();
+                // 首次访问时缓存还是空的：补拉一次，否则前端首屏拿不到昵称头像
+                if (logged && profile == null)
+                {
+                    try { profile = await target.ProfileAsync(false); }
+                    catch (Exception ex) { CzLog.Error("warn", "status", "拉取账号资料失败：" + ex.Message); }
+                }
             }
 
             res.SetJson(new JsonObject
@@ -305,5 +311,7 @@ namespace OrangeJuiceMusic.Engine
         string StatusKey { get; }
         bool IsLogged();
         JsonNode Profile();
+        /// <summary>取账号资料；缓存为空时会主动向平台拉一次（首屏需要）</summary>
+        Task<JsonNode> ProfileAsync(bool force);
     }
 }

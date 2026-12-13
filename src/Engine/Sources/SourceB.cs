@@ -183,6 +183,8 @@ namespace OrangeJuiceMusic.Engine.Sources
             lock (_lock) return _profile?.DeepClone();
         }
 
+        public Task<JsonNode> ProfileAsync(bool force) => GetProfileAsync(force);
+
         private async Task<JsonNode> GetProfileAsync(bool force = false)
         {
             if (!force)
