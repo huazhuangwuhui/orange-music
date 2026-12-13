@@ -1044,6 +1044,9 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 播放地址 ================= */
 
+        /// <summary>给下载管理用：直接取原始音频地址（不换本地代理 token）</summary>
+        internal Task<JsonNode> ResolveAudioAsync(string id, string level) => SongUrlAsync(id, level);
+
         private async Task<JsonNode> SongUrlAsync(string id, string level)
         {
             var raw = Regex.Replace(id ?? "", "^nc-", "");

@@ -897,6 +897,10 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 播放地址 ================= */
 
+        /// <summary>给下载管理用：直接取原始音频地址（不换本地代理 token）</summary>
+        internal Task<JsonNode> ResolveAudioAsync(string id) =>
+            SongUrlAsync(Regex.Replace(id ?? "", "^qq-", ""));
+
         private async Task<JsonNode> SongUrlAsync(string mid)
         {
             if (string.IsNullOrEmpty(mid)) return new JsonObject { ["code"] = -1, ["message"] = "缺少歌曲标识" };

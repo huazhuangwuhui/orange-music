@@ -10,7 +10,7 @@
 |---|---|
 | 外壳 | WinUI 3 / Windows App SDK（.NET 9） |
 | 界面 | WebView2 嵌入本地 HTML/CSS/JS |
-| 本地引擎 | 本地 HTTP 服务（多源接口聚合） |
+| 本地引擎 | 进程内 C# HTTP 服务（多源接口聚合，自己实现 HTTP/1.1 与签名算法） |
 | 桌面歌词 | 独立分层窗口（UpdateLayeredWindow + GDI） |
 
 ## 功能
@@ -22,38 +22,36 @@
 - **托盘常驻**：关闭时可选最小化到托盘或直接退出，可记忆选择
 - **音量归一化**：通过 Web Audio 统一各音源响度
 - **自动更新**：读取 GitHub Releases 检查新版本并下载安装包
+- **边下边听**：下载管理支持进度跟踪与本地文件流式回放（Range）
 
 ## 目录结构
 
 ```
 src/                    WinUI 3 外壳
   MainWindow.xaml.cs    主窗口、WebView2 宿主、窗口拖拽与消息桥
-  EngineHost.cs         本地引擎进程管理
-  Engine/               C# 引擎（重写中，逐步替代 js 引擎）
+  EngineHost.cs         本地引擎宿主（进程内启动，不再拉起子进程）
+  Engine/               C# 引擎：HTTP 基座、媒体代理、签名算法、各音源实现
   LyricHost.cs          桌面歌词分层窗口
   TrayIcon.cs           托盘图标与右键菜单
-engine/                 本地 Node 引擎（过渡期保留）
-  server.js             服务入口
-  src/                  前端页面（HTML/CSS/JS）
+engine/src/             前端页面（HTML/CSS/JS）
 LyricHost/              桌面歌词独立进程
 build/                  图标生成、MSIX 打包、安装脚本
-tools/                  开发期辅助脚本与验证程序
-selftest.js             前端自动化测试
+tools/                  开发期验证程序（引擎自检、加密与二维码比对）
 ```
 
 ## 构建
 
-需要 .NET 9 SDK、Node.js 20+。
+需要 .NET 9 SDK。
 
 ```bash
 ./build.sh          # 编译外壳并组装输出目录
 ./release.sh        # 生成绿色版压缩包与 MSIX
 ```
 
-运行前端自测：
+打包前会先跑引擎自检（含真实网络全链路）：
 
 ```bash
-node selftest.js
+dotnet run --project tools/engine-check/engine-check.csproj -c Release
 ```
 
 ## 下载

@@ -42,6 +42,8 @@ namespace OrangeJuiceMusic.Engine
             engine.Register(sourceB);
             engine.Register(sourceA);
             engine.Register(sourceC);
+            engine.Register(new DownloadManager(sourceA, sourceC));
+            engine.Register(new UpdateManager());
             LyricProviders.Register(sourceA);
             LyricProviders.Register(sourceC);
             engine.Start();
@@ -423,11 +425,19 @@ namespace OrangeJuiceMusic.Engine
             {
                 var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("十年")
                         + "&artist=" + Uri.EscapeDataString("陈奕迅") + "&duration=205&want=3";
-                var node = await GetJson(http, q);
-                var list = node?["list"] as JsonArray;
-                if (list == null || list.Count == 0) return false;
-                Console.WriteLine("    命中 " + list.Count + " 条 | 首选: " + list[0]?["title"] + " 分=" + list[0]?["_score"]);
-                return true;
+                // 这项依赖上游搜索的排序，偶发空结果属正常抖动，给两次机会
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    var node = await GetJson(http, q);
+                    var list = node?["list"] as JsonArray;
+                    if (list != null && list.Count > 0)
+                    {
+                        Console.WriteLine("    命中 " + list.Count + " 条 | 首选: " + list[0]?["title"] + " 分=" + list[0]?["_score"]);
+                        return true;
+                    }
+                    if (attempt == 0) { Console.WriteLine("    第一次无命中，重试"); await Task.Delay(1200); }
+                }
+                return false;
             });
 
             await Check("视频扫码：返回二维码图", async () =>
@@ -620,6 +630,77 @@ namespace OrangeJuiceMusic.Engine
                                   + " | 浏览器存活 " + info?["alive"]);
                 // 浏览器桥起来后 key 应是它取的；即便退回直连，也要求能出码
                 return key.Length > 8 && png.StartsWith("data:image/svg+xml;base64,", StringComparison.Ordinal);
+            });
+
+            /* ---------------- 下载 / 更新 ---------------- */
+
+            await Check("下载：列表接口可用", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/dl/list");
+                Console.WriteLine("    code=" + node?["code"] + " 条数 " + ((node?["list"] as JsonArray)?.Count ?? -1));
+                return node?["code"]?.GetValue<int>() == 0 && node?["list"] is JsonArray;
+            });
+
+            await Check("下载：真下一首并落盘", async () =>
+            {
+                var songId = await PickFreeSongAsync(http, baseUrl);
+                if (string.IsNullOrEmpty(songId)) return false;
+
+                var body = new JsonObject
+                {
+                    ["id"] = songId,
+                    ["title"] = "引擎自检下载",
+                    ["author"] = "selfcheck",
+                    ["source"] = "netease"
+                };
+                var r = await http.PostAsync(baseUrl + "api/dl/start",
+                    new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"));
+                var started = JsonNode.Parse(await r.Content.ReadAsStringAsync());
+                var taskId = started?["task"]?["id"]?.ToString();
+                if (string.IsNullOrEmpty(taskId)) { Console.WriteLine("    启动失败: " + started?.ToJsonString()); return false; }
+
+                // 轮询到完成（最多 40 秒）
+                string status = "", file = "";
+                long bytes = 0;
+                for (int i = 0; i < 40; i++)
+                {
+                    await Task.Delay(1000);
+                    var list = await GetJson(http, baseUrl + "api/dl/list");
+                    if (list?["list"] is JsonArray arr)
+                        foreach (var t in arr)
+                        {
+                            if (t?["id"]?.ToString() != taskId) continue;
+                            status = t["status"]?.ToString() ?? "";
+                            bytes = t["bytes"]?.GetValue<long>() ?? 0;
+                            file = t["file"]?.ToString() ?? "";
+                        }
+                    if (status == "done" || status == "error") break;
+                }
+                Console.WriteLine("    status=" + status + " bytes=" + bytes + " file=" + (file.Length > 0 ? "有" : "无"));
+                if (status != "done" || !File.Exists(file)) return false;
+
+                var fi = new FileInfo(file);
+                var head = await http.GetByteArrayAsync(baseUrl + "api/dl/file?id=" + taskId);
+                Console.WriteLine("    文件 " + (fi.Length / 1024) + " KB | 取回 " + head.Length + " 字节");
+
+                // 清理：删任务（同时删文件）
+                await http.GetAsync(baseUrl + "api/dl/remove?id=" + taskId);
+                return fi.Length > 102400 && head.Length > 102400;
+            });
+
+            await Check("更新：GitHub 最新版本可查", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/update/check?repo=huazhuangwuhui/orange-music");
+                Console.WriteLine("    ok=" + node?["ok"] + " tag=" + node?["tag"] + " | " + node?["message"]);
+                return node?["ok"]?.GetValue<bool>() == true && !string.IsNullOrEmpty(node?["tag"]?.ToString());
+            });
+
+            await Check("更新：进度接口返回合法状态", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/update/progress");
+                var st = node?["state"];
+                Console.WriteLine("    status=" + st?["status"] + " progress=" + st?["progress"]);
+                return node?["ok"]?.GetValue<bool>() == true && st != null;
             });
 
             Console.WriteLine();

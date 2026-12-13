@@ -52,6 +52,10 @@ namespace OrangeJuiceMusic
                 _engine.Register(cloud);
                 _engine.Register(licensed);
 
+                // 下载管理要能向云端/正版库取原始地址，所以放在它们之后构造
+                _engine.Register(new DownloadManager(cloud, licensed));
+                _engine.Register(new UpdateManager());
+
                 // 歌词兜底链：正版曲库优先（翻唱/无版权曲目常只有那边有词），再回云端
                 LyricProviders.Register(licensed);
                 LyricProviders.Register(cloud);

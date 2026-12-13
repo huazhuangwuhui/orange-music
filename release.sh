@@ -18,7 +18,10 @@ ZIP_NAME="橙汁音乐-${VER}-绿色版.zip"
 echo "==> 版本 $VER（来源 version.txt）"
 
 echo "==> 自检（打包前回归，失败即中止）"
-if ! node "$ROOT/selftest.js"; then echo "    自检未通过，终止打包"; exit 1; fi
+# 引擎已是进程内 C# 实现，回归用 C# 自检（含真实网络全链路），不再有 Node 自检
+if ! dotnet run --project "$ROOT/tools/engine-check/engine-check.csproj" -c Release -v q --nologo; then
+  echo "    自检未通过，终止打包"; exit 1
+fi
 
 echo "==> 0/6 关闭正在运行的实例（避免锁定输出文件）"
 taskkill //IM OrangeJuiceMusic.exe //F > /dev/null 2>&1 || true
@@ -33,16 +36,13 @@ echo "    （原有 lyric/ 目录若残留会被清掉，避免旧包混进安�
 rm -rf "$DIST/app/lyric"
 echo "    主程序体积：$(du -sh "$DIST/app" 2>/dev/null | cut -f1)"
 
-echo "==> 2/6 覆盖引擎与运行时"
+echo "==> 2/6 覆盖前端与初始数据"
 mkdir -p "$DIST/app/engine/seed" "$DIST/app/engine/src"
-cp "$ROOT/engine"/*.js "$DIST/app/engine/"
-cp "$ROOT/engine/package.json" "$DIST/app/engine/"
 cp "$ROOT/version.txt" "$DIST/app/engine/version.txt"   # 版本号供 /api/version 读取
 cp -r "$ROOT/engine/src/." "$DIST/app/engine/src/"
-if [ -d "$ROOT/engine/node_modules" ] && [ ! -d "$DIST/app/engine/node_modules" ]; then
-  cp -r "$ROOT/engine/node_modules" "$DIST/app/engine/node_modules"
-fi
-[ -f "$DIST/app/engine/node.exe" ] || cp "/c/Program Files/nodejs/node.exe" "$DIST/app/engine/node.exe"
+# 引擎已进程内化：清掉历史残留的 Node 产物，避免旧包文件混进安装包
+rm -rf "$DIST/app/engine/node_modules" "$DIST/app/engine/node.exe"
+rm -f "$DIST/app/engine"/*.js "$DIST/app/engine/package.json" "$DIST/app/engine/package-lock.json"
 for f in cookies.json netease-cookies.json library.json; do
   [ -f "$ROOT/devdata/$f" ] && cp -f "$ROOT/devdata/$f" "$DIST/app/engine/seed/"
 done
