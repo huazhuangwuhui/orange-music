@@ -118,7 +118,9 @@ namespace OrangeJuiceMusic.Android
                 return;
             }
 
-            var url = AndroidEngineHost.BaseUrl;
+            // 安卓端加载独立的移动端界面（m/），与桌面端 index.html 互不干扰；
+            // 引擎静态服务对 /m/ 目录不映射 index.html，必须写全路径。
+            var url = AndroidEngineHost.BaseUrl + "m/index.html";
             AppLog.Write("webview: 载入 " + url);
             RunOnUiThread(() => _web.LoadUrl(url));
         }
