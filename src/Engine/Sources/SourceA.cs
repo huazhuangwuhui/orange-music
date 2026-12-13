@@ -676,17 +676,46 @@ namespace OrangeJuiceMusic.Engine.Sources
             };
         }
 
+        /// <summary>应答是否可用：有 code 且带 result 节点。空响应/限流/报错都算不可用。</summary>
+        private static bool Usable(JsonNode d)
+        {
+            if (d == null) return false;
+            var code = J.Num(d, "code", -1);
+            if (code != 0 && code != 200) return false;
+            return J.At(d, "result") != null;
+        }
+
         private async Task<JsonNode> SearchPlaylistsAsync(string keyword, int page)
         {
             page = page < 1 ? 1 : page;
-            var d = await WeapiPostAsync("/weapi/search/get", new JsonObject
-            {
-                ["s"] = keyword ?? "",
-                ["type"] = 1000,
-                ["offset"] = (page - 1) * 30,
-                ["limit"] = 30
-            });
 
+            // 两个接口都返回 result.playlists，字段一致；所以先试云搜索（一次请求就带封面，
+            // 比 /weapi/search/get 稳定），拿到不可用应答再换另一个、并整体重试一轮。
+            // 为什么要重试：本机 POST 偶发 200 空响应，单次失败会让歌单搜索返回空白。
+            JsonNode d = null;
+            for (var round = 0; round < 2; round++)
+            {
+                d = await WeapiPostAsync("/weapi/cloudsearch/pc", new JsonObject
+                {
+                    ["s"] = keyword ?? "",
+                    ["type"] = 1000,
+                    ["offset"] = (page - 1) * 30,
+                    ["limit"] = 30,
+                    ["total"] = true
+                });
+                if (Usable(d)) break;
+
+                d = await WeapiPostAsync("/weapi/search/get", new JsonObject
+                {
+                    ["s"] = keyword ?? "",
+                    ["type"] = 1000,
+                    ["offset"] = (page - 1) * 30,
+                    ["limit"] = 30
+                });
+                if (Usable(d)) break;
+            }
+
+            // 只有"应答可用但确实没结果"才算正常空；应答不可用才算失败
             var code = J.Num(d, "code", -1);
             if (code != 0 && code != 200)
                 return new JsonObject
@@ -862,13 +891,26 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
 
             var list = new JsonArray();
-            if (trackIds.Count > 0)
+            if (trackIds.Count > 0 || J.At(res, "tracks") is JsonArray)
             {
-                const int Batch = 200;
                 var byId = new Dictionary<long, JsonObject>();
-                for (int i = 0; i < trackIds.Count; i += Batch)
+
+                // 歌单详情自带 tracks（v6 会带前若干首完整 song 对象）：先收进来当兜底，
+                // 后面按 id 拉到的详情会覆盖同名的，不会更差。
+                if (J.At(res, "tracks") is JsonArray pre)
+                    foreach (var sd in pre)
+                    {
+                        var m = MapSong(sd);
+                        if (m != null) byId[J.Num(sd, "id")] = m;
+                    }
+
+                // 批量拉歌曲详情。一次塞 200 个 id 会被上游偶发整批吞掉（返回空 songs），
+                // 表现就是"歌单 trackCount=200 但一首都没显示"，所以批量降到 100，
+                // 并且某一批一首都没回来时对半拆开再试一次（只拆到 25 为止，避免请求爆炸）。
+                async Task FetchAsync(List<long> ids)
                 {
-                    var ids = trackIds.Skip(i).Take(Batch).ToList();
+                    if (ids.Count == 0) return;
+                    var before = byId.Count;
                     try
                     {
                         var det = await WeapiPostAsync("/weapi/v3/song/detail", new JsonObject
@@ -884,9 +926,21 @@ namespace OrangeJuiceMusic.Engine.Sources
                             }
                     }
                     catch { }
+
+                    if (byId.Count == before && ids.Count > 25)
+                    {
+                        var half = ids.Count / 2;
+                        await FetchAsync(ids.GetRange(0, half));
+                        await FetchAsync(ids.GetRange(half, ids.Count - half));
+                    }
                 }
 
-                foreach (var tid in trackIds)
+                const int Batch = 100;
+                for (int i = 0; i < trackIds.Count; i += Batch)
+                    await FetchAsync(trackIds.Skip(i).Take(Batch).ToList());
+
+                // 正常按 trackIds 顺序输出；万一上游没给 trackIds，就按已取到的顺序输出
+                foreach (var tid in trackIds.Count > 0 ? trackIds : byId.Keys.ToList())
                     if (byId.TryGetValue(tid, out var m)) list.Add(m);
 
                 // 封面兜底：detail 偶尔缺封面，用歌单里自带的 tracks 补

@@ -2,6 +2,7 @@
 dist/
 发布/
 build/msix-layout/
+build/msix-layout-*/
 build/msix-assets/
 build/candidates/
 build/dl-icons/

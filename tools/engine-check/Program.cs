@@ -382,15 +382,29 @@ namespace OrangeJuiceMusic.Engine
             await Check("视频音源：/audio/ 能取回音频流", async () =>
             {
                 if (_bvid == null) return false;
-                var node = await GetJson(http, baseUrl + "api/playurl?bvid=" + Uri.EscapeDataString(_bvid)
-                    + "&cid=" + Uri.EscapeDataString(_cid ?? "0"));
-                var src = node?["src"]?.ToString() ?? "";
-                if (!src.StartsWith("/audio/")) return false;
+                // 这一项要真拉 7MB 上游音频，本机网络抖动时单次可能超过全局 40s 上限，
+                // 所以单独放宽到 90s 并允许重试一次：失败两次才算真问题。
+                using var slow = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
+                for (var attempt = 1; attempt <= 2; attempt++)
+                {
+                    var node = await GetJson(http, baseUrl + "api/playurl?bvid=" + Uri.EscapeDataString(_bvid)
+                        + "&cid=" + Uri.EscapeDataString(_cid ?? "0"));
+                    var src = node?["src"]?.ToString() ?? "";
+                    if (!src.StartsWith("/audio/")) return false;
 
-                var r = await http.GetAsync(baseUrl + src.TrimStart('/'));
-                var bytes = await r.Content.ReadAsByteArrayAsync();
-                Console.WriteLine("    " + (int)r.StatusCode + " " + (r.Content.Headers.ContentType?.MediaType ?? "?") + " " + bytes.Length + " bytes");
-                return (int)r.StatusCode == 200 && bytes.Length > 5000;
+                    try
+                    {
+                        var r = await slow.GetAsync(baseUrl + src.TrimStart('/'));
+                        var bytes = await r.Content.ReadAsByteArrayAsync();
+                        Console.WriteLine("    " + (int)r.StatusCode + " " + (r.Content.Headers.ContentType?.MediaType ?? "?") + " " + bytes.Length + " bytes");
+                        if ((int)r.StatusCode == 200 && bytes.Length > 5000) return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("    第 " + attempt + " 次没取回：" + ex.Message);
+                    }
+                }
+                return false;
             });
 
             await Check("视频字幕：接口可用", async () =>

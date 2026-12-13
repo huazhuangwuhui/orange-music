@@ -15,6 +15,10 @@ VER="$(tr -d ' \r\n' < "$ROOT/version.txt")"
 bash "$ROOT/bump-version.sh" "$VER" > /dev/null   # 确保 manifest/csproj 与 version.txt 一致
 MSIX_NAME="橙汁音乐_${VER}_x64.msix"
 ZIP_NAME="橙汁音乐-${VER}-绿色版.zip"
+# layout 按版本号分目录：每次都是全新目录，不会有上一版残留文件混进包，
+# 也就不需要每次发布前批量删除旧目录（旧目录留着，人工清理即可）
+LAYOUT="$ROOT/build/msix-layout-$VER"
+LAYOUTW="$ROOTW\\build\\msix-layout-$VER"
 echo "==> 版本 $VER（来源 version.txt）"
 
 echo "==> 自检（打包前回归，失败即中止）"
@@ -63,10 +67,7 @@ print('    %.1f MB' % (os.path.getsize(out)/1048576))
 EOF
 
 echo "==> 4/6 组装 MSIX 目录"
-mkdir -p "$LAYOUT/Assets"
-# 关键：layout 是增量复制的，上次残留的 lyric/（136MB WPF 运行时）必须清掉，
-# 否则新包会把已经废弃的歌词进程重新打进去
-rm -rf "$LAYOUT"
+# layout 目录名带版本号，每次组装都是空目录，不存在旧文件残留
 mkdir -p "$LAYOUT/Assets"
 cp -r "$DIST/app/." "$LAYOUT/"
 cp "$ROOT/build/msix-assets/"*.png "$LAYOUT/Assets/"
@@ -94,7 +95,7 @@ MSIX="$ROOTW\\dist\\$MSIX_NAME"
 pack_ok=0
 for i in 1 2 3; do
   rm -f "$DIST/$MSIX_NAME"
-  if "$KITS/makeappx.exe" pack /d "$ROOTW\\build\\msix-layout" /p "$MSIX" /o > /tmp/makeappx.log 2>&1; then pack_ok=1; break; fi
+  if "$KITS/makeappx.exe" pack /d "$LAYOUTW" /p "$MSIX" /o > /tmp/makeappx.log 2>&1; then pack_ok=1; break; fi
   echo "    makeappx 第 $i 次失败，重试："
   tail -3 /tmp/makeappx.log | sed 's/^/      /'
   sleep 2
