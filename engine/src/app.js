@@ -2522,6 +2522,162 @@ function applyEq() {
 /* ---------- 三平台扫码登录 ---------- */
 let loginPlatform = 'bili';
 const LOGIN_APP = { bili: 'B站', netease: '网易云', qq: 'QQ 音乐' };
+/* ==================== 三源登录面板 ====================
+ * 侧栏那个账号胶囊点开后，三列并排：已登录显示头像+昵称，未登录显示二维码。
+ * 三个源各扫各的，互不影响；原来的「按当前音源只给一个码」不再用。
+ *
+ * 每个源的二维码各自轮询（hubPollers），面板关掉要全部清掉，
+ * 否则关窗后还在后台打接口。 */
+const HUB_SOURCES = [
+  { key: 'bili', label: 'B站', base: '/api', status: '/api/status' },
+  { key: 'netease', label: '网易云', base: '/api/nc', status: '/api/nc/status' },
+  { key: 'qq', label: 'QQ 音乐', base: '/api/qq', status: '/api/qq/status' }
+];
+let hubPollers = {};
+let hubProfiles = {};
+
+function hubStopAll() {
+  Object.keys(hubPollers).forEach(k => { clearInterval(hubPollers[k]); delete hubPollers[k]; });
+}
+
+function openLoginHub() {
+  const mask = $('#loginHub');
+  if (!mask) { openLogin(); return; }   // 老界面兜底
+  hubStopAll();
+  $('#hubGrid').innerHTML = '<div class="hub-loading">正在读取各音源登录状态…</div>';
+  mask.classList.add('show');
+  renderLoginHub();
+}
+
+async function renderLoginHub() {
+  const grid = $('#hubGrid');
+  if (!grid) return;
+
+  // 一次性把三个源的状态都拉回来，别串行等
+  const [b, n, q] = await Promise.all([
+    api('/api/status').catch(() => null),
+    api('/api/nc/status').catch(() => null),
+    api('/api/qq/status').catch(() => null)
+  ]);
+  hubProfiles = {
+    bili: (b && b.profile) || null,
+    netease: (n && n.logged && n.profile) || null,
+    qq: (q && q.logged && q.profile) || null
+  };
+  // 顺手同步一下全局登录态，侧栏胶囊和其它页面的文案也一起更新
+  biliProfile = hubProfiles.bili || biliProfile;
+  ncLogged = !!(hubProfiles.netease); ncProfile = hubProfiles.netease || ncProfile;
+  qqLogged = !!(hubProfiles.qq); qqProfile = hubProfiles.qq || qqProfile;
+
+  grid.innerHTML = HUB_SOURCES.map(s => {
+    const p = hubProfiles[s.key];
+    if (p && (p.name || p.nick)) {
+      const name = p.name || p.nick;
+      const avatar = p.avatar || p.face || '';
+      return '<div class="hub-col on" data-hub="' + s.key + '">'
+        + '<div class="hub-name"><i class="hub-dot"></i>' + esc(s.label) + '</div>'
+        + '<div class="hub-user">'
+        + '<div class="hub-avatar">'
+        + (avatar ? '<img src="' + esc(pic(avatar)) + '" alt="" onerror="this.style.display=\'none\'">' : ico('user'))
+        + '</div>'
+        + '<div class="hub-nick" title="' + esc(name) + '">' + esc(name) + '</div>'
+        + (p.vip ? '<span class="hub-vip">会员</span>' : '')
+        + '<div class="hub-state">已登录</div>'
+        + '</div>'
+        + '<div class="hub-acts"><button class="btn tiny" data-hubout="' + s.key + '">退出登录</button></div>'
+        + '</div>';
+    }
+    return '<div class="hub-col" data-hub="' + s.key + '">'
+      + '<div class="hub-name"><i class="hub-dot"></i>' + esc(s.label) + '</div>'
+      + '<div class="hub-qr" data-hubqr="' + s.key + '"><div class="qr-loading">正在获取二维码…</div></div>'
+      + '<div class="hub-status" data-hubst="' + s.key + '">' + (s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫') + '</div>'
+      + '<div class="hub-acts"><button class="btn tiny" data-hubrefresh="' + s.key + '">刷新二维码</button></div>'
+      + '</div>';
+  }).join('');
+
+  // 绑事件
+  grid.querySelectorAll('[data-hubout]').forEach(btn => {
+    btn.onclick = () => hubLogout(btn.dataset.hubout, btn);
+  });
+  grid.querySelectorAll('[data-hubrefresh]').forEach(btn => {
+    btn.onclick = () => startHubQr(btn.dataset.hubrefresh, true);
+  });
+
+  // 未登录的列各自起二维码
+  HUB_SOURCES.forEach(s => {
+    if (!hubProfiles[s.key] || !(hubProfiles[s.key].name || hubProfiles[s.key].nick)) {
+      startHubQr(s.key, false);
+    }
+  });
+}
+
+async function startHubQr(key, force) {
+  const s = HUB_SOURCES.find(x => x.key === key);
+  if (!s) return;
+  // 同一个源重复点刷新：先停掉旧的轮询，否则会有两个定时器抢着写提示文字
+  if (hubPollers[key]) { clearInterval(hubPollers[key]); delete hubPollers[key]; }
+  if (force) hubStopAll(), renderLoginHubReset(key);
+
+  const box = document.querySelector('[data-hubqr="' + key + '"]');
+  const st = document.querySelector('[data-hubst="' + key + '"]');
+  if (!box) return;
+  box.innerHTML = '<div class="qr-loading">正在获取二维码…</div>';
+
+  const r = await api(s.base + '/qr/generate').catch(e => ({ message: '请求失败：' + e.message }));
+  if (!r || !r.png) {
+    box.innerHTML = '<div class="qr-loading">二维码获取失败</div>';
+    if (st) st.textContent = (r && r.message) || '请检查网络后点刷新';
+    return;
+  }
+  box.innerHTML = '<img src="' + r.png + '" alt="' + esc(s.label) + ' 登录二维码">';
+  if (st) st.textContent = s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫';
+
+  const qrKeyVal = r.key;
+  hubPollers[key] = setInterval(async () => {
+    const p = await api(s.base + '/qr/poll?key=' + encodeURIComponent(qrKeyVal)).catch(() => null);
+    if (!p) return;
+    const stEl = document.querySelector('[data-hubst="' + key + '"]');
+    if (stEl && p.message) stEl.textContent = p.message;
+    if (p.status === 'ok') {
+      clearInterval(hubPollers[key]); delete hubPollers[key];
+      toast(s.label + ' 登录成功');
+      await syncLoginUI().catch(() => {});
+      renderLoginHub();          // 这一列立刻换成头像+昵称，其它列不动
+      if (key === 'qq' && view === 'qq-fav') loadQqFolders();
+    } else if (p.status === 'expired' || p.status === 'risk' || p.status === 'error') {
+      clearInterval(hubPollers[key]); delete hubPollers[key];
+      const stEl2 = document.querySelector('[data-hubst="' + key + '"]');
+      if (stEl2) stEl2.textContent = p.status === 'expired' ? '二维码已过期，点「刷新二维码」重试'
+        : (p.status === 'risk' ? '被风控拦截了，请到设置里改用浏览器登录' : ((p.message || '登录失败') + '，点「刷新二维码」重试'));
+    }
+  }, 1400);
+}
+
+/* 刷新时只把这一列的提示区恢复，不必重建整个面板（重建会让另外两列的二维码白白重取） */
+function renderLoginHubReset(key) {
+  const box = document.querySelector('[data-hubqr="' + key + '"]');
+  const st = document.querySelector('[data-hubst="' + key + '"]');
+  if (box) box.innerHTML = '<div class="qr-loading">正在获取二维码…</div>';
+  if (st) st.textContent = '正在刷新…';
+}
+
+async function hubLogout(key, btn) {
+  const s = HUB_SOURCES.find(x => x.key === key);
+  if (!s) return;
+  const ok = await askConfirm({
+    title: '退出 ' + s.label + ' 登录',
+    html: '退出后需要重新扫码才能读歌单和播放。<br>其他音源的登录状态不受影响。',
+    ok: '退出登录'
+  });
+  if (!ok) return;
+  if (btn) { btn.disabled = true; btn.textContent = '退出中…'; }
+  await api(s.base + '/logout').catch(() => {});
+  toast('已退出 ' + s.label + ' 登录');
+  await syncLoginUI().catch(() => {});
+  renderLoginHub();
+  if (key === 'qq' && view === 'qq-fav') loadQqFolders();
+}
+
 async function openLogin(platform) {
   loginPlatform = platform || source;
   const isNC = loginPlatform === 'netease';
@@ -2672,7 +2828,19 @@ async function syncLoginUI() {
   biliProfile = b && b.profile; ncLogged = !!(n && n.logged); ncProfile = n && n.profile;
   qqLogged = !!(q && q.logged); qqProfile = q && q.profile;
   const active = source === 'netease' ? ncProfile : (source === 'qq' ? qqProfile : biliProfile);
+  /* 侧栏胶囊显示当前音源的账号；没登录就显示「登录」。
+   * 另外在 title 上把所有已登录的源列出来，鼠标停一下就知道三个源各自什么状态，
+   * 不用点开面板才知道哪个没登。 */
   $('#loginText').textContent = active && active.name ? String(active.name).slice(0, 10) : '登录';
+  try {
+    const logged = [];
+    if (biliProfile && biliProfile.name) logged.push('B站');
+    if (ncLogged) logged.push('网易云');
+    if (qqLogged) logged.push('QQ 音乐');
+    $('#btnLogin').title = logged.length
+      ? ('已登录：' + logged.join(' / ') + '（点击管理）')
+      : '点击登录各音源';
+  } catch (e) { }
   $('#settingLogin').textContent = biliProfile ? ('已登录：' + biliProfile.name + (biliProfile.vip ? '（大会员）' : '')) : '未登录，登录后可使用更高音质';
   $('#settingLoginBtn').textContent = biliProfile ? '退出登录' : '扫码登录';
   $('#ncSettingLogin').textContent = ncLogged ? ('已登录：' + (ncProfile && ncProfile.name) + (ncProfile && ncProfile.vip ? '（会员）' : '')) : '未登录，登录后可读歌单与无损音质';
@@ -4646,7 +4814,12 @@ function bind() {
     deletePlaylists(Array.from(plSel));
   };
   $('#plBulkMerge').onclick = () => mergeSelectedPlaylists();
-  $('#btnLogin').onclick = () => openLogin();
+  /* 侧栏账号胶囊：点开是三源登录面板（三列并排，各扫各的） */
+  $('#btnLogin').onclick = () => openLoginHub();
+  if ($('#hubClose')) $('#hubClose').onclick = () => { hubStopAll(); $('#loginHub').classList.remove('show'); };
+  if ($('#loginHub')) $('#loginHub').onclick = e => {
+    if (e.target === $('#loginHub')) { hubStopAll(); $('#loginHub').classList.remove('show'); }
+  };
   $('#settingLoginBtn').onclick = async () => {
     if ((await api('/api/status')).logged) { await api('/api/logout'); syncLoginUI(); toast('已退出 B站登录'); }
     else openLogin('bili');

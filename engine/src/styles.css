@@ -1384,3 +1384,158 @@ button .ico{pointer-events:none}
   #searchPlGrid .sr-col-body{max-height:none;overflow:visible}
   #searchArGrid .pl-col-body{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}
 }
+
+/* ==================== 三源登录面板 ====================
+ * 点侧栏那个账号胶囊后弹出：一个音源一列，三列并排。
+ * 已登录 → 头像 + 昵称 + 退出；未登录 → 二维码 + 状态 + 刷新。
+ * 不再按"当前音源"只给一个码，用户想登哪个就扫哪个。 */
+.login-hub{width:820px;max-width:94vw;padding:26px 24px 20px}
+.login-hub h3{margin-bottom:6px}
+.hub-sub{font-size:12px;color:var(--sub);margin-bottom:18px}
+.hub-loading{grid-column:1/-1;text-align:center;color:var(--sub);font-size:13px;padding:30px 0}
+.hub-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:stretch}
+
+.hub-col{
+  display:flex;flex-direction:column;align-items:center;
+  background:var(--card);border:1px solid var(--line);border-radius:14px;
+  padding:16px 14px 12px;min-width:0;
+}
+.hub-col.on{border-color:rgba(255,149,34,.32);background:var(--accent-soft)}
+.hub-name{font-size:13.5px;font-weight:700;margin-bottom:12px;display:flex;align-items:center;gap:6px}
+.hub-dot{width:6px;height:6px;border-radius:50%;background:var(--line);flex:0 0 6px}
+.hub-col.on .hub-dot{background:var(--green);box-shadow:0 0 8px rgba(255,149,34,.6)}
+
+/* 二维码：外框固定，避免取图过程里卡片高度跳动 */
+.hub-qr{width:168px;height:168px;border-radius:10px;background:#fff;display:flex;
+  align-items:center;justify-content:center;overflow:hidden;flex:0 0 auto}
+.hub-qr img{width:100%;height:100%;object-fit:contain}
+.hub-qr .qr-loading{font-size:12px;padding:0 10px;text-align:center;line-height:1.5}
+
+.hub-status{font-size:11.5px;color:var(--sub);margin:10px 0 4px;min-height:32px;
+  line-height:1.45;text-align:center;display:flex;align-items:center;justify-content:center}
+.hub-acts{display:flex;gap:8px;margin-top:auto;padding-top:6px}
+.hub-acts .btn.tiny{padding:4px 10px;font-size:11.5px}
+
+/* 已登录：头像 + 昵称 */
+.hub-user{display:flex;flex-direction:column;align-items:center;gap:10px;
+  flex:1;justify-content:center;min-height:168px;width:100%}
+.hub-avatar{width:76px;height:76px;border-radius:50%;overflow:hidden;background:var(--card2);
+  display:flex;align-items:center;justify-content:center;flex:0 0 auto;
+  box-shadow:0 8px 20px rgba(0,0,0,.28)}
+.hub-avatar img{width:100%;height:100%;object-fit:cover}
+.hub-avatar .ico{width:34px;height:34px;color:var(--sub)}
+.hub-nick{font-size:13px;font-weight:600;max-width:100%;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.hub-vip{font-size:10.5px;padding:2px 7px;border-radius:6px;color:var(--green);
+  background:var(--accent-soft);border:1px solid rgba(255,149,34,.28)}
+
+@media (max-width:780px){
+  .login-hub{width:94vw;padding:22px 16px 16px}
+  .hub-grid{grid-template-columns:1fr;gap:10px}
+  .hub-col{flex-direction:row;flex-wrap:wrap;align-items:center;gap:12px;padding:12px}
+  .hub-name{margin-bottom:0;width:100%}
+  .hub-qr{width:120px;height:120px}
+  .hub-user{flex-direction:row;min-height:0;gap:12px;justify-content:flex-start;width:auto}
+  .hub-avatar{width:52px;height:52px}
+  .hub-status{text-align:left;min-height:0;margin:0;flex:1;justify-content:flex-start}
+  .hub-acts{margin:0;padding:0}
+}
+
+/* 三列对齐：已登录那列的头像块必须和未登录那列的二维码块同高同位，
+ * 否则昵称/会员标签一多，三列的按钮就参差不齐（实测网易云多一个「会员」标签，
+ * 昵称整体上浮，按钮位置和高亮的另外两列对不上）。 */
+.login-hub .hub-col{position:relative}
+.login-hub .hub-user{min-height:0;justify-content:flex-start;padding-top:4px}
+.login-hub .hub-avatar{margin-top:0}
+/* 占位：让头像块与二维码块同高，内容垂直居中 */
+.login-hub .hub-user{height:168px;display:flex;flex-direction:column;justify-content:center;gap:9px}
+.login-hub .hub-nick{line-height:1.35}
+.login-hub .hub-vip{align-self:center}
+/* 未登录列：二维码 + 状态区，与已登录列等高，按钮都贴底 */
+.login-hub .hub-qr{margin-top:0}
+.login-hub .hub-status{flex:1;align-items:flex-start}
+.login-hub .hub-col{min-height:300px}
+.login-hub .hub-acts{width:100%;justify-content:center}
+
+@media (max-width:780px){
+  .login-hub .hub-user{height:auto;justify-content:flex-start;gap:6px;padding-top:0}
+  .login-hub .hub-col{min-height:0}
+  .login-hub .hub-status{flex:1;align-items:center;justify-content:flex-start}
+}
+
+/* 头像与二维码顶部对齐：二维码块是 168 高、从列顶部开始，
+ * 已登录列的头像块内容居中，头像顶会低约 30px，两列看起来不齐。
+ * 这里让头像块的内容也顶部对齐并补同样的上边距，三列视觉基线一致。 */
+.login-hub .hub-user{justify-content:flex-start;padding-top:34px;gap:8px}
+.login-hub .hub-avatar{width:70px;height:70px}
+.login-hub .hub-nick{margin-top:2px}
+
+/* 已登录列底部留白偏多：70px 头像撑不起与二维码同样的 168px。
+ * 把昵称/会员/状态做成一组，在中间区域垂直居中，视觉重心才和二维码对齐。 */
+.login-hub .hub-user{
+  height:168px;
+  justify-content:center;
+  padding-top:0;
+  gap:8px;
+}
+.login-hub .hub-avatar{width:72px;height:72px}
+.login-hub .hub-nick{margin-top:0;line-height:1.3}
+.login-hub .hub-state{font-size:11px;color:var(--sub);margin-top:2px}
+
+/* 窄屏修正：前面几轮叠加的 .login-hub .hub-user{height:168px} 等规则
+ * 优先级比 @media 里的单类选择器高，把手机上的横排布局顶回去了，
+ * 卡片又变回竖排 → 三张卡竖着排到屏幕外，第三个源（QQ）直接看不见。
+ * 这里用同等权重（.login-hub 前缀）在媒体查询里重新压回来，并给弹窗加上滚动兜底。 */
+@media (max-width:780px){
+  .login-hub{width:94vw;max-height:88vh;display:flex;flex-direction:column;padding:20px 14px 14px}
+  .login-hub .hub-sub{margin-bottom:12px}
+  .login-hub .hub-grid{display:flex;flex-direction:column;gap:10px;overflow-y:auto;flex:1 1 auto;min-height:0;padding-right:2px}
+  .login-hub .hub-col{
+    min-height:0;height:auto;flex-direction:row;flex-wrap:wrap;
+    align-items:center;gap:10px;padding:12px 12px 10px;
+  }
+  .login-hub .hub-name{width:100%;margin-bottom:2px;font-size:12.5px}
+  .login-hub .hub-qr{width:104px;height:104px;flex:0 0 104px}
+  .login-hub .hub-user{
+    height:auto;flex-direction:row;justify-content:flex-start;
+    align-items:center;gap:10px;padding:0;flex:1 1 auto;min-width:0;
+  }
+  .login-hub .hub-avatar{width:48px;height:48px;flex:0 0 48px}
+  .login-hub .hub-nick{font-size:12.5px}
+  .login-hub .hub-state{font-size:10.5px;margin:0}
+  .login-hub .hub-status{flex:1 1 100%;min-height:0;margin:0;font-size:11px;
+    text-align:left;align-items:center;justify-content:flex-start;order:5}
+  .login-hub .hub-acts{margin:0;padding:0;width:auto;flex:0 0 auto}
+  .login-hub .hub-acts .btn.tiny{padding:3px 9px;font-size:11px}
+}
+
+/* 窄屏行内布局再收一次：昵称 + 会员标签 + 已登录 + 退出按钮要挤在一行，
+ * 否则「会员」标签一撑宽，退出按钮就被挤到第二行（实测网易云那列就掉了）。 */
+@media (max-width:780px){
+  .login-hub .hub-user{flex-wrap:nowrap;gap:8px}
+  .login-hub .hub-nick{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .login-hub .hub-vip{flex:0 0 auto;font-size:10px;padding:1px 6px}
+  .login-hub .hub-state{flex:0 0 auto;white-space:nowrap}
+  .login-hub .hub-col .hub-acts{flex:0 0 auto;margin-left:auto}
+  /* 二维码列：码和按钮同一行，状态文字占下一行 */
+  .login-hub .hub-col[data-hub="qq"] .hub-qr,
+  .login-hub .hub-col .hub-qr{flex:0 0 104px}
+  .login-hub .hub-col .hub-status{order:9}
+}
+
+/* 窄屏最终方案：不再强行挤成一行。
+ * 「头像 + 昵称 + 会员」占第一行，操作按钮单独占第二行（右对齐）。
+ * 这样无论昵称多长、有没有会员标签，都不会出现按钮掉行或文字被裁。 */
+@media (max-width:780px){
+  .login-hub .hub-col{flex-wrap:wrap;row-gap:8px;align-items:center}
+  .login-hub .hub-user{flex-wrap:wrap;flex:1 1 auto;min-width:0}
+  .login-hub .hub-col .hub-acts{
+    flex:0 0 100%;margin-left:0;justify-content:flex-end;
+    padding-top:2px;border-top:1px solid var(--line);
+  }
+  .login-hub .hub-col .hub-acts .btn.tiny{padding:4px 12px}
+  /* 二维码列：二维码独占一行完整显示，按钮在其下方右对齐 */
+  .login-hub .hub-col .hub-qr{flex:0 0 auto;width:112px;height:112px;margin:0 auto}
+  .login-hub .hub-col .hub-status{order:1;flex:1 1 100%;text-align:center}
+  .login-hub .hub-col .hub-acts{order:2}
+}

@@ -23,7 +23,7 @@ namespace OrangeJuiceMusic.Engine
     /// 与旧引擎 browser-bridge.js 一一对应：unikey / open / poll / read / close / clear / info
     /// / visibleLogin / silentLogin。
     /// </summary>
-    internal sealed class BrowserBridge : IDisposable
+    internal sealed class BrowserBridge : IBrowserBridge
     {
         private const string Music = "https://music.163.com";
 
@@ -105,9 +105,11 @@ namespace OrangeJuiceMusic.Engine
                 var s = await EnsureAsync(true);
                 // key 只允许安全字符，避免拼进 JS 时被注入
                 var safe = System.Text.RegularExpressions.Regex.Replace(key ?? "", "[^A-Za-z0-9_-]", "");
+                // ⚠️ key 值不能有多余空格：曾经拼成 "?key= <KEY>" 导致服务端解析不到 key，
+                //    直接回 800（等同"二维码已过期"），扫码登录永远失败。
                 var code = await EvalAsync(s,
                     "(async()=>{try{const r=await fetch('" + Music + "/api/login/qrcode/client/login?key=" +
-                    " '+encodeURIComponent('" + safe + "')+'&type=1',{credentials:'include'," +
+                    "encodeURIComponent('" + safe + "')+'&type=1',{credentials:'include'," +
                     "headers:{Accept:'application/json'}});const j=await r.json();" +
                     "return (j&&typeof j.code==='number')?j.code:-1}catch(e){return -1}})()");
                 var cookies = await GetAllCookiesAsync(s);

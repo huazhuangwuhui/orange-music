@@ -36,7 +36,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private readonly CloudHttp _http;
         private readonly CzEngine _engine;
-        private readonly BrowserBridge _bridge = new();
+        private readonly IBrowserBridge _bridge = BridgeFactory.Create();
         private JsonNode _profile;
         private readonly object _profileLock = new();
 
@@ -1538,17 +1538,16 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var nRaw = NormText(raw);
 
-            /* 所有可用源合并成一个候选池，按总分统一排序后再去取词。
-             *
-             * 原来的写法是「先按源顺序一个个源走完，每个源内部再按分数排」：
-             * 只要第一个源搜到了同名歌曲（哪怕它压根没词），第二个源就永远轮不到。
-             * 实测「伤心剖半 - 谭歌」正是这样：正版曲库那份 02:52 同版本确实没有歌词，
-             * 而云端曲库有另一版本可用，却因为"先搜到的源没词"直接返回"没有可用歌词"。
-             *
-             * 现在按分数横着排，谁分高先试谁——跨平台换源就成了自然结果，不需要额外的开关。 */
-            var pool = new List<(JsonObject c, string prov, int sc, double delta, int pref)>();
+            // 源顺序：有正版曲库的一方优先（翻唱/无版权曲目常只有那边有词），再回自己
+            var providers = LyricProviders.All
+                .OrderBy(p => p.SourceId == "nc" ? 1 : 0)
+                .ToList();
 
-            foreach (var prov in LyricProviders.All)
+            string fallbackMsg = "";
+            /* 一行歌词的候选（纯音乐提示之类）先兜着，实在没有像样的再用 */
+            JsonObject poor = null;
+
+            foreach (var prov in providers)
             {
                 var cands = new List<JsonObject>();
                 var seen = new HashSet<string>();
@@ -1571,114 +1570,64 @@ namespace OrangeJuiceMusic.Engine.Sources
                     if (cands.Count >= 20) break;
                 }
 
+                var scored = new List<(JsonObject c, int sc, double delta)>();
                 foreach (var c in cands)
                 {
                     var one = ScoreOne(c, targets, nRaw, dur);
-                    if (one == null) continue;
-                    /* pref 只在分数完全相同时起作用：带版权标记的一方排前面，
-                     * 保留原来"同名同分优先用它"的意图。 */
-                    var pref = prov.SourceId == "qq" ? 0 : 1;
-                    pool.Add((one.Value.c, prov.SourceId, one.Value.sc, one.Value.delta, pref));
+                    if (one != null) scored.Add(one.Value);
+                }
+                scored.Sort((x, y) =>
+                {
+                    int d = y.sc.CompareTo(x.sc);
+                    return d != 0 ? d : x.delta.CompareTo(y.delta);
+                });
+
+                foreach (var s in scored.Take(4))
+                {
+                    if (skip.Count > 0 && skip.Contains(J.Str(s.c, "id"))) continue;
+                    (string type, JsonArray lines) p;
+                    try { p = await prov.LyricByIdAsync(J.Str(s.c, "rawId")); }
+                    catch { continue; }
+                    if (p.lines == null || p.lines.Count == 0) continue;
+
+                    var t = J.Str(s.c, "title");
+                    var a = J.Str(s.c, "author");
+                    var hit = new JsonObject
+                    {
+                        ["code"] = 0,
+                        ["type"] = p.type,
+                        ["lines"] = p.lines.DeepClone(),
+                        ["source"] = prov.SourceId,
+                        ["matched"] = t + (a.Length > 0 ? " - " + a : ""),
+                        ["matchedId"] = J.Str(s.c, "id"),
+                        ["score"] = s.sc,
+                        ["durationDelta"] = s.delta < 9e9 ? s.delta : null
+                    };
+                    /* 有的候选只有一行（「纯音乐，请欣赏」之类），拿它当结果等于没歌词。
+                     * 先记下来，等所有候选都试完了还没有像样的再退回它。 */
+                    if (p.lines.Count < 3) { if (poor == null) poor = hit; continue; }
+                    return hit;
+                }
+
+                if (scored.Count > 0)
+                {
+                    var top = scored[0].c;
+                    var a = J.Str(top, "author");
+                    fallbackMsg = "已找到「" + J.Str(top, "title") + (a.Length > 0 ? " - " + a : "") + "」，但该平台未提供歌词";
                 }
             }
 
-            if (pool.Count == 0)
-                return new JsonObject
-                {
-                    ["code"] = 0,
-                    ["lines"] = new JsonArray(),
-                    ["type"] = "",
-                    ["message"] = "没有歌手/时长都对得上的版本，已跳过以免显示错歌词"
-                };
-
-            // 分数高的在前；同分比时长更接近的；再相同按源偏好
-            pool.Sort((x, y) =>
-            {
-                int d = y.sc.CompareTo(x.sc);
-                if (d != 0) return d;
-                d = x.delta.CompareTo(y.delta);
-                return d != 0 ? d : x.pref.CompareTo(y.pref);
-            });
-
-            var bySource = new Dictionary<string, ILyricProvider>();
-            foreach (var prov in LyricProviders.All) bySource[prov.SourceId] = prov;
-
-            /* 取词上限：跳过名单之外最多试 MAX_PROBE 个。
-             * 不设上限的话，用户点「重新匹配」会把几十个同分翻唱一路试过去，
-             * 每试一个都要一次网络请求，卡好几秒还换不出结果。 */
-            const int MAX_PROBE = 12;
-            int probed = 0;
-            JsonObject poor = null;
-            /* 「搜到过但没词」按源分别记：原来只留最后一条，
-             * 多源时会互相覆盖，用户看到的提示经常是错的那个源。 */
-            var noLyricBySource = new List<string>();
-
-            foreach (var item in pool)
-            {
-                var id = J.Str(item.c, "id");
-                if (skip.Contains(id)) continue;
-                if (probed >= MAX_PROBE) break;
-                probed++;
-
-                if (!bySource.TryGetValue(item.prov, out var prov)) continue;
-                (string type, JsonArray lines) p;
-                try { p = await prov.LyricByIdAsync(J.Str(item.c, "rawId")); }
-                catch { continue; }
-
-                var t = J.Str(item.c, "title");
-                var a = J.Str(item.c, "author");
-                var who = t + (a.Length > 0 ? " - " + a : "");
-
-                if (p.lines == null || p.lines.Count == 0)
-                {
-                    var label = SourceLabel(item.prov);
-                    if (!noLyricBySource.Contains(label)) noLyricBySource.Add(label);
-                    continue;
-                }
-
-                var hit = new JsonObject
-                {
-                    ["code"] = 0,
-                    ["type"] = p.type,
-                    ["lines"] = p.lines.DeepClone(),
-                    ["source"] = item.prov,
-                    ["matched"] = who,
-                    ["matchedId"] = id,
-                    ["score"] = item.sc,
-                    ["durationDelta"] = item.delta < 9e9 ? item.delta : null
-                };
-
-                /* 有的候选只有一行（「纯音乐，请欣赏」之类），拿它当结果等于没歌词。
-                 * 先记下来，等所有候选都试完了还没有像样的再退回它。 */
-                if (p.lines.Count < 3) { if (poor == null) poor = hit; continue; }
-                return hit;
-            }
-
-            if (poor != null) return poor;
-
-            if (skip.Count > 0)
-                return new JsonObject
-                {
-                    ["code"] = 0,
-                    ["lines"] = new JsonArray(),
-                    ["type"] = "",
-                    ["message"] = "已经试过 " + skip.Count + " 个匹配结果，没有更多可换的了"
-                };
-
-            return new JsonObject
+            return poor ?? new JsonObject
             {
                 ["code"] = 0,
                 ["lines"] = new JsonArray(),
                 ["type"] = "",
-                ["message"] = noLyricBySource.Count > 0
-                    ? ("找到了这首歌，但" + string.Join("和", noLyricBySource) + "都没提供歌词")
-                    : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词"
+                ["message"] = skip.Count > 0
+                    ? "已经试过 " + skip.Count + " 个匹配结果，没有更多可换的了"
+                    : (fallbackMsg.Length > 0 ? fallbackMsg : "没有歌手/时长都对得上的版本，已跳过以免显示错歌词")
             };
         }
 
-        /* 给用户看的源名，别把内部 id 露出来 */
-        private static string SourceLabel(string sourceId) =>
-            sourceId == "qq" ? "正版曲库" : (sourceId == "nc" ? "云端曲库" : "该来源");
         /// <summary>三重闸门打分：歌名相似 + 歌手命中 + 时长兼容，对不上直接排除（区分原版与翻唱的关键）</summary>
         private static (JsonObject c, int sc, double delta)? ScoreOne(
             JsonObject c, List<TitleCandidate> targets, string nRaw, double dur)
@@ -1715,19 +1664,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                     else if (arts.Any(x => x.Length >= 2 && tgArts.Any(y => y.Length >= 2 &&
                                  (x.Contains(y, StringComparison.Ordinal) || y.Contains(x, StringComparison.Ordinal)))))
                         artistScore = 25;
-                    /* 歌手对不上不再一律排除。
-                     * 同名歌在另一平台常由不同人上架（翻唱、重新录制、填词版），
-                     * 原来 artistScore == 0 直接 continue 会导致「这首歌的歌词所有平台都拿不到」，
-                     * 即使用户只是想有词可看。现在降级处理：
-                     *   歌手对不上 + 时长几乎完全一致（≤3s）→ 认，给 18 分并打个标记；
-                     *   歌手对不上 + 时长只是宽松兼容        → 仍排除（避免配错拍子）。
-                     * 最后这两档会排在歌手对得上的候选后面，不会抢占真正的原版。 */
-                    if (artistScore == 0)
-                    {
-                        var tight = dur > 0 && cd > 0 && Math.Abs(dur - cd) <= 3000;
-                        if (!tight) continue;
-                        artistScore = 18;
-                    }
+                    if (artistScore == 0) continue;   // 歌手对不上＝翻唱/他人版本，排除
                 }
                 else if (nameScore < 85) continue;
 

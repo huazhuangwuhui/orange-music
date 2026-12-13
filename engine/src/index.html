@@ -6,6 +6,8 @@
 <title>橙汁音乐</title>
 <link rel="icon" type="image/png" href="assets/logo64.png">
 <link rel="stylesheet" href="styles.css">
+<!-- 手机端适配：只在窄屏生效，桌面端样式完全不受影响 -->
+<link rel="stylesheet" href="mobile.css">
 </head>
 <body>
 <!-- ========== 图标符号表（内嵌 SVG，24 网格 / 1.8 描边，离线可用） ========== -->
@@ -466,6 +468,18 @@
     </div>
   </div>
 
+  <!-- 三源登录面板：一个源一列，已登录显示头像+昵称，未登录显示二维码 -->
+  <div class="modal-mask" id="loginHub">
+    <div class="modal login-hub">
+      <button class="modal-close" id="hubClose">×</button>
+      <h3>账号登录</h3>
+      <div class="hub-sub" id="hubSub">三个音源可以各登各的，登录后数据只存在本机</div>
+      <div class="hub-grid" id="hubGrid">
+        <div class="hub-loading">正在读取各音源登录状态…</div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-mask" id="loginModal">
     <div class="modal">
       <button class="modal-close" id="modalClose">×</button>
@@ -515,5 +529,7 @@
 </div>
 <audio id="audio" preload="metadata"></audio>
 <script src="app.js"></script>
+<!-- 必须放在 app.js 之后：它要读 DOM，并提供安卓返回键的处理入口 -->
+<script src="mobile.js"></script>
 </body>
 </html>
