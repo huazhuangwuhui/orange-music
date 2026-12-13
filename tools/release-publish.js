@@ -15,12 +15,21 @@ dns.setDefaultResultOrder('ipv4first');
 const OWNER = 'huazhuangwuhui';
 const REPO = 'orange-music';
 const TOKEN = process.env.GH_TOKEN;
-const VERSION = '1.9.25.0';
+const ROOT = path.join(__dirname, '..');
+
+/* 版本号从 version.txt 读，不要再写死。
+ * 之前写死 1.9.25.0，后面 1.10 / 1.11 发版时忘了改，
+ * 结果整包被传到旧 tag 上（或直接报找不到文件），线上最新 Release 一直停在 1.9.25.0。
+ * 需要临时指定版本时用环境变量 VERSION 覆盖。 */
+const VERSION = (process.env.VERSION
+  || require('fs').readFileSync(path.join(ROOT, 'version.txt'), 'utf8').trim());
 const TAG = 'v' + VERSION;
 
 if (!TOKEN) { console.error('缺少 GH_TOKEN'); process.exit(1); }
-
-const ROOT = path.join(__dirname, '..');
+if (!/^\d+(\.\d+){3}$/.test(VERSION)) {
+  console.error('version.txt 里的版本号格式不对（应为 x.y.z.w）：' + VERSION);
+  process.exit(1);
+}
 // GitHub 会把 asset 名里的非 ASCII 字符直接剔除，所以远端统一用英文名
 const ASSETS = [
   { file: path.join(ROOT, 'dist', `橙汁音乐_${VERSION}_x64.msix`), name: `OrangeJuiceMusic_${VERSION}_x64.msix` },
@@ -34,12 +43,11 @@ const BODY = [
   '',
   '### 本次版本功能',
   '',
-  '- 多源聚合搜索：竖排多列并列展示，下滑加载更多',
-  '- 歌单搜索：双列并排，无限加载',
-  '- 每日推荐：按个人收藏与播放历史构建画像，推荐未听过、风格相近的热门歌曲',
-  '- 桌面歌词：逐字高亮，悬停才显示底板，其余时间完全透明',
-  '- 托盘常驻：关闭时可选最小化到托盘或直接退出，可记忆选择',
-  '- 音量归一化：统一各音源响度',
+  '- 搜索新增「歌手」分类：按来源分列展示，点进歌手页可直接看热门歌曲',
+  '- 歌词匹配：支持「重新匹配歌词」，一次换一个候选，换完自动重置',
+  '- 每日推荐：可多批预生成，「换一批」即时切换',
+  '- 播放条改版：按主流客户端布局重排，操作更集中',
+  '- 播放模式与音量会记住，重启不再丢失',
   '',
   '### 安装说明',
   '',
@@ -88,6 +96,13 @@ async function uploadWithRetry(relId, file, assetName, attempt = 1) {
     console.log(`  ✓ ${j.name}  ${(j.size / 1048576).toFixed(1)} MB`);
     return j;
   } catch (e) {
+    /* 422 already_exists：上一次上传其实成功了，只是响应在网络上丢了，
+     * 重传时 GitHub 认为同名 asset 已存在。这种情况要当成功处理，
+     * 否则会被误判为发版失败（1.12.0.0 发版时就撞上过）。 */
+    if (/already_exists|HTTP 422/.test(e.message)) {
+      console.log(`  ✓ ${name} 已存在（视为上传成功）`);
+      return { name };
+    }
     if (attempt >= 4) throw e;
     const wait = attempt * 3000;
     console.log(`  第 ${attempt} 次失败（${e.message}），${wait / 1000}s 后重试…`);
