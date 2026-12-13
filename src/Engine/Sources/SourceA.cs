@@ -36,7 +36,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private readonly CloudHttp _http;
         private readonly CzEngine _engine;
-        private readonly BrowserBridge _bridge = new();
+        private readonly IBrowserBridge _bridge = BridgeFactory.Create();
         private JsonNode _profile;
         private readonly object _profileLock = new();
 

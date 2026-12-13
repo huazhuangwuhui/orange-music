@@ -23,7 +23,7 @@ namespace OrangeJuiceMusic.Engine
     /// 与旧引擎 browser-bridge.js 一一对应：unikey / open / poll / read / close / clear / info
     /// / visibleLogin / silentLogin。
     /// </summary>
-    internal sealed class BrowserBridge : IDisposable
+    internal sealed class BrowserBridge : IBrowserBridge
     {
         private const string Music = "https://music.163.com";
 

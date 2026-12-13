@@ -6,6 +6,8 @@
 <title>橙汁音乐</title>
 <link rel="icon" type="image/png" href="assets/logo64.png">
 <link rel="stylesheet" href="styles.css">
+<!-- 手机端适配：只在窄屏生效，桌面端样式完全不受影响 -->
+<link rel="stylesheet" href="mobile.css">
 </head>
 <body>
 <!-- ========== 图标符号表（内嵌 SVG，24 网格 / 1.8 描边，离线可用） ========== -->
@@ -503,5 +505,7 @@
 </div>
 <audio id="audio" preload="metadata"></audio>
 <script src="app.js"></script>
+<!-- 必须放在 app.js 之后：它要读 DOM，并提供安卓返回键的处理入口 -->
+<script src="mobile.js"></script>
 </body>
 </html>

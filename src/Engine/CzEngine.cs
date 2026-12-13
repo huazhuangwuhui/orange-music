@@ -143,12 +143,14 @@ namespace OrangeJuiceMusic.Engine
 
         private static void ApiVersion(CzResponse res)
         {
-            // 与 js 版一致：先找 engine/version.txt，再找上一层（应用根目录）
+            // 与 js 版一致：先找 engine/version.txt，再找上一层（应用根目录），
+            // 最后找 web 根目录下的 version.txt（安卓端把版本号随前端一起打包，只有这条路可走）
             var engineDir = Path.GetDirectoryName(CzPaths.WebRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             var candidates = new[]
             {
                 engineDir == null ? null : Path.Combine(engineDir, "version.txt"),
                 engineDir == null ? null : Path.Combine(engineDir, "..", "version.txt"),
+                Path.Combine(CzPaths.WebRoot, "version.txt"),
                 Path.Combine(AppContext.BaseDirectory, "version.txt")
             };
             var v = "";
