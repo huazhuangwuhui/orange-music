@@ -19,6 +19,7 @@ namespace OrangeJuiceMusic
     {
         private readonly EngineHost _engine = new EngineHost();
         private bool _closing;
+        private bool _closedDone;   // OnClosed 防重入（Exit() 与 Close() 都可能触发）
         /// <summary>桌面歌词宿主（独立 WPF 进程）</summary>
         private readonly LyricHost _lyric = new LyricHost();
         private bool _lyricOn;
@@ -355,12 +356,28 @@ namespace OrangeJuiceMusic
         {
             try
             {
+                App.Log("exit app: 托盘/关闭菜单请求退出");
                 _reallyExit = true;
                 _tray?.Dispose();
                 _tray = null;
-                AppWindow.Destroy();
+                /* 之前这里只调 AppWindow.Destroy()。
+                 * WinUI 3 里 Destroy 只是销毁底层 HWND：既不触发 Closed 事件
+                 * （OnClosed 不跑 → 引擎不 Dispose、单实例互斥量不释放），
+                 * 也不结束消息循环 → 进程变成"没窗口但还活着"的僵尸：
+                 *   1. 再点桌面快捷方式 → 新进程拿到不到互斥量 → 被唤醒逻辑挡回
+                 *   2. 或者旧进程根本没窗口可显示 → 用户感觉"打不开了"
+                 * 正确做法是走 Application.Current.Exit()：它会关闭窗口、触发 Closed
+                 * （OnClosed 里已有清理 + ReleaseSingleInstance），并结束消息循环。 */
+                if (Microsoft.UI.Xaml.Application.Current != null)
+                    Microsoft.UI.Xaml.Application.Current.Exit();
+                else
+                    Close();
             }
-            catch (Exception ex) { App.Log("exit app: " + ex.Message); }
+            catch (Exception ex)
+            {
+                App.Log("exit app: " + ex.Message);
+                try { Close(); } catch { }
+            }
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -1083,6 +1100,8 @@ namespace OrangeJuiceMusic
 
         private void OnClosed(object sender, WindowEventArgs args)
         {
+            if (_closedDone) return;      // 防重入：Exit() 与 Close() 可能都触发
+            _closedDone = true;
             _closing = true;
             App.Log("window closed, stopping engine");
             try { if (_smtc != null) { _smtc.IsEnabled = false; _smtc = null; } } catch { }
@@ -1093,6 +1112,15 @@ namespace OrangeJuiceMusic
             // 不释放的话，窗口隐藏到托盘后进程还活着，再点快捷方式会被
             // 「已有实例在运行」挡回来（用户反馈的"经常启动不了"）。
             App.ReleaseSingleInstance();
+
+            /* 兜底：正常退出时 Exit() 会结束消息循环让进程自然结束。
+             * 但万一有 WebView2 / 托盘 / 歌词窗口的 COM 对象拖着不放，
+             * 进程可能卡在退出阶段不退。这里延时 4 秒检查，如果还活着就强制结束。 */
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                await System.Threading.Tasks.Task.Delay(4000);
+                try { Environment.Exit(0); } catch { }
+            });
         }
     }
 }
