@@ -3003,8 +3003,14 @@ function openLocalPlaylist(p) {
 }
 /* ---------- 版本显示与更新检查（GitHub Releases）---------- */
 let _appVersion = '';
-// 默认更新源：打包时写死，用户可在设置页覆盖为自己的仓库
-const DEFAULT_UPDATE_REPO = 'huazhuangwuhui/orange-music';
+/* 默认更新源：打包时写死，用户可在设置页覆盖。
+ * 两个源都配了：
+ *   - Gitee（国内直连快，优先用它）
+ *   - GitHub（Gitee 挂了/没发版时兜底）
+ * 引擎侧认识「gitee:owner/repo」前缀，GitHub 不带前缀。
+ * 检查更新时先查 Gitee，查不到（网络失败/没有 Release）再查 GitHub。 */
+const DEFAULT_UPDATE_REPO = 'gitee:sunguangzhong/orange-music-pc';
+const FALLBACK_UPDATE_REPO = 'huazhuangwuhui/orange-music';
 function verCompare(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
   const pb = String(b || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
@@ -3016,7 +3022,7 @@ let _newTag = '';          // 检查到的新版本号
 let _autoInstallPending = false;
 let _updateFlowActive = false;   // 只有用户点了「更新」才为 true
 function currentRepo() { return (library.settings.updateRepo || DEFAULT_UPDATE_REPO || '').trim(); }
-function currentRepoValid() { return /^[\w.-]+\/[\w.-]+$/.test(currentRepo()); }
+function currentRepoValid() { return /^(gitee:)?[\w.-]+\/[\w.-]+$/i.test(currentRepo()); }
 function setVersionLine(text) { const vi = $('#versionInfo'); if (vi) vi.textContent = text; }
 function baseVersionLine() { return '当前版本 ' + (_appVersion || '未知'); }
 
@@ -3110,8 +3116,10 @@ async function autoInstall() {
   }, 1200);
 }
 async function doUpdate() {
-  const repo = currentRepo();
-  if (!currentRepoValid()) return;
+  /* 用检查阶段实际命中的那个仓库：检查可能走 Gitee、回退走 GitHub，
+   * 下载必须跟检查同一个源，否则会去没有那个版本的仓库下载。 */
+  const repo = window._updateRepoInUse || currentRepo();
+  if (!/^(gitee:)?[\w.-]+\/[\w.-]+$/i.test(repo)) return;
   _updateFlowActive = true;          // 标记"这是用户主动更新"，允许下载完成后续自动安装
   setUpdatingUI('downloading');
   _autoInstallPending = false;
@@ -3138,18 +3146,30 @@ async function initUpdateUI() {
   // 启动静默检查：发现新版就把按钮换成「更新」，不自动下载；
   // 已是最新就明确写出「已是最新版本」，避免挂着一个残留的下载进度让人误解
   if (currentRepoValid()) {
-    api('/api/update/check?repo=' + encodeURIComponent(currentRepo())).then(r => {
-      if (r && r.ok && r.tag && verCompare(r.tag, _appVersion) > 0) {
+    /* 静默检查与手动检查走同一套双源回退（Gitee 优先 → GitHub 兜底） */
+    (async () => {
+      const primary = currentRepo();
+      const isCustom = !!(library.settings.updateRepo || '').trim();
+      const cands = isCustom ? [primary] : [primary, FALLBACK_UPDATE_REPO];
+      let r = null, used = primary;
+      for (const repo of cands) {
+        if (!repo) continue;
+        const x = await api('/api/update/check?repo=' + encodeURIComponent(repo)).catch(() => null);
+        if (x && x.ok) { r = x; used = repo; break; }
+      }
+      if (!r) return;
+      window._updateRepoInUse = used;
+      if (r.tag && verCompare(r.tag, _appVersion) > 0) {
         _newTag = String(r.tag).replace(/^v/i, '');
         setVersionLine(baseVersionLine() + ' · 发现新版本 ' + _newTag);
         setUpdatingUI('has-update');
-      } else if (r && r.ok) {
+      } else {
         setVersionLine(baseVersionLine() + ' · 已是最新版本');
         const prog = $('#updateProgress');
         if (prog) { prog.style.display = 'none'; prog.textContent = ''; }
         if (_updatePollTimer) { clearTimeout(_updatePollTimer); _updatePollTimer = null; }
       }
-    }).catch(() => {});
+    })();
   }
 }
 async function checkForUpdate() {
@@ -3157,13 +3177,31 @@ async function checkForUpdate() {
   const chk = $('#checkUpdateBtn');
   if (chk) { chk.disabled = true; chk.textContent = '检查中…'; }
   setVersionLine(baseVersionLine() + ' · 正在检查更新…');
-  const r = await api('/api/update/check?repo=' + encodeURIComponent(currentRepo()));
+
+  /* 先 Gitee 再 GitHub：Gitee 国内直连快，是首选；
+   * 失败（没 Release / 网络不通）就自动回退到 GitHub，两个都失败才报错。
+   * 用户自己改了 updateRepo 时只查他填的那个，不偷偷换别的源。 */
+  const primary = currentRepo();
+  const isCustom = !!(library.settings.updateRepo || '').trim();
+  const candidates = isCustom ? [primary] : [primary, FALLBACK_UPDATE_REPO];
+
+  let r = null, lastMsg = '', usedRepo = primary;
+  for (const repo of candidates) {
+    if (!repo) continue;
+    const x = await api('/api/update/check?repo=' + encodeURIComponent(repo)).catch(() => null);
+    if (x && x.ok) { r = x; usedRepo = repo; break; }
+    lastMsg = (x && x.message) || '网络异常';
+  }
+
   if (chk) { chk.disabled = false; chk.textContent = '检查更新'; }
-  if (!r || !r.ok) {
-    setVersionLine(baseVersionLine() + ' · 检查失败：' + ((r && r.message) || '网络异常'));
+  if (!r) {
+    setVersionLine(baseVersionLine() + ' · 检查失败：' + lastMsg);
     setUpdatingUI('idle');
     return;
   }
+  /* 记下这次查出结果的源：下载时要用同一个仓库，否则会出现"检查到 GitHub 有新版本，
+   * 下载却去 Gitee 找"的错配。 */
+  window._updateRepoInUse = usedRepo;
   if (verCompare(r.tag, _appVersion) > 0) {
     _newTag = String(r.tag).replace(/^v/i, '');
     setVersionLine(baseVersionLine() + ' · 发现新版本 ' + _newTag);

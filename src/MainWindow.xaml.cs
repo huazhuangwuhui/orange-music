@@ -72,6 +72,7 @@ namespace OrangeJuiceMusic
                 UpdateDragBarWidth();
                 // 启动即挂托盘图标：窗口句柄此时已就绪，用户一开软件就能在托盘看到橙汁图标
                 EnsureTray();
+                WatchWakeSignal();       // 监听"再次启动"的唤醒信号，托盘隐藏时也能被叫出来
                 await BootAsync();
             };
             RootGrid.SizeChanged += (s, e) => UpdateDragBarWidth();
@@ -253,6 +254,57 @@ namespace OrangeJuiceMusic
             }
             catch (Exception ex) { App.Log("show from tray: " + ex.Message); }
         }
+
+        /// <summary>
+        /// 监听"唤醒信号"：用户再点一次快捷方式时，新进程会写 wake.signal；
+        /// 这里定时看它有没有变化，变了就把窗口从托盘恢复出来。
+        /// 解决"最小化到托盘后，用户再点图标没反应"的问题。
+        /// </summary>
+        private void WatchWakeSignal()
+        {
+            try
+            {
+                System.Threading.Tasks.Task.Run(async () =>
+                {
+                    long last = 0;
+                    while (!_closing)
+                    {
+                        try
+                        {
+                            if (File.Exists(App.WakeSignalPath))
+                            {
+                                var txt = File.ReadAllText(App.WakeSignalPath).Trim();
+                                long.TryParse(txt, out var ts);
+                                if (ts > last)
+                                {
+                                    last = ts;
+                                    DispatcherQueue.TryEnqueue(() =>
+                                    {
+                                        if (IsWindowHidden()) ShowFromTray();
+                                    });
+                                }
+                            }
+                        }
+                        catch { }
+                        await System.Threading.Tasks.Task.Delay(300);
+                    }
+                });
+            }
+            catch (Exception ex) { App.Log("watch wake signal: " + ex.Message); }
+        }
+
+        private bool IsWindowHidden()
+        {
+            try
+            {
+                var h = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                return !IsWindowVisible(h);
+            }
+            catch { return false; }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hwnd);
 
         /// <summary>
         /// 托盘菜单命令：转成网页的既有动作，避免两套播放逻辑。
@@ -605,7 +657,16 @@ namespace OrangeJuiceMusic
                             // 自动更新：安装包已交给系统后主动退出，避免本进程占用旧包文件导致覆盖安装失败
                             case "quitApp":
                                 App.Log("quitApp: 自动更新，准备退出");
-                                DispatcherQueue.TryEnqueue(() => { try { Close(); } catch { } });
+                                /* 必须先把 _reallyExit 设 true 再 Close()。
+                                 * 否则 OnAppWindowClosing 会按用户的「关闭行为」偏好行事：
+                                 * 设成「最小化到托盘」时，Close() 会被 Cancel 掉，窗口只是隐藏，
+                                 * 进程继续跑 → 新安装包装不上、重启后还是旧版。
+                                 * 这里用 DispatcherQueue 包一层，保证设标记和关闭在同一线程顺序执行。 */
+                                DispatcherQueue.TryEnqueue(() =>
+                                {
+                                    _reallyExit = true;
+                                    try { Close(); } catch { }
+                                });
                                 return;
                             case "theme":
                                 bool dark = json.IndexOf("\"light\"", StringComparison.OrdinalIgnoreCase) < 0;
@@ -1028,6 +1089,10 @@ namespace OrangeJuiceMusic
             try { _smtcPlayer?.Dispose(); } catch { }
             try { _lyric.Dispose(); } catch { }
             _engine.Dispose();
+            // 释放单实例互斥量：窗口真正关掉后，下一次启动才能拿到它。
+            // 不释放的话，窗口隐藏到托盘后进程还活着，再点快捷方式会被
+            // 「已有实例在运行」挡回来（用户反馈的"经常启动不了"）。
+            App.ReleaseSingleInstance();
         }
     }
 }

@@ -40,6 +40,9 @@ namespace OrangeJuiceMusic.Engine
             engine.Register(cloud);
             engine.Register(licensed);
             engine.Register(new DownloadManager(cloud, licensed));
+            // 正式宿主 EngineHost 注册了 UpdateManager，这里原本漏了 ——
+            // 不注册的话 /api/update/* 全部 404，调更新功能没法在调试宿主上测。
+            engine.Register(new UpdateManager());
             LyricProviders.Register(licensed);
             LyricProviders.Register(cloud);
             engine.Start();

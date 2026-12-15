@@ -52,6 +52,9 @@ namespace OrangeJuiceMusic
         private static extern bool Shell_NotifyIconW(int msg, ref NOTIFYICONDATA data);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessageW(string name);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr LoadImageW(IntPtr inst, string name, uint type, int cx, int cy, uint load);
 
         // 从 exe/dll 里抽第 n 个图标资源（n=0 表示第一个）
@@ -85,6 +88,10 @@ namespace OrangeJuiceMusic
         private const uint IMAGE_ICON = 1;
         private const uint LR_LOADFROMFILE = 0x00000010;
         private const uint LR_DEFAULTSIZE = 0x00000040;
+
+        /// <summary>系统广播的消息号：资源管理器启动时发（含重启）。0 = 未取到。</summary>
+        private static readonly int _taskbarCreatedMsg =
+            (int)RegisterWindowMessageW("TaskbarCreated");
 
         private NOTIFYICONDATA _data;
         private IntPtr _hIcon = IntPtr.Zero;
@@ -229,6 +236,21 @@ namespace OrangeJuiceMusic
 
         private IntPtr HookProc(IntPtr h, IntPtr msg, IntPtr wp, IntPtr lp)
         {
+            /* 资源管理器（explorer.exe）重启后会广播 TaskbarCreated。
+             * 不处理的话托盘图标就消失了：窗口还藏在托盘里（SW_HIDE），
+             * 用户看不到也点不到 → 只能去任务管理器结束进程 → 用户感觉"启动不了"。
+             * 这里收到广播就重新 NIM_ADD，让图标自己回来。 */
+            if (_taskbarCreatedMsg != 0 && (int)msg == _taskbarCreatedMsg)
+            {
+                try
+                {
+                    if (_added) { Shell_NotifyIconW(NIM_DELETE, ref _data); _added = false; }
+                    if (Shell_NotifyIconW(NIM_ADD, ref _data)) { _added = true; App.Log("tray: explorer 重启后已重新挂上托盘图标"); }
+                }
+                catch (Exception ex) { App.Log("tray: 重新挂图标失败 " + ex.Message); }
+                return IntPtr.Zero;
+            }
+
             if ((int)msg == WM_TRAY)
             {
                 int evt = (int)(lp.ToInt64() & 0xFFFF);

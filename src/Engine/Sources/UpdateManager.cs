@@ -477,8 +477,12 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             var dest = Path.Combine(DlDir, Path.GetFileName(assetName));
 
-            // 加速源优先，最后直连兜底
-            var all = Mirrors.Select(m => m + downloadUrl).Concat(new[] { downloadUrl }).ToList();
+            /* 镜像加速只对 GitHub 的下载地址有效（ghfast.top 之类的代理只认 github.com 路径）。
+             * Gitee 的下载直连国内，自己就快，套镜像反而 404 —— 所以只有 github.com 的链接才拼镜像。 */
+            var isGithub = downloadUrl.Contains("github.com/", StringComparison.OrdinalIgnoreCase);
+            var all = isGithub
+                ? Mirrors.Select(m => m + downloadUrl).Concat(new[] { downloadUrl }).ToList()
+                : new List<string> { downloadUrl };
             var sources = all.Where(Alive).ToList();
 
             Set("message", "正在选择最快的下载线路…");
@@ -486,7 +490,9 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var ranked = await RankSourcesAsync(sources.Count > 0 ? sources : all);
             if (ranked.Count == 0)
-                throw new Exception("当前网络连不上任何下载线路（GitHub 与镜像均不可达），请稍后重试或换网络");
+                throw new Exception(isGithub
+                    ? "当前网络连不上任何下载线路（GitHub 与镜像均不可达），请稍后重试或换网络"
+                    : "连不上下载地址，请稍后重试或换网络");
 
             MarkOk(ranked[0].url);
 
@@ -547,7 +553,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 try
                 {
-                    var rel = await GhAsync(repo);
+                    var rel = await ReleaseOfAsync(repo);
                     var tag = Regex.Replace(J.Str(rel, "tag_name"), "^v", "", RegexOptions.IgnoreCase);
                     Set("tag", tag);
 
@@ -584,7 +590,99 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 路由 ================= */
 
-        private static bool ValidRepo(string repo) => Regex.IsMatch(repo ?? "", @"^[\w.-]+/[\w.-]+$");
+        private static bool ValidRepo(string repo)
+        {
+            if (string.IsNullOrWhiteSpace(repo)) return false;
+            var s = repo.Trim();
+            if (s.StartsWith("gitee:", StringComparison.OrdinalIgnoreCase)) s = s.Substring(6);
+            return Regex.IsMatch(s, @"^[\w.-]+/[\w.-]+$");
+        }
+
+        /* ================= Gitee 更新源 =================
+         * Gitee 的仓库用「gitee:owner/repo」前缀表示（GitHub 不带前缀，保持兼容）。
+         * Gitee OpenAPI v5 与 GitHub 的差异：
+         *   1) 列表接口 GET /repos/{owner}/{repo}/releases?page=1&per_page=1（没有 /latest）
+         *   2) 未认证明文能读公开仓库，但限流很紧（~20 次/分），所以支持带 token 的 GET 参数
+         *   3) 资产下载链接形如 https://gitee.com/{owner}/{repo}/releases/download/{tag}/{name}
+         *
+         * 令牌来源（按优先级）：
+         *   1) 环境变量 GITEE_TOKEN
+         *   2) 数据目录下的 gitee-token.txt（一行纯文本）
+         * 放在文件里是为了不用在每个进程环境里配；它是用户本机私密数据，
+         * 不在代码库里，也不随安装包分发。 */
+        private static string GiteeToken
+        {
+            get
+            {
+                var env = Environment.GetEnvironmentVariable("GITEE_TOKEN");
+                if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
+                try
+                {
+                    var f = Path.Combine(CzPaths.DataDir, "gitee-token.txt");
+                    if (File.Exists(f)) return File.ReadAllText(f).Trim();
+                }
+                catch { }
+                return "";
+            }
+        }
+
+        private static async Task<JsonNode> GiteeReleasesAsync(string enc)
+        {
+            var url = "https://gitee.com/api/v5/repos/" + enc + "/releases?page=1&per_page=5&direction=desc";
+            var tok = GiteeToken;
+            if (tok.Length > 0) url += "&access_token=" + Uri.EscapeDataString(tok);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.TryAddWithoutValidation("User-Agent", Ua);
+            using var r = await Http.SendAsync(req, cts.Token);
+            var text = await r.Content.ReadAsStringAsync();
+            if (!r.IsSuccessStatusCode) throw new Exception("Gitee 返回 " + (int)r.StatusCode + (text.Length > 0 ? "：" + text.Substring(0, Math.Min(120, text.Length)) : ""));
+            return CloudHttp.ParseJson(text);
+        }
+
+        /// <summary>Gitee 的 release 列表 → 挑出最新一条（tag_name 最大）。</summary>
+        private static async Task<JsonNode> GiteeAsync(string repo)
+        {
+            var enc = repo.Trim();
+            if (enc.StartsWith("gitee:", StringComparison.OrdinalIgnoreCase)) enc = enc.Substring(6);
+            var arr = await GiteeReleasesAsync(enc);
+            if (arr is JsonArray list)
+            {
+                JsonNode best = null;
+                string bestTag = "";
+                foreach (var it in list)
+                {
+                    if (it == null) continue;
+                    var t = J.Str(it, "tag_name");
+                    if (t.Length == 0) continue;
+                    // 按版本号比较，不是字典序（1.12.0.10 > 1.12.0.9 这类）
+                    if (best == null || CompareVer(t, bestTag) > 0) { best = it; bestTag = t; }
+                }
+                if (best != null) return best;
+            }
+            throw new Exception("Gitee 仓库还没有发布版本");
+        }
+
+        private static int CompareVer(string a, string b)
+        {
+            var pa = Regex.Matches(a ?? "", @"\d+").Cast<Match>().Select(m => int.TryParse(m.Value, out var n) ? n : 0).ToList();
+            var pb = Regex.Matches(b ?? "", @"\d+").Cast<Match>().Select(m => int.TryParse(m.Value, out var n) ? n : 0).ToList();
+            for (int i = 0; i < Math.Max(pa.Count, pb.Count); i++)
+            {
+                var x = i < pa.Count ? pa[i] : 0;
+                var y = i < pb.Count ? pb[i] : 0;
+                if (x != y) return x > y ? 1 : -1;
+            }
+            return 0;
+        }
+
+        /// <summary>按 repo 前缀决定走哪个更新源（gitee: → Gitee，否则 GitHub）</summary>
+        private static async Task<JsonNode> ReleaseOfAsync(string repo)
+        {
+            var s = (repo ?? "").Trim();
+            if (s.StartsWith("gitee:", StringComparison.OrdinalIgnoreCase)) return await GiteeAsync(s);
+            return await GhAsync(s);
+        }
 
         public async Task<bool> HandleAsync(CzRequest req, string p, CzResponse res)
         {
@@ -596,9 +694,37 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 case "/api/update/check":
                 {
-                    if (!ValidRepo(repo)) { res.SetJson(new JsonObject { ["ok"] = false, ["message"] = "仓库格式应为 owner/repo" }); return true; }
+                    if (!ValidRepo(repo)) { res.SetJson(new JsonObject { ["ok"] = false, ["message"] = "仓库格式应为 owner/repo（Gitee 用 gitee:owner/repo）" }); return true; }
                     try
                     {
+                        if (repo.StartsWith("gitee:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            JsonNode grel = null;
+                            try { grel = await GiteeAsync(repo); }
+                            catch (Exception ex)
+                            {
+                                res.SetJson(new JsonObject { ["ok"] = false, ["message"] = ex.Message });
+                                return true;
+                            }
+                            var gtag = Regex.Replace(J.Str(grel, "tag_name"), "^v", "", RegexOptions.IgnoreCase);
+                            JsonNode gasset = null;
+                            if (J.At(grel, "assets") is JsonArray ga)
+                                gasset = ga.FirstOrDefault(a => Regex.IsMatch(J.Str(a, "name"), @"\.msix$", RegexOptions.IgnoreCase));
+                            var gbody = J.Str(grel, "body");
+                            res.SetJson(new JsonObject
+                            {
+                                ["ok"] = true,
+                                ["tag"] = gtag,
+                                ["name"] = J.Str(grel, "name"),
+                                ["body"] = gbody.Length > 2000 ? gbody.Substring(0, 2000) : gbody,
+                                ["page"] = "https://gitee.com/" + repo.Substring(6) + "/releases",
+                                ["downloadUrl"] = gasset == null ? "" : J.Str(gasset, "browser_download_url"),
+                                ["publishedAt"] = J.Str(grel, "created_at"),
+                                ["source"] = "gitee"
+                            });
+                            return true;
+                        }
+
                         // 不能整体 EscapeDataString：会把 owner/repo 里的斜杠编码成 %2F，GitHub 直接 404
             var enc = repo.Trim();
                         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -658,7 +784,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
 
                 case "/api/update/download":
-                    if (!ValidRepo(repo)) { res.SetJson(new JsonObject { ["ok"] = false, ["message"] = "仓库格式应为 owner/repo" }); return true; }
+                    if (!ValidRepo(repo)) { res.SetJson(new JsonObject { ["ok"] = false, ["message"] = "仓库格式应为 owner/repo（Gitee 用 gitee:owner/repo）" }); return true; }
                     res.SetJson(new JsonObject { ["ok"] = true, ["state"] = StartDownload(repo) });
                     return true;
 
