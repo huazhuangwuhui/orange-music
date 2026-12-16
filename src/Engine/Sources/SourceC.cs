@@ -945,9 +945,12 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 歌手 ================= */
 
-        /// <summary>歌手搜索：DoSearchForQQMusicDesktop 的 search_type=1 返回 singer 列表。
-        /// 实测枚举：0=单曲 1=歌手 2=专辑 3=歌单。匿名也能出结果，但高频会被上游 code 2001 拦，
-        /// 所以登录态下更稳（登录后 CgiAsync 会带 uin）。</summary>
+        /// <summary>歌手搜索：DoSearchForQQMusicDesktop 的 search_type=1。
+        /// ⚠️ 2026-12-16 实测：该 CGI 已下线 —— 对所有 search_type（0/1/2/3）都返回
+        /// code=0 但 list 为空（sum=0）。歌单搜索同因挂了。
+        /// 替代入口：c.y.qq.com 的 smartbox_new（联想搜索，免签名，返回 singer 列表）。
+        /// 实测可用，但每个词条最多返回 2 条、没有分页、没有 songCount。
+        /// 先走原接口；拿不到数据再回退 smartbox_new —— 这样万一上游恢复也能自动用回好一点的数据。</summary>
         private async Task<JsonNode> SearchArtistsAsync(string keyword, int page, int n)
         {
             page = page < 1 ? 1 : page;
@@ -973,18 +976,8 @@ namespace OrangeJuiceMusic.Engine.Sources
             // CgiAsync 返回的是整个 musicu 应答，业务字段在 req 下面
             var code = J.Num(d, "req.code", -1);
             var sg = J.At(d, "req.data.body.singer");
-            if (code != 0 || sg == null)
-                return new JsonObject
-                {
-                    ["code"] = code == 0 ? -1 : code,
-                    ["message"] = code == 2001
-                        ? "QQ 音乐搜索被限流了，稍等一会再试"
-                        : ("QQ 音乐歌手搜索不可用" + (code > 0 ? "（code " + code + "）" : "")),
-                    ["list"] = new JsonArray()
-                };
-
             var list = new JsonArray();
-            if (J.At(sg, "list") is JsonArray arr)
+            if (code == 0 && sg != null && J.At(sg, "list") is JsonArray arr)
                 foreach (var a in arr)
                 {
                     if (a == null) continue;
@@ -1008,6 +1001,33 @@ namespace OrangeJuiceMusic.Engine.Sources
                     });
                 }
 
+            // 原接口有数据 → 走它（字段最全）；返回 0 条（已下线）→ 回退 smartbox_new
+            if (list.Count == 0 && page == 1)
+            {
+                var sb = await SmartboxArtistsAsync(keyword ?? "");
+                if (sb.Count > 0)
+                    return new JsonObject
+                    {
+                        ["code"] = 0,
+                        ["list"] = sb,
+                        ["page"] = 1,
+                        ["total"] = sb.Count,
+                        // smartbox 没有分页，别再让前端触底加载（否则一直重复同一批）
+                        ["more"] = false,
+                        ["fallback"] = "smartbox"
+                    };
+            }
+
+            if (code != 0 || sg == null)
+                return new JsonObject
+                {
+                    ["code"] = code == 0 ? -1 : code,
+                    ["message"] = code == 2001
+                        ? "QQ 音乐搜索被限流了，稍等一会再试"
+                        : ("QQ 音乐歌手搜索不可用" + (code > 0 ? "（code " + code + "）" : "")),
+                    ["list"] = new JsonArray()
+                };
+
             return new JsonObject
             {
                 ["code"] = 0,
@@ -1016,6 +1036,58 @@ namespace OrangeJuiceMusic.Engine.Sources
                 ["total"] = J.Num(sg, "total"),
                 ["more"] = list.Count >= n
             };
+        }
+
+        /// <summary>
+        /// 歌手搜索回退：c.y.qq.com 的联想搜索 smartbox_new（sign 免签，GET 即可）。
+        /// 返回结构：{ data: { singer: { itemlist: [{ mid, name, pic }] } } }
+        /// 限制：每个词条最多 2 条、没分页、没有歌曲数 —— 只保证"搜得到人、点进去能出歌"。
+        /// </summary>
+        private async Task<JsonArray> SmartboxArtistsAsync(string keyword)
+        {
+            var outList = new JsonArray();
+            if (string.IsNullOrWhiteSpace(keyword)) return outList;
+
+            var url = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key="
+                      + Uri.EscapeDataString(keyword.Trim())
+                      + "&format=json&inCharset=utf-8&outCharset=utf-8";
+            var r = await _http.SendAsync(url);
+            if (r.Json == null) return outList;
+
+            if (J.At(r.Json, "data.singer.itemlist") is JsonArray arr)
+                foreach (var a in arr)
+                {
+                    if (a == null) continue;
+                    var mid = J.Str(a, "mid");
+                    var name = HtmlTag.Replace(J.Str(a, "name"), "");
+                    if (mid.Length == 0 || name.Length == 0) continue;
+
+                    // smartbox 图片字段叫 pic（如 http://y.gtimg.cn/.../T001R150x150M000{mid}_11.jpg）
+                    var pic = J.Str(a, "pic").Replace("http://", "https://");
+
+                    outList.Add(new JsonObject
+                    {
+                        ["id"] = "qqar-" + mid,
+                        ["rawId"] = mid,
+                        ["source"] = "qq",
+                        ["name"] = name,
+                        ["cover"] = pic,
+                        ["songCount"] = 0,
+                        ["albumCount"] = 0,
+                        ["alias"] = ""
+                    });
+                }
+
+            /* 联想结果里同名歌手可能在后面，按与关键词的精确程度排一下（完全同名优先）。
+             * 注意：JsonNode 不能同时挂在两个父节点下，往第二个 JsonArray 里加必须 DeepClone()，
+             * 否则抛「The node already has a parent.」（实测踩过）。 */
+            var ordered = new JsonArray();
+            var key = keyword.Trim();
+            foreach (var a in outList)
+                if (a != null && J.Str(a, "name") == key) ordered.Add(a.DeepClone());
+            foreach (var a in outList)
+                if (a != null && J.Str(a, "name") != key) ordered.Add(a.DeepClone());
+            return ordered;
         }
 
         /// <summary>歌手热门歌曲：取前 50 首（order=1 = 按热度）。
