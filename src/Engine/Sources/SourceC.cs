@@ -362,6 +362,12 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>
         /// 登录态探针：未登录/假凭证时上游明确回 500003 或 subcode 860100001，真登录回 code 0 + 资料。
         /// 用它判定「这段凭证认不认」，比读歌单靠谱（GetPlaylistByUin 对匿名请求也返回公开歌单）。
+        ///
+        /// ⚠️ 2026-12-16 实测：**这个接口现在对有效登录也回 500003/860100001**。
+        /// 拿它当「过期」判据会误报（用户重新登录后仍显示「登录已过期」）。
+        /// 真能区分有效/过期的是「歌单搜索」：真 key 出数据，假/过期 key 出 0 条。
+        /// 所以这里改成：先问 GetLoginUserInfo，拿不到数据时再问 SearchPlaylistsAsync
+        /// 那种「要登录才有结果」的接口 —— 两个都不认才敢判 anonymous。
         /// </summary>
         private async Task<(string state, JsonNode data, long code)> ProbeAuthedAsync()
         {
@@ -379,13 +385,45 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var r = await _http.SendAsync(Musicu[0], "POST", body);
             var res = J.At(r.Json, "req_0");
-            if (res == null) return ("unknown", null, 0);
+            if (res != null)
+            {
+                var code = J.Num(res, "code", 0);
+                var sub = J.Num(res, "subcode", 0);
+                if (code == 0 && J.At(res, "data") != null) return ("ok", J.At(res, "data"), code);
+                if (code != 500003 && sub != 860100001)
+                    return ("unknown", null, code);   // 其它错误码 → 不下结论
+            }
 
-            var code = J.Num(res, "code", 0);
-            var sub = J.Num(res, "subcode", 0);
-            if (code == 0 && J.At(res, "data") != null) return ("ok", J.At(res, "data"), code);
-            if (code == 500003 || sub == 860100001) return ("anonymous", null, code);
-            return ("unknown", null, code);
+            /* 走到这里：要么 req_0 为空，要么上游回 500003。
+             * 用「歌单搜索能否出数据」补证一次 —— 2026-12-16 实测：
+             *   真 key → 歌单搜索有结果（10+ 条）
+             *   假/过期 key → 0 条
+             * 两边一致才敢说 anonymous；真的有效就别冤枉用户。 */
+            if (await PlaylistSearchWorksAsync())
+                return ("ok", null, 0);   // 凭证其实有效（GetLoginUserInfo 误报）
+
+            return ("anonymous", null, 500003);
+        }
+
+        /// <summary>
+        /// 登录态补证：歌单搜索能出数据 → 凭证有效。
+        /// 只用来配合 ProbeAuthedAsync 判「登录是否过期」，不返回给用户。
+        /// </summary>
+        private async Task<bool> PlaylistSearchWorksAsync()
+        {
+            try
+            {
+                var d = await CgiAsync("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", new JsonObject
+                {
+                    ["query"] = "周杰伦",
+                    ["num_per_page"] = 5,
+                    ["page_num"] = 1,
+                    ["search_type"] = 3
+                });
+                if (J.At(d, "req.data.body.songlist.list") is JsonArray arr && arr.Count > 0) return true;
+            }
+            catch { }
+            return false;
         }
 
         private async Task<JsonNode> ImportCookieAsync(string raw)
