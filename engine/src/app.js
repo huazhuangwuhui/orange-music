@@ -2827,16 +2827,20 @@ async function syncLoginUI() {
   const [b, n, q] = await Promise.all([api('/api/status'), api('/api/nc/status'), api('/api/qq/status')]);
   biliProfile = b && b.profile; ncLogged = !!(n && n.logged); ncProfile = n && n.profile;
   qqLogged = !!(q && q.logged); qqProfile = q && q.profile;
+  const qqExpired = !!(q && q.expired);   // 本地有 cookie 但平台不认（登录已过期）
+  window._qqExpired = qqExpired;
   const active = source === 'netease' ? ncProfile : (source === 'qq' ? qqProfile : biliProfile);
-  /* 侧栏胶囊显示当前音源的账号；没登录就显示「登录」。
-   * 另外在 title 上把所有已登录的源列出来，鼠标停一下就知道三个源各自什么状态，
-   * 不用点开面板才知道哪个没登。 */
-  $('#loginText').textContent = active && active.name ? String(active.name).slice(0, 10) : '登录';
+  /* 侧栏胶囊显示当前音源的账号；没登录就显示「登录」。QQ 登录过期时直接写出来，
+   * 不然用户会以为「已登录怎么搜不到歌单」。 */
+  let loginTxt = active && active.name ? String(active.name).slice(0, 10) : '登录';
+  if (source === 'qq' && qqExpired) loginTxt = '登录已过期';
+  $('#loginText').textContent = loginTxt;
   try {
     const logged = [];
     if (biliProfile && biliProfile.name) logged.push('B站');
     if (ncLogged) logged.push('网易云');
-    if (qqLogged) logged.push('QQ 音乐');
+    if (qqLogged && qqExpired) logged.push('QQ 音乐（登录已过期）');
+    else if (qqLogged) logged.push('QQ 音乐');
     $('#btnLogin').title = logged.length
       ? ('已登录：' + logged.join(' / ') + '（点击管理）')
       : '点击登录各音源';
@@ -2846,9 +2850,15 @@ async function syncLoginUI() {
   $('#ncSettingLogin').textContent = ncLogged ? ('已登录：' + (ncProfile && ncProfile.name) + (ncProfile && ncProfile.vip ? '（会员）' : '')) : '未登录，登录后可读歌单与无损音质';
   $('#ncSettingLoginBtn').textContent = ncLogged ? '退出登录' : '扫码登录';
   const qqSet = $('#qqSettingLogin');
-  if (qqSet) qqSet.textContent = qqLogged ? ('已登录：' + ((qqProfile && qqProfile.name) || 'QQ 音乐')) : '未登录 · 登录后可读取你的 QQ 音乐歌单并播放';
+  if (qqSet) {
+    if (qqExpired) qqSet.textContent = '已登录，但已过期，请重新登录';
+    else qqSet.textContent = qqLogged ? ('已登录：' + ((qqProfile && qqProfile.name) || 'QQ 音乐')) : '未登录 · 登录后可读取你的 QQ 音乐歌单并播放';
+  }
   const qqBtn = $('#qqSettingLoginBtn');
-  if (qqBtn) qqBtn.textContent = qqLogged ? '退出登录' : '扫码登录';
+  if (qqBtn) {
+    if (qqExpired) qqBtn.textContent = '重新登录';
+    else qqBtn.textContent = qqLogged ? '退出登录' : '扫码登录';
+  }
 }
 
 /* ---------- QQ 音乐歌单 ---------- */
@@ -3818,7 +3828,7 @@ async function doSearch(page = 1) {
 
     if (isFirst) {
       $('#searchSub').textContent = '正在同时搜索 QQ音乐 / 网易云 歌手…';
-      arMix = { qq: [], nc: [], more: { qq: true, nc: true }, err: { qq: '', nc: '' } };
+      arMix = { qq: [], nc: [], more: { qq: true, nc: true }, err: { qq: '', nc: '' }, warn: { qq: '' } };
     }
 
     const [qqR, ncR] = await Promise.all([
@@ -3835,6 +3845,10 @@ async function doSearch(page = 1) {
     if (!qqList.length && qqR && qqR.code !== 0) arMix.err.qq = qqR.message || 'QQ 音乐歌手搜索失败';
     else if (!qqR) arMix.err.qq = 'QQ 音乐歌手搜索请求失败';
     if (!ncList.length && ncR && ncR.code !== 0) arMix.err.nc = ncR.message || '网易云歌手搜索失败';
+    /* 后端在"登录过期但回退到 smartbox"时会带 warning（有结果但要提醒）——
+     * err 只在 0 条时用，warning 是"有结果时的提示"，两者分开。 */
+    if (qqR && qqR.warning) arMix.warn = arMix.warn || { qq: '' };
+    if (qqR && qqR.warning) arMix.warn.qq = qqR.warning;
 
     srchMore = arMix.more.qq || arMix.more.nc;
     searchArResults = arMix.qq.concat(arMix.nc);
@@ -3847,6 +3861,7 @@ async function doSearch(page = 1) {
     } else {
       let sub = '共 ' + searchArResults.length + ' 位歌手 · QQ ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
       if (arMix.err.qq) sub += ' · QQ 音乐：' + arMix.err.qq;
+      if (arMix.warn && arMix.warn.qq) sub += ' · QQ 音乐：' + arMix.warn.qq;
       $('#searchSub').textContent = sub;
     }
     renderSearchArtists();
@@ -4875,7 +4890,10 @@ function bind() {
     else openLogin('netease');
   };
   if ($('#qqSettingLoginBtn')) $('#qqSettingLoginBtn').onclick = async () => {
-    if ((await api('/api/qq/status')).logged) { await api('/api/qq/logout'); syncLoginUI(); toast('已退出 QQ 音乐登录'); if (view === 'qq-fav') loadQqFolders(); }
+    const st = await api('/api/qq/status');
+    /* 本地有 cookie 但已过期（expired）→ 按钮显示的是「重新登录」，点了应该走登录，
+     * 不该走"退出登录"分支（不然用户点了等于白点）。 */
+    if (st && st.logged && !st.expired) { await api('/api/qq/logout'); syncLoginUI(); toast('已退出 QQ 音乐登录'); if (view === 'qq-fav') loadQqFolders(); }
     else openLogin('qq');
   };
   $$('#sourceSeg button').forEach(b => b.onclick = () => switchSource(b.dataset.v));

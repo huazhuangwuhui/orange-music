@@ -941,17 +941,29 @@ namespace OrangeJuiceMusic.Engine.Sources
                 });
             }
 
-            // 上游已下线：接口结构还在但一条数据都没返回 → 明确告诉前端"该源暂不可用"
+            // 一条都没拿到时，先分清是「登录过期」还是「接口真的没数据」——
+            // 2026-12-16 实测：musickey 过期后上游对所有 search_type 都回空，但看起来跟
+            // "接口下线"一模一样（都 code=0 list=[]）。这里探一次登录有效性来区分。
             if (list.Count == 0 && page == 1)
+            {
+                string why = "QQ 音乐歌单搜索暂无结果";
+                try
+                {
+                    var probe = await ProbeAuthedAsync();
+                    if (probe.state == "anonymous")
+                        why = "QQ 音乐登录已过期，请重新登录后再搜歌单";
+                }
+                catch { }
                 return new JsonObject
                 {
                     ["code"] = -2,
-                    ["message"] = "QQ 音乐歌单搜索暂不可用（该源已停用此接口）",
+                    ["message"] = why,
                     ["list"] = list,
                     ["total"] = 0,
                     ["page"] = page,
                     ["hasMore"] = false
                 };
+            }
 
             return new JsonObject
             {
@@ -1021,9 +1033,19 @@ namespace OrangeJuiceMusic.Engine.Sources
                     });
                 }
 
-            // 原接口有数据 → 走它（字段最全）；返回 0 条（已下线）→ 回退 smartbox_new
+            // 原接口有数据 → 走它（字段最全）；返回 0 条 → 回退 smartbox_new
             if (list.Count == 0 && page == 1)
             {
+                /* 区分「登录过期」还是「真的没搜到」：实测 musickey 过期后上游回空，
+                 * 看起来跟接口下线一样。这里探一次登录有效性，过期就在回退结果里带上提示。 */
+                string expiredMsg = "";
+                try
+                {
+                    var probe = await ProbeAuthedAsync();
+                    if (probe.state == "anonymous") expiredMsg = "QQ 音乐登录已过期，请重新登录（部分内容可能无法播放）";
+                }
+                catch { }
+
                 var sb = await SmartboxArtistsAsync(keyword ?? "");
                 if (sb.Count > 0)
                     return new JsonObject
@@ -1034,7 +1056,8 @@ namespace OrangeJuiceMusic.Engine.Sources
                         ["total"] = sb.Count,
                         // smartbox 没有分页，别再让前端触底加载（否则一直重复同一批）
                         ["more"] = false,
-                        ["fallback"] = "smartbox"
+                        ["fallback"] = "smartbox",
+                        ["warning"] = expiredMsg
                     };
             }
 
@@ -1607,12 +1630,36 @@ namespace OrangeJuiceMusic.Engine.Sources
             switch (p)
             {
                 case "/api/qq/status":
+                {
+                    /* logged 只代表「本地有登录 cookie」，不代表平台还认。
+                     * 实测踩过：musickey 过期后上游回 500003（未登录），但 IsLogged() 仍为 true，
+                     * 界面照样显示「已登录」，用户搜歌单/歌手全空还以为是接口坏了。
+                     * 所以这里用 ProbeAuthedAsync() 探一次真实有效性：
+                     *   verified=true  → 平台认这组凭证
+                     *   expired=true   → 本地有凭证但平台不认（要重新登录）
+                     *   verified=false expired=false → 网络问题探不到，不敢下结论 */
+                    var logged = IsLogged();
+                    var expired = false;
+                    var verified = false;
+                    if (logged)
+                    {
+                        try
+                        {
+                            var probe = await ProbeAuthedAsync();
+                            verified = probe.state == "ok";
+                            expired = probe.state == "anonymous";
+                        }
+                        catch { /* 网络异常 → 维持未知，不误报 */ }
+                    }
                     res.SetJson(new JsonObject
                     {
-                        ["logged"] = IsLogged(),
+                        ["logged"] = logged,
+                        ["verified"] = verified,
+                        ["expired"] = expired,
                         ["profile"] = (await GetProfileAsync())?.DeepClone()
                     });
                     return true;
+                }
 
                 case "/api/qq/qr/generate":
                     res.SetJson(await QrGenerateAsync());
