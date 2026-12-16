@@ -882,6 +882,14 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>
         /// 歌单搜索：search_type=3 → body.songlist.list。
         /// 必须带登录态，未登录时该接口返回空列表（公开接口 search_cp 只返回歌曲，搜不到歌单）。
+        ///
+        /// ⚠️ 2026-12-16 实测：DoSearchForQQMusicDesktop 已被上游下线 —— 对所有 search_type
+        /// 都返回 code=0 但 list 为空（sum=0）。歌单这一路目前没找到可用的免签名替代入口
+        /// （search_cgi / PlayListSearch / general_search 全要签名回 500003；
+        ///  smartbox_new 只有 album/mv/singer/song，没有歌单）。
+        /// 所以这里改成「把原因明确报出去」—— 以前静默返回 code 0 + 空列表，
+        /// 前端会当成"没有搜到歌单"，用户以为搜不到，完全看不出是接口挂了。
+        /// 等以后找到新的歌单入口，把这一段换成新实现即可。
         /// </summary>
         private async Task<JsonNode> SearchPlaylistsAsync(string keyword, int page, int n)
         {
@@ -932,6 +940,18 @@ namespace OrangeJuiceMusic.Engine.Sources
                     ["desc"] = Cut(J.Str(p, "introduction"), 80)
                 });
             }
+
+            // 上游已下线：接口结构还在但一条数据都没返回 → 明确告诉前端"该源暂不可用"
+            if (list.Count == 0 && page == 1)
+                return new JsonObject
+                {
+                    ["code"] = -2,
+                    ["message"] = "QQ 音乐歌单搜索暂不可用（该源已停用此接口）",
+                    ["list"] = list,
+                    ["total"] = 0,
+                    ["page"] = page,
+                    ["hasMore"] = false
+                };
 
             return new JsonObject
             {

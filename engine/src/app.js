@@ -3783,16 +3783,24 @@ async function doSearch(page = 1) {
     if (ncList.length) plMix.nc = plMix.nc.concat(ncList); else plMix.more.nc = false;
     srchMore = plMix.more.qq || plMix.more.nc;
 
+    /* 记下两源各自的失败原因：QQ 歌单搜索上游已下线时会回 code=-2 + 明确 message，
+     * 要在副标题里说出来 —— 否则用户只看到网易云一列，以为 QQ 那边"搜不到"。 */
+    plMix.err = plMix.err || { qq: '', nc: '' };
+    plMix.err.qq = (!qqList.length && qqR && qqR.code !== 0) ? (qqR.message || '') : '';
+    plMix.err.nc = (!ncList.length && ncR && ncR.code !== 0) ? (ncR.message || '') : '';
+
     // 打平成单数组，供索引绑定与打开逻辑复用
     searchPlResults = plMix.qq.concat(plMix.nc);
 
     if (!searchPlResults.length) {
-      const msg = (qqR && qqR.code !== 0 && qqR.message) || (ncR && ncR.code !== 0 && ncR.message) || '';
+      const msg = plMix.err.qq || plMix.err.nc || '';
       $('#searchPlGrid').innerHTML = '';
       $('#searchSub').textContent = msg || '没有找到相关歌单';
     } else {
-      $('#searchSub').textContent = '共 ' + searchPlResults.length + ' 个歌单 · QQ '
+      let sub = '共 ' + searchPlResults.length + ' 个歌单 · QQ '
         + plMix.qq.length + ' / 网易云 ' + plMix.nc.length + '（下滑加载更多）';
+      if (plMix.err.qq) sub += ' · QQ 音乐：' + plMix.err.qq;
+      $('#searchSub').textContent = sub;
     }
     renderSearchPlaylists();
     updateLoadMore('#searchPlMore', searchPlResults.length, '个歌单');
