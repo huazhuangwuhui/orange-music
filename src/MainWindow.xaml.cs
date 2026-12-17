@@ -464,6 +464,9 @@ namespace OrangeJuiceMusic
                 _dragOrigin = AppWindow.Position;
                 _dragPtrX = x; _dragPtrY = y;
                 _dragging = true;
+                /* 留痕：用户反馈过"窗口自动移出屏幕"，之前拖拽全程无日志，
+                 * 出事后根本查不出是不是拖拽造成的。 */
+                App.Log($"dragstart: 窗口=({_dragOrigin.X},{_dragOrigin.Y}) 指针=({x:0},{y:0}) dpi={dpi} scale={_dragScale:0.##}");
             }
             catch (Exception ex) { App.Log("drag start: " + ex.Message); }
         }
@@ -482,7 +485,17 @@ namespace OrangeJuiceMusic
             catch (Exception ex) { App.Log("drag move: " + ex.Message); }
         }
 
-        private void DragEnd() { _dragging = false; }
+        private void DragEnd()
+        {
+            if (!_dragging) return;
+            try
+            {
+                var p = AppWindow.Position;
+                App.Log($"dragend: 窗口=({p.X},{p.Y})");
+            }
+            catch { }
+            _dragging = false;
+        }
 
         /// <summary>双击顶栏空白处：最大化 / 还原。</summary>
         private void ToggleMaximize()
@@ -529,10 +542,16 @@ namespace OrangeJuiceMusic
         {
             try
             {
+                var before = AppWindow.Position;
                 var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-                AppWindow.Move(new PointInt32(area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2));
+                var nx = area.X + (area.Width - w) / 2;
+                var ny = area.Y + (area.Height - h) / 2;
+                AppWindow.Move(new PointInt32(nx, ny));
+                /* 留一行日志：用户反馈过"窗口自动跑出屏幕"，之前这里 try/catch 全吞了，
+                 * 出了问题完全查不到。记下 move 前后位置与工作区，下次能对账。 */
+                App.Log($"center: 窗口 ({before.X},{before.Y}) → ({nx},{ny}) | workarea {area.X},{area.Y} {area.Width}x{area.Height}");
             }
-            catch { }
+            catch (Exception ex) { App.Log("center fail: " + ex.Message); }
         }
 
         /// <summary>
