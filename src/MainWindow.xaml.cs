@@ -63,6 +63,7 @@ namespace OrangeJuiceMusic
             var wa = AppWindow;
             wa.Resize(new SizeInt32(1360, 860));
             CenterOnScreen(1360, 860);
+            ClampToScreen();   // 万一上次退出时窗口在屏幕外，启动就拉回来
             try { wa.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico")); } catch (Exception ex) { App.Log("icon: " + ex.Message); }
 
             Closed += OnClosed;
@@ -476,6 +477,7 @@ namespace OrangeJuiceMusic
                 int dy = (int)Math.Round((y - _dragPtrY) * _dragScale);
                 SetWindowPos(_hwnd, IntPtr.Zero, _dragOrigin.X + dx, _dragOrigin.Y + dy, 0, 0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                ClampToScreen();   // 拖到屏幕边缘就停住，别让窗口跑出去回不来
             }
             catch (Exception ex) { App.Log("drag move: " + ex.Message); }
         }
@@ -531,6 +533,49 @@ namespace OrangeJuiceMusic
                 AppWindow.Move(new PointInt32(area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2));
             }
             catch { }
+        }
+
+        /// <summary>
+        /// 把窗口拉回屏幕可见区域。
+        /// 用户反馈：窗口「往左下角挪然后移出屏幕」——拖拽时没有边界限制，
+        /// 加上 DPI 换算误差 / 多屏，一不小心就拖到屏幕外，再也点不回来。
+        /// 这里用工作区（WorkArea）做边界：至少让一整块窗口留在屏幕内。
+        /// 启动时也调一次（万一上次退出时位置就在屏幕外）。
+        /// </summary>
+        private void ClampToScreen()
+        {
+            try
+            {
+                var wa = AppWindow;
+                var pos = wa.Position;
+                var size = wa.Size;
+
+                // 优先用窗口当前所在的显示器；找不到（窗口完全在屏幕外）就退回主屏
+                DisplayArea area;
+                try { area = DisplayArea.GetFromWindowId(wa.Id, DisplayAreaFallback.Primary); }
+                catch { area = DisplayArea.Primary; }
+                var wk = (area ?? DisplayArea.Primary).WorkArea;
+
+                // 保证窗口有 120px 在屏幕内（标题栏能抓到就行），不能整个跑出去
+                const int keepW = 120, keepH = 60;
+                int minX = wk.X - size.Width + keepW;
+                int maxX = wk.X + wk.Width - keepW;
+                int minY = wk.Y;
+                int maxY = wk.Y + wk.Height - keepH;
+
+                // 小屏幕上可能 min > max（窗口比工作区还宽）→ 直接钳到能用的一侧
+                if (minX > maxX) { minX = maxX = wk.X; }
+                if (minY > maxY) minY = maxY = wk.Y;
+
+                int nx = Math.Clamp(pos.X, minX, maxX);
+                int ny = Math.Clamp(pos.Y, minY, maxY);
+                if (nx != pos.X || ny != pos.Y)
+                {
+                    App.Log($"clamp: 窗口位置 ({pos.X},{pos.Y}) 越界，拉回到 ({nx},{ny})");
+                    wa.Move(new PointInt32(nx, ny));
+                }
+            }
+            catch (Exception ex) { App.Log("clamp: " + ex.Message); }
         }
 
         private async Task BootAsync()
