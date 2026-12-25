@@ -38,6 +38,8 @@ namespace OrangeJuiceMusic.Engine.Sources
         private readonly CzEngine _engine;
         private readonly IBrowserBridge _bridge = BridgeFactory.Create();
         private JsonNode _profile;
+        private string _profileSig;   // _profile 对应的凭据签名
+        private string _invalidSig;   // 已被平台明确否定的凭据签名（过期/失效）
         private readonly object _profileLock = new();
 
         public string SourceId => "nc";
@@ -86,12 +88,17 @@ namespace OrangeJuiceMusic.Engine.Sources
             switch (p)
             {
                 case "/api/nc/status":
+                {
+                    // 先校验凭据再判 logged：过期凭据要让前端听到「未登录」，
+                    // 否则界面会出现 logged=true 但 profile=null，登录面板据此重绘→无限刷新
+                    var prof = await GetProfileAsync();
                     res.SetJson(new JsonObject
                     {
                         ["logged"] = IsLogged(),
-                        ["profile"] = await GetProfileAsync()
+                        ["profile"] = prof
                     });
                     return true;
+                }
 
                 case "/api/nc/search":
                     res.SetJson(await SearchAsync(req.Q("keyword") ?? "", req.QInt("page", 1)));
@@ -183,15 +190,24 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 登录态 ================= */
 
+        /// <summary>登录凭证的指纹：只有 MUSIC_U / MUSIC_R_T 算登录凭证（__csrf、MUSIC_A 匿名访客就有）</summary>
+        private string CredSig() =>
+            (_http.GetCookie("MUSIC_U") ?? "") + "|" + (_http.GetCookie("MUSIC_R_T") ?? "");
+
+        private bool HasCredential()
+        {
+            return !string.IsNullOrEmpty(_http.GetCookie("MUSIC_U"))
+                || !string.IsNullOrEmpty(_http.GetCookie("MUSIC_R_T"));
+        }
+
         public bool IsLogged()
         {
-            // MUSIC_A 也要认：安卓端用系统 WebView 登录时，网易云有时只下发 MUSIC_A
-            // （匿名/弱凭证）。LoginActivity 见到 MUSIC_A 就判定登录成功并关窗，
-            // 如果这里不认，就会出现「窗口关了但 App 仍显示未登录」。
-            return _http.GetCookie("MUSIC_U") != null
-                || _http.GetCookie("MUSIC_A") != null
-                || _http.GetCookie("MUSIC_R_T") != null
-                || _http.GetCookie("__csrf") != null;
+            // 光看 cookie 还在不算数：过期凭证如果还被当成"已登录"，
+            // 前端会以为登录成功却拿不到 profile，进而反复重绘二维码陷入死循环。
+            // 一旦账号接口明确回「登录已失效」，这组凭据就不再算登录态。
+            if (!HasCredential()) return false;
+            var sig = CredSig();
+            lock (_profileLock) return _invalidSig != sig;
         }
 
         public JsonNode Profile()
@@ -203,14 +219,19 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private async Task<JsonNode> GetProfileAsync(bool force = false)
         {
+            if (!HasCredential())
+            {
+                lock (_profileLock) { _profile = null; _profileSig = null; }
+                return null;
+            }
+            var sig = CredSig();
             if (!force)
             {
-                lock (_profileLock) if (_profile != null) return _profile.DeepClone();
-            }
-            if (!IsLogged())
-            {
-                lock (_profileLock) _profile = null;
-                return null;
+                lock (_profileLock)
+                {
+                    if (_profile != null && _profileSig == sig) return _profile.DeepClone();
+                    if (_invalidSig == sig) return null;   // 已知失效，别每次轮询都再打一遍
+                }
             }
 
             var d = await WeapiPostAsync("/weapi/w/nuser/account/get", new JsonObject());
@@ -224,9 +245,18 @@ namespace OrangeJuiceMusic.Engine.Sources
                     ["avatar"] = J.Str(d, "profile.avatarUrl"),
                     ["vip"] = J.Num(acc, "vipType") > 0
                 };
-                lock (_profileLock) _profile = p;
+                lock (_profileLock) { _profile = p; _profileSig = sig; _invalidSig = null; }
+                return p.DeepClone();
             }
-            return Profile();
+
+            // 只有平台明确回「account/profile 都是空」才判定凭据失效；
+            // 网络异常（空响应、-2 等）不下结论，免得把正常登录误判成过期
+            var code = J.Num(d, "code", -1);
+            if (d != null && (code == 200 || code == 301) && J.At(d, "profile") == null)
+            {
+                lock (_profileLock) { _profile = null; _profileSig = null; _invalidSig = sig; }
+            }
+            return null;
         }
 
         private async Task<JsonObject> ImportCookieAsync(string raw)
@@ -245,21 +275,24 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var logged = IsLogged();
             var prof = Profile();
+            var ok = logged && prof != null;
             return new JsonObject
             {
-                ["ok"] = logged,
+                ["ok"] = ok,
                 ["logged"] = logged,
                 ["profile"] = prof?.DeepClone(),
-                ["message"] = logged
-                    ? (prof != null ? "登录成功" : "凭证已保存，但没能验证通过，可能已失效")
-                    : "Cookie 里没有找到登录凭证，请把整段 Cookie 都复制过来"
+                ["message"] = ok
+                    ? "登录成功"
+                    : (!logged
+                        ? "Cookie 里没有找到有效登录凭证，请把整段 Cookie 都复制过来"
+                        : "凭证已保存，但平台未认可（可能已失效），请重新获取 Cookie")
             };
         }
 
         private JsonObject Logout()
         {
             _http.Clear();
-            lock (_profileLock) _profile = null;
+            lock (_profileLock) { _profile = null; _profileSig = null; _invalidSig = null; }
             lock (QrLock) _qr = null;
 
             // 同步清掉后台浏览器里的登录态，否则下次扫码会被旧账号直接顶回来
@@ -333,7 +366,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
 
             // ① 浏览器里可能已经有登录态（上一次开过登录窗口），先收一次
-            if (await TakeBrowserCookiesAsync()) return await LoginOk();
+            if (await TakeBrowserCookiesAsync() && await ValidLoginAsync()) return await LoginOk();
 
             // ② 让隐藏浏览器在它自己的页面上下文里轮询（带完整指纹与站点 cookie）
             //    只有 key 本身就是浏览器签发时才值得先问浏览器；直连签发的 key
@@ -371,15 +404,15 @@ namespace OrangeJuiceMusic.Engine.Sources
                     code = direct;
             }
 
-            if (IsLogged()) return await LoginOk();
+            if (await ValidLoginAsync()) return await LoginOk();
 
             switch (code)
             {
                 case 803:
                     // 成功码但凭证还没落地：稍等再读一次浏览器 cookie
                     await Task.Delay(800);
-                    if (await TakeBrowserCookiesAsync()) return await LoginOk();
-                    if (IsLogged()) return await LoginOk();
+                    if (await TakeBrowserCookiesAsync() && await ValidLoginAsync()) return await LoginOk();
+                    if (await ValidLoginAsync()) return await LoginOk();
                     return Msg("scanned", "已确认，正在写入登录凭证…");
                 case 801:
                     return Msg("waiting", "请用手机 App 扫码");
@@ -411,15 +444,34 @@ namespace OrangeJuiceMusic.Engine.Sources
             return new JsonObject { ["status"] = "unknown", ["message"] = "等待扫码确认…", ["code"] = code ?? -1 };
         }
 
+        /// <summary>本地有凭证、且平台认这组凭证（能拿到账号资料）才算真的登录成功</summary>
+        private async Task<bool> ValidLoginAsync()
+        {
+            if (!IsLogged()) return false;
+            return await GetProfileAsync() != null;
+        }
+
         private async Task<JsonObject> LoginOk()
         {
             lock (QrLock) _qr = null;
-            var p = await GetProfileAsync(true);
+            // 必须确实拿到账号资料才能报成功：凭证没生效却回 ok，
+            // 前端会重绘面板→发现仍未登录→又拉新码，陷入无限刷新
+            var p = await GetProfileAsync();
+            if (p == null) p = await GetProfileAsync(true);
+            if (p == null)
+            {
+                await CloseBrowserQuietly();
+                return new JsonObject
+                {
+                    ["status"] = "error",
+                    ["message"] = "扫码成功但登录凭证未生效，请点「刷新二维码」重试"
+                };
+            }
             return new JsonObject
             {
                 ["status"] = "ok",
                 ["message"] = "登录成功",
-                ["profile"] = p?.DeepClone() ?? new JsonObject { ["name"] = "用户" }
+                ["profile"] = p.DeepClone()
             };
         }
 
@@ -433,13 +485,13 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (J.At(r, "ok") != null && J.Str(r, "ok") == "true")
             {
                 ImportCookies(J.At(r, "cookies") as JsonObject);
-                await GetProfileAsync(true);
-                if (IsLogged())
-                    return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = Profile()?.DeepClone() };
+                var prof = await GetProfileAsync(true);
+                if (prof != null)
+                    return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = prof.DeepClone() };
                 return new JsonObject
                 {
                     ["ok"] = false,
-                    ["message"] = "已读取到 Cookie，但没有登录凭证 MUSIC_U，请确认是否登录成功"
+                    ["message"] = "已读取到 Cookie，但平台未认可（可能未登录成功或凭证已失效）"
                 };
             }
             return new JsonObject

@@ -2561,7 +2561,8 @@ async function renderLoginHub() {
   ]);
   hubProfiles = {
     bili: (b && b.profile) || null,
-    netease: (n && n.logged && n.profile) || null,
+    // 网易云登录后偶尔会短暂拿不到昵称资料（接口抖动），不能因此当成未登录去重拉二维码
+    netease: (n && n.logged) ? (n.profile || { name: '已登录用户' }) : null,
     qq: (q && q.logged && q.profile) || null
   };
   // 顺手同步一下全局登录态，侧栏胶囊和其它页面的文案也一起更新
@@ -2642,6 +2643,15 @@ async function startHubQr(key, force) {
       clearInterval(hubPollers[key]); delete hubPollers[key];
       toast(s.label + ' 登录成功');
       await syncLoginUI().catch(() => {});
+      // 二次确认登录态：若平台仍未认这组凭证，就停在这里提示重试，
+      // 不做 renderLoginHub（否则会立刻重新拉码→再轮询→再"成功"，一直刷新无法登录）
+      const chk = await api(s.status).catch(() => null);
+      const settled = !!(chk && chk.logged && !chk.expired);
+      if (!settled) {
+        const stEl2 = document.querySelector('[data-hubst="' + key + '"]');
+        if (stEl2) stEl2.textContent = '登录凭证未生效，请点「刷新二维码」重试';
+        return;
+      }
       renderLoginHub();          // 这一列立刻换成头像+昵称，其它列不动
       if (key === 'qq' && view === 'qq-fav') loadQqFolders();
     } else if (p.status === 'expired' || p.status === 'risk' || p.status === 'error') {
