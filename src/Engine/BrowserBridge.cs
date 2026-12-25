@@ -144,9 +144,19 @@ namespace OrangeJuiceMusic.Engine
         public async Task ClearAsync()
         {
             await DisposeAsync();
+            await DeleteProfileDirAsync();
+        }
+
+        /// <summary>删掉独立浏览器配置目录（带上限重试，进程刚退出时文件可能还被占用）</summary>
+        private static async Task DeleteProfileDirAsync()
+        {
             for (int i = 0; i < 6; i++)
             {
-                try { Directory.Delete(ProfileDir, true); break; }
+                try
+                {
+                    if (Directory.Exists(ProfileDir)) Directory.Delete(ProfileDir, true);
+                    return;
+                }
                 catch { await Task.Delay(400); }
             }
         }
@@ -175,6 +185,9 @@ namespace OrangeJuiceMusic.Engine
         public async Task<JsonObject> VisibleLoginAsync(int timeoutMs = 300000)
         {
             await DisposeAsync();
+            // 必须清掉旧配置再开窗：profile 里若残留着上次的过期 MUSIC_U，
+            // 窗口一打开就会被当成「已登录成功」立刻返回，用户根本没机会重新登录。
+            await DeleteProfileDirAsync();
             Session s;
             try
             {

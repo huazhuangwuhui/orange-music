@@ -264,6 +264,11 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (string.IsNullOrWhiteSpace(raw))
                 return new JsonObject { ["ok"] = false, ["logged"] = IsLogged(), ["message"] = "Cookie 为空" };
 
+            raw = raw.Trim();
+            // 也接受只复制了 MUSIC_U 的值（没有 key= 前缀）：长串 token 直接当 MUSIC_U 用
+            if (raw.IndexOf("MUSIC_U=", StringComparison.Ordinal) < 0 && raw.IndexOf('=') < 0 && raw.Length >= 40)
+                raw = "MUSIC_U=" + raw;
+
             foreach (var seg in Regex.Split(raw, @";\s*"))
             {
                 int i = seg.IndexOf('=');
@@ -423,14 +428,17 @@ namespace OrangeJuiceMusic.Engine.Sources
                     await CloseBrowserQuietly();
                     return Msg("expired", "二维码已过期，请刷新");
                 case 8821:
-                    // 账号级风控拦截签发凭证：扫码链路本身是通的，但最后一步被拒
+                    // 账号级风控拦截签发凭证：扫码链路本身是通的，但最后一步被拒。
+                    // 实测换 UA / 换协议（eapi）/ 换指纹都绕不过，属账号或网络环境风控，
+                    // 只能改用真实浏览器登录（窗口里正常登录不会被拦）再取回凭证。
+                    CzLog.Error("warn", "nc-login", "qr poll 8821: 风控拦截签发凭证，改用浏览器登录");
                     lock (QrLock) _qr = null;
                     await CloseBrowserQuietly();
                     return new JsonObject
                     {
                         ["status"] = "risk",
                         ["risk"] = true,
-                        ["message"] = "对方风控拦截了扫码登录（8821），请改用「浏览器登录」"
+                        ["message"] = "扫码被平台风控拦截了（8821），请改用「浏览器登录」或「粘贴 Cookie」"
                     };
             }
 
@@ -485,14 +493,22 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (J.At(r, "ok") != null && J.Str(r, "ok") == "true")
             {
                 ImportCookies(J.At(r, "cookies") as JsonObject);
-                var prof = await GetProfileAsync(true);
-                if (prof != null)
-                    return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = prof.DeepClone() };
-                return new JsonObject
+                // 登录刚落地时账号接口偶尔要等一下才认，多试两次再判失败
+                JsonNode prof = null;
+                for (int i = 0; i < 3 && prof == null; i++)
                 {
-                    ["ok"] = false,
-                    ["message"] = "已读取到 Cookie，但平台未认可（可能未登录成功或凭证已失效）"
-                };
+                    if (i > 0) await Task.Delay(700);
+                    prof = await GetProfileAsync(true);
+                }
+                if (prof == null)
+                {
+                    return new JsonObject
+                    {
+                        ["ok"] = false,
+                        ["message"] = "已读取到 Cookie，但平台未认可（可能未登录成功或凭证已失效）"
+                    };
+                }
+                return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = prof.DeepClone() };
             }
             return new JsonObject
             {

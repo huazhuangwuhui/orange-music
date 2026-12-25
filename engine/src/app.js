@@ -2592,7 +2592,10 @@ async function renderLoginHub() {
       + '<div class="hub-name"><i class="hub-dot"></i>' + esc(s.label) + '</div>'
       + '<div class="hub-qr" data-hubqr="' + s.key + '"><div class="qr-loading">正在获取二维码…</div></div>'
       + '<div class="hub-status" data-hubst="' + s.key + '">' + (s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫') + '</div>'
-      + '<div class="hub-acts"><button class="btn tiny" data-hubrefresh="' + s.key + '">刷新二维码</button></div>'
+      + '<div class="hub-alt" data-hubalt="' + s.key + '"></div>'
+      + '<div class="hub-acts"><button class="btn tiny" data-hubrefresh="' + s.key + '">刷新二维码</button>'
+      + (s.key === 'netease' ? '<button class="btn tiny" data-hubquickblogin="1">浏览器登录</button>' : '')
+      + '</div>'
       + '</div>';
   }).join('');
 
@@ -2602,6 +2605,9 @@ async function renderLoginHub() {
   });
   grid.querySelectorAll('[data-hubrefresh]').forEach(btn => {
     btn.onclick = () => startHubQr(btn.dataset.hubrefresh, true);
+  });
+  grid.querySelectorAll('[data-hubquickblogin]').forEach(btn => {
+    btn.onclick = () => hubNcBrowserLogin(btn);
   });
 
   // 未登录的列各自起二维码
@@ -2657,10 +2663,78 @@ async function startHubQr(key, force) {
     } else if (p.status === 'expired' || p.status === 'risk' || p.status === 'error') {
       clearInterval(hubPollers[key]); delete hubPollers[key];
       const stEl2 = document.querySelector('[data-hubst="' + key + '"]');
-      if (stEl2) stEl2.textContent = p.status === 'expired' ? '二维码已过期，点「刷新二维码」重试'
-        : (p.status === 'risk' ? '被风控拦截了，请到设置里改用浏览器登录' : ((p.message || '登录失败') + '，点「刷新二维码」重试'));
+      if (key === 'netease') showHubNcFallback(true);
+      if (stEl2) {
+        if (p.status === 'expired') stEl2.textContent = '二维码已过期，点「刷新二维码」重试';
+        else if (p.status === 'risk') stEl2.textContent = '扫码被平台风控拦截了（8821），请改用下方「浏览器登录」或「粘贴 Cookie」';
+        else stEl2.textContent = (p.message || '登录失败') + '，可点「刷新二维码」重试，或改用下方「浏览器登录」';
+      }
     }
   }, 1400);
+}
+
+/* 网易云扫码被风控（8821）时的兜底：真实浏览器登录 / 粘贴 Cookie。
+ * 风控是账号级的，换协议换 UA 都绕不过；真实浏览器窗口里登录不会被拦，
+ * 登录完自动取回凭证（等价于参考项目 NeriPlayer 的 Cookie 登录思路，只是更省事）。 */
+function showHubNcFallback(show) {
+  const box = document.querySelector('[data-hubalt="netease"]');
+  if (!box) return;
+  if (!show) { box.innerHTML = ''; return; }
+  if (box.dataset.ready === '1') { box.style.display = ''; return; }
+  box.dataset.ready = '1';
+  box.innerHTML =
+    '<div class="hub-alt-btns">'
+    + '<button class="btn tiny" data-hubblogin="1">浏览器登录</button>'
+    + '<button class="btn tiny" data-hubpastetoggle="1">粘贴 Cookie</button>'
+    + '</div>'
+    + '<div class="hub-alt-paste" data-hubpastebox="1" style="display:none">'
+    + '<textarea rows="3" placeholder="在浏览器打开 music.163.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 MUSIC_U=）"></textarea>'
+    + '<button class="btn tiny" data-hubpastesave="1">保存并登录</button>'
+    + '</div>';
+  const bLogin = box.querySelector('[data-hubblogin]');
+  if (bLogin) bLogin.onclick = () => hubNcBrowserLogin(bLogin);
+  const bTog = box.querySelector('[data-hubpastetoggle]');
+  if (bTog) bTog.onclick = () => {
+    const pb = box.querySelector('[data-hubpastebox]');
+    if (pb) pb.style.display = pb.style.display === 'none' ? 'block' : 'none';
+  };
+  const bSave = box.querySelector('[data-hubpastesave]');
+  if (bSave) bSave.onclick = () => hubNcPasteCookie(box);
+}
+
+async function hubNcBrowserLogin(btn) {
+  const st = document.querySelector('[data-hubst="netease"]');
+  if (btn) { btn.disabled = true; btn.textContent = '等待浏览器登录…'; }
+  if (st) st.textContent = '已打开浏览器登录窗口，请在弹出的窗口里完成登录（成功后会自动关闭并回填）…';
+  let r = null;
+  try { r = await api('/api/nc/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
+  if (r && r.ok) {
+    toast('登录成功：' + ((r.profile && r.profile.name) || '已登录'));
+    await syncLoginUI().catch(() => {});
+    renderLoginHub();
+    if (view === 'nc-fav') loadNcFolders().catch(() => {});
+    return;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '浏览器登录'; }
+  if (st) st.textContent = (r && r.message) || '未获取到登录凭证，请重试';
+}
+
+async function hubNcPasteCookie(box) {
+  const ta = box.querySelector('[data-hubpastebox] textarea');
+  const st = document.querySelector('[data-hubst="netease"]');
+  const raw = (ta && ta.value || '').trim();
+  if (!raw) { if (st) st.textContent = '请先粘贴 Cookie'; return; }
+  if (st) st.textContent = '正在校验 Cookie…';
+  let r = null;
+  try { r = await api('/api/nc/import-cookie?cookie=' + encodeURIComponent(raw)); } catch (e) { r = null; }
+  if (r && r.ok) {
+    toast('登录成功：' + ((r.profile && r.profile.name) || '已登录'));
+    await syncLoginUI().catch(() => {});
+    renderLoginHub();
+    if (view === 'nc-fav') loadNcFolders().catch(() => {});
+    return;
+  }
+  if (st) st.textContent = (r && r.message) || 'Cookie 无效';
 }
 
 /* 刷新时只把这一列的提示区恢复，不必重建整个面板（重建会让另外两列的二维码白白重取） */

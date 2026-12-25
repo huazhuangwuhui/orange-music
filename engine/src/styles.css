@@ -1415,6 +1415,21 @@ button .ico{pointer-events:none}
   line-height:1.45;text-align:center;display:flex;align-items:center;justify-content:center}
 .hub-acts{display:flex;gap:8px;margin-top:auto;padding-top:6px}
 .hub-acts .btn.tiny{padding:4px 10px;font-size:11.5px}
+/* 扫码被风控时的兜底操作区（浏览器登录 / 粘贴 Cookie） */
+.hub-alt{width:100%;margin-top:2px}
+.hub-alt:empty{display:none}
+.hub-alt-btns{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.hub-alt-btns .btn.tiny{padding:4px 10px;font-size:11.5px}
+.hub-alt-paste{margin-top:8px}
+.hub-alt-paste textarea{width:100%;box-sizing:border-box;background:var(--card2);color:var(--text);
+  border:1px solid var(--line);border-radius:8px;padding:8px;font-size:11px;line-height:1.5;
+  resize:vertical;font-family:inherit}
+.hub-alt-paste textarea:focus{outline:none;border-color:var(--green)}
+.hub-alt-paste .btn.tiny{margin-top:6px;padding:4px 10px;font-size:11.5px}
+@media (max-width:780px){
+  .hub-alt{flex:1 1 100%;margin-top:6px}
+  .hub-alt-btns{justify-content:flex-start}
+}
 
 /* 已登录：头像 + 昵称 */
 .hub-user{display:flex;flex-direction:column;align-items:center;gap:10px;
