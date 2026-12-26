@@ -1334,6 +1334,16 @@ function syncTransport() {
   if (bar) bar.classList.toggle('is-mv', mvActive());
 }
 /* MV 播放时点播放条：别去操作已暂停的 audio，要在「继续放 MV / 重新放音频」之间选 */
+/* 统一的「空闲预设」判断：播放条上是预设歌（或待播歌），但 audio 里什么都没有。
+ * 此时按播放/快捷键必须先把歌解析出来，不能走「没有 audio.src 就提示先去选歌」那条路。 */
+function idlePreset() {
+  if (audio.src) return null;
+  if (presetSong) return { song: presetSong, pool: presetPool.slice() };
+  if (current && current.id) return { song: current, pool: queue.length ? queue.slice() : [current] };
+  return null;
+}
+
+
 function togglePlay() {
   if (mvActive()) {
     const v = $('#mvVideo');
@@ -1348,12 +1358,15 @@ function togglePlay() {
     }
     return;
   }
-  // 有预选歌曲但还没播过 → 从它开始播（启动时的"待播"就是走这条路真正发声）
-  if (!audio.src && presetSong) {
-    const p = presetSong, pool = presetPool.slice(), i = Math.max(0, pool.findIndex(x => x.id === p.id));
-    presetSong = null;
-    withGesture(() => playSong(p, pool.length ? pool : [p], i));
-    return;
+  // 有预选/待播歌曲但还没播过 → 从它开始播（启动时的"待播"就是走这条路真正发声）
+  if (!audio.src) {
+    const ip = idlePreset();
+    if (ip) {
+      const p = ip.song, pool = ip.pool, i = Math.max(0, pool.findIndex(x => x.id === p.id));
+      presetSong = null;
+      withGesture(() => playSong(p, pool.length ? pool : [p], i < 0 ? 0 : i));
+      return;
+    }
   }
   // 「待播」那首（已解析好、等用户再点一次）：用已解析好的地址直接起播，秒出声
   if (pendingPlay && audio.src) {
@@ -1363,11 +1376,22 @@ function togglePlay() {
       pendingPlay = null;          // 先清掉，让 startPlay 的"成功/失败"判断干净
       startPlay(current || { id: pid });
       const bp = $('#btnPlay'); if (bp && bp.title === '点这里开始播放') bp.title = '';
+      // 若这次起播被拦（例如全局快捷键/媒体键不算页面手势），startPlay 内部会重新置回待播并提示；
+      // 这里不再额外报错，避免"点了没反应"又没有任何提示。
       return;
     }
     pendingPlay = null;   // 待播那首已经不是当前歌了，清掉
   }
-  if (!audio.src) { if (queue.length) playSong(queue[qIndex >= 0 ? qIndex : 0], queue, qIndex >= 0 ? qIndex : 0); else toast('先在发现页或搜索页选一首歌'); return; }
+  if (!audio.src) {
+    // 队列里有歌（例如刚点播放、解析还没回来）→ 把队列起回来；
+    // 有 current 但没有队列（例如刚启动预设还没挑出来）→ 从它开播；都没有才提示「先去选歌」
+    const ip2 = idlePreset();
+    if (ip2) { const p2 = ip2.song, pool2 = ip2.pool, i2 = Math.max(0, pool2.findIndex(x => x.id === p2.id)); presetSong = null; withGesture(() => playSong(p2, pool2.length ? pool2 : [p2], i2 < 0 ? 0 : i2)); return; }
+    if (queue.length) withGesture(() => playSong(queue[qIndex >= 0 ? qIndex : 0], queue, qIndex >= 0 ? qIndex : 0));
+    else if (current && current.id) withGesture(() => playSong(current, [current], 0));
+    else toast('先在发现页或搜索页选一首歌');
+    return;
+  }
   if (audio.paused) { wantPlay = true; audio.play().catch(() => {}); }
   else { wantPlay = false; audio.pause(); }
 }
@@ -1696,6 +1720,7 @@ window.__mediaKey = function (action) {
   try {
     if (action === 'toggle') {
       // 全局快捷键 / 托盘「播放 / 暂停」：真切换（正在放就暂停，暂停中了就继续）
+      // 注意：若有"待播"歌曲（解析好但还没出声），点一次就应该让它真的响起来
       togglePlay();
     } else if (action === 'play' || action === 'pause') {
       // 明确指定播放/暂停，而不是 toggle：按系统播放键时要确保是播放态
@@ -6056,6 +6081,12 @@ function renderPresetBar() {
   $('#pCover').style.backgroundImage = s.pic ? 'url("' + pic(s.pic) + '")' : '';
   const ld = $('#lyricTitle'); if (ld) ld.textContent = s.title || '-';
   const la = $('#lyricArtist'); if (la) la.textContent = s.author || '-';
+  // 启动时播放条上只是「预设」，并没有真正在播：播放键必须是「播放」而不是「暂停」，
+  // 并且给出可点提示（否则一打开就看见暂停图标，点一下反而变成"暂停"，像没反应）
+  try {
+    const bp = $('#btnPlay');
+    if (bp) { setIco('#btnPlay', 'play', 'fill'); bp.title = '点这里开始播放'; }
+  } catch (e) {}
 }
 
 /* 今日推荐横排的左右翻页按钮（替代底部那根滚动条）
