@@ -919,6 +919,7 @@ async function playViaBiliFallback(song) {
       // 歌词改用这首 B 站视频的（原平台歌词可能对不上，B 站这边按标题重新匹配）
       loadLyrics(c.bvid || c.id, cid, c.title, c.author, false, (c.durationSec || 0) * 1000, false);
       renderCurrentViews();
+      refreshCommentCount(song);   // 评论/评论数跟着换到的这条 B 站视频走
       toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
       return true;
     }
@@ -957,6 +958,8 @@ async function playSong(song, list, index) {
   // 切歌前先把上一首的播放结果结算掉，否则"听到一半切掉"这条信号会丢
   settleTrack(false);
   current = song;
+  const cmBadge = $('#cmCount');
+  if (cmBadge) { cmBadge.textContent = ''; cmBadge.title = ''; }   // 切歌先清掉上一首的评论数，等新歌查完再填
   updatePlayerUI();
   addHistory(song);
   beginTrack(song);
@@ -1936,6 +1939,7 @@ function cmFmt(n) {
 async function refreshCommentCount(song) {
   const badge = $('#cmCount');
   if (!badge) return;
+  if (song && song.id && current && current.id !== song.id) return;   // 不是当前在播的歌就别动角标
   badge.textContent = '';
   badge.title = '';
   if (!song || !song.id) return;
@@ -1943,8 +1947,13 @@ async function refreshCommentCount(song) {
   if (hit) { badge.textContent = cmFmt(hit); badge.title = hit + ' 条评论'; return; }
   // 三个音源都走统一入口：QQ 之前在这里被硬编码 return 掉，所以永远没有角标
   const source = isQQSong(song) ? 'qq' : (isNCsong(song) ? 'nc' : 'bili');
+  // 曲库歌曲没有自己的评论：它实际播放的是换源到的 B 站视频（_altBvid），评论数按这个视频算。
+  // 以前这里直接拿 song.id（cat-xxx）当 bvid 去查，B 站回了 -400「请求错误」。
+  const isCat = songSource(song) === 'catalog';
   const raw = isQQSong(song) ? String(song.mid || song.id).replace(/^qq-/, '')
-    : (isNCsong(song) ? String(song.id).replace(/^nc-/, '') : (song.bvid || song.id));
+    : (isNCsong(song) ? String(song.id).replace(/^nc-/, '')
+      : (isCat ? (song._altBvid || '') : (song.bvid || song.id)));
+  if (!raw) return;
   const r = await api('/api/comments?source=' + source + '&id=' + encodeURIComponent(raw) + '&page=1');
   if (current && current.id !== song.id) return;      // 期间已经切歌，别把数字安到新歌上
   if (r && r.code === 0 && r.total != null && r.total > 0) {
@@ -1959,10 +1968,14 @@ function openComments(song) {
   if (!s || !s.id) { toast('先播放一首歌，再看它下面的评论'); return; }
   const nc = isNCsong(s);
   const qqm = isQQSong(s);
+  const cat = songSource(s) === 'catalog';
   cmState = {
     source: qqm ? 'qq' : (nc ? 'nc' : 'bili'),
+    // 曲库歌曲本身没有评论区，它播放时已换源到 B 站视频，看那条视频的评论；
+    // 还没换过源（_altBvid 为空）就留空，由 loadComments 按歌名去 B 站找一次。
     rawId: qqm ? String(s.mid || s.id).replace(/^qq-/, '')
-      : (nc ? String(s.id).replace(/^nc-/, '') : (s.bvid || s.id)),
+      : (nc ? String(s.id).replace(/^nc-/, '') : (cat ? String(s._altBvid || s.bvid || '') : (s.bvid || s.id))),
+    song: s, catalog: cat, emptyHint: '',
     title: s.title || '评论', sub: s.author || '', cover: s.pic || '',
     list: [], page: 0, total: 0, more: false, loading: false, cursor: ''
   };
@@ -1979,6 +1992,26 @@ async function loadComments(page) {
   if (st.loading) return;
   st.loading = true;
   const my = ++cmReq;
+  // 曲库歌曲还没拿到对应的 B 站视频（比如刚启动、从最近播放恢复还没换源）：
+  // 先按「歌名 + 歌手 + 时长」找一次 B 站视频，再查它的评论。
+  if (!st.rawId && st.catalog && st.song) {
+    if (page === 1 && st.page === 0) {
+      try {
+        const dur = Number(st.song.durationSec) || (st.song.durationMs ? Math.round(st.song.durationMs / 1000) : 0);
+        const f = await api('/api/fallback?title=' + encodeURIComponent(st.song.title || '')
+          + '&artist=' + encodeURIComponent(st.song.author || '') + '&duration=' + dur + '&want=1');
+        const c = f && f.list && f.list[0];
+        if (c) st.rawId = String(c.bvid || c.id || '');
+      } catch (e) {}
+      if (my !== cmReq) return;
+    }
+    if (!st.rawId) {
+      st.loading = false;
+      st.emptyHint = '这首歌还没匹配到 B 站视频，暂时看不到评论';
+      renderComments();
+      return;
+    }
+  }
   const q = '/api/comments?source=' + st.source + '&id=' + encodeURIComponent(st.rawId) + '&page=' + page
     + (st.cursor && page > 1 ? '&cursor=' + encodeURIComponent(st.cursor) : '');
   const r = await api(q);
@@ -2008,7 +2041,10 @@ function renderComments() {
   const box = $('#cmList');
   if (!st.list.length) {
     $('#cmMoreWrap').style.display = 'none';
-    if (!st.loading) box.innerHTML = '<div class="empty">这首歌还没有评论，去原平台抢个沙发</div>';
+    if (!st.loading) {
+      box.innerHTML = '<div class="empty">' + esc(st.emptyHint || '这首歌还没有评论，去原平台抢个沙发') + '</div>';
+      st.emptyHint = '';
+    }
     return;
   }
   box.innerHTML = st.list.map(c => {
