@@ -58,6 +58,8 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private readonly CloudHttp _http;
         private readonly CzEngine _engine;
+        // 真浏览器登录（与网易云/QQ 同一套兜底）：可见 Edge 窗口里在 bilibili.com 登录后取回 cookie
+        private readonly BrowserBridge _bridge = new();
 
         private string _wbiKey;
         private long _wbiAt;
@@ -164,6 +166,14 @@ namespace OrangeJuiceMusic.Engine.Sources
                 case "/api/logout":
                     res.SetJson(Logout());
                     return true;
+
+                case "/api/browser-login":
+                    res.SetJson(await BrowserLoginAsync());
+                    return true;
+
+                case "/api/import-cookie":
+                    res.SetJson(await ImportCookieAsync(req.Q("cookie")));
+                    return true;
             }
 
             return false;
@@ -217,6 +227,122 @@ namespace OrangeJuiceMusic.Engine.Sources
             _http.Clear();
             lock (_lock) _profile = null;
             return new JsonObject { ["ok"] = true };
+        }
+
+        /// <summary>把整段 Cookie 头解析成键值表（跳过带空白的非法名与空值）</summary>
+        private static Dictionary<string, string> ParseCookiePairs(string raw)
+        {
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            var txt = Regex.Replace(raw ?? "", @"^\s*Cookie\s*:\s*", "", RegexOptions.IgnoreCase).Trim();
+            if (txt.Length == 0) return map;
+            foreach (var seg in Regex.Split(txt, @"[;\r\n]+"))
+            {
+                var s = seg.Trim();
+                if (s.Length == 0) continue;
+                int i = s.IndexOf('=');
+                if (i <= 0) continue;
+                var k = s.Substring(0, i).Trim();
+                var v = s.Substring(i + 1).Trim().Trim('"');
+                if (k.Length == 0 || k.Any(char.IsWhiteSpace)) continue;
+                map[k] = v;
+            }
+            return map;
+        }
+
+        /// <summary>整罐替换 cookie（旧 jar 里的过期 SESSDATA/DedeUserID 不能残留）</summary>
+        private bool ReplaceCookies(Dictionary<string, string> map)
+        {
+            _http.Clear();
+            foreach (var kv in map) _http.SetCookie(kv.Key, kv.Value);
+            _http.Save();
+            lock (_lock) _profile = null;
+            return IsLogged();
+        }
+
+        /// <summary>
+        /// 浏览器登录（与网易云/QQ 同一套兜底）：弹出真实 Edge 窗口打开 B 站登录页，
+        /// 用户正常登录（扫码/账号密码均可），成功后自动读回 cookie、校验账号并关窗。
+        /// </summary>
+        private async Task<JsonObject> BrowserLoginAsync()
+        {
+            JsonObject r;
+            try
+            {
+                r = await _bridge.VisibleLoginAsync("https://passport.bilibili.com/login",
+                    "bilibili.com", "bilibili.com", new[] { "SESSDATA", "DedeUserID" }, 300000, requireAll: true);
+            }
+            catch (Exception ex) { return new JsonObject { ["ok"] = false, ["message"] = "打开登录窗口失败：" + ex.Message }; }
+
+            if (J.At(r, "ok") == null || J.Str(r, "ok") != "true")
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["cancelled"] = true,
+                    ["message"] = J.Str(r, "message", "登录窗口已关闭，未获取到登录凭证")
+                };
+
+            var backup = _http.Snapshot();
+            var fresh = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (J.At(r, "cookies") is JsonObject map)
+                foreach (var kv in map)
+                {
+                    var v = kv.Value?.ToString();
+                    if (string.IsNullOrEmpty(v)) continue;
+                    fresh[kv.Key] = v;
+                }
+
+            if (!ReplaceCookies(fresh))
+            {
+                ReplaceCookies(backup);
+                return new JsonObject { ["ok"] = false, ["message"] = "浏览器里没读到登录凭证（SESSDATA / DedeUserID），请重试" };
+            }
+
+            // 登录刚落地时平台偶尔慢半拍：最多校验 3 次；平台不认就回滚，不假装成功
+            JsonNode prof = null;
+            for (int i = 0; i < 3 && prof == null; i++)
+            {
+                if (i > 0) await Task.Delay(700);
+                prof = await GetProfileAsync(true);
+            }
+            if (prof == null)
+            {
+                ReplaceCookies(backup);
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["message"] = "已读取到 Cookie，但平台未认可（可能登录没完成或凭证已失效），请重试"
+                };
+            }
+            return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = prof.DeepClone() };
+        }
+
+        /// <summary>粘贴 Cookie 登录：整罐导入 → 校验必需凭证 → 用 nav 接口确认账号，失败回滚</summary>
+        private async Task<JsonNode> ImportCookieAsync(string raw)
+        {
+            var backup = _http.Snapshot();
+            JsonNode Fail(string msg)
+            {
+                ReplaceCookies(backup);
+                return new JsonObject { ["ok"] = false, ["message"] = msg };
+            }
+
+            var fresh = ParseCookiePairs(raw);
+            if (fresh.Count == 0) return Fail("没解析出任何 Cookie，请确认复制的是 `k=v; k=v` 形式");
+            if (string.IsNullOrEmpty(fresh.GetValueOrDefault("SESSDATA")) || string.IsNullOrEmpty(fresh.GetValueOrDefault("DedeUserID")))
+                return Fail("这段 Cookie 里缺少登录凭证（需要 SESSDATA 和 DedeUserID，请把整段 Cookie 都复制过来）");
+
+            if (!ReplaceCookies(fresh)) return Fail("登录凭证不完整，请把整段 Cookie 都复制过来");
+            var prof = await GetProfileAsync(true);
+            if (prof == null)
+                return Fail("平台不认这段凭证（可能已过期），请重新从浏览器复制整段 Cookie");
+
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["logged"] = true,
+                ["profile"] = prof.DeepClone(),
+                ["message"] = "登录成功"
+            };
         }
 
         private async Task<JsonObject> QrGenerateAsync()

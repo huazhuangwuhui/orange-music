@@ -181,17 +181,26 @@ namespace OrangeJuiceMusic.Engine
             }
         }
 
-        /// <summary>可见窗口登录：用户自己输入账号密码，成功后取凭证并关窗</summary>
-        public async Task<JsonObject> VisibleLoginAsync(int timeoutMs = 300000)
+        /// <summary>可见窗口登录（网易云默认参数）：用户自己输入账号密码，成功后取凭证并关窗</summary>
+        public Task<JsonObject> VisibleLoginAsync(int timeoutMs = 300000) =>
+            VisibleLoginAsync(Music + "/#/login", "163.com", "music.163.com", new[] { "MUSIC_U" }, timeoutMs);
+
+        /// <summary>
+        /// 可见窗口登录（通用）：打开 startUrl，用户手动登录；cookie 里出现 loginCookies 任一凭证即算成功，
+        /// 返回该域下的全部 cookie（仅名字→值）并关窗。
+        /// pageMatch 用来在多个标签页里挑出登录页；cookieDomain 用来过滤要带回的 cookie 域。
+        /// </summary>
+        public async Task<JsonObject> VisibleLoginAsync(string startUrl, string pageMatch, string cookieDomain,
+            string[] loginCookies, int timeoutMs = 300000, bool requireAll = false)
         {
             await DisposeAsync();
-            // 必须清掉旧配置再开窗：profile 里若残留着上次的过期 MUSIC_U，
+            // 必须清掉旧配置再开窗：profile 里若残留着上次的登录凭证，
             // 窗口一打开就会被当成「已登录成功」立刻返回，用户根本没机会重新登录。
             await DeleteProfileDirAsync();
             Session s;
             try
             {
-                s = await LaunchAsync(false, Music + "/#/login");
+                s = await LaunchAsync(false, startUrl);
                 lock (_lock) _session = s;
 
                 // 可见模式下先附着到已有页面，避免多开一个标签
@@ -204,7 +213,7 @@ namespace OrangeJuiceMusic.Engine
                         {
                             if (J.Str(t, "type") != "page") continue;
                             any ??= t;
-                            if (J.Str(t, "url").Contains("163.com", StringComparison.Ordinal)) { page = t; break; }
+                            if (J.Str(t, "url").Contains(pageMatch, StringComparison.OrdinalIgnoreCase)) { page = t; break; }
                         }
                     page ??= any;
 
@@ -219,9 +228,9 @@ namespace OrangeJuiceMusic.Engine
                         s.SessionId = J.Str(sid, "sessionId");
                         try { await s.Cdp.SendAsync("Network.enable", new JsonObject(), s.SessionId); } catch { }
                     }
-                    else await AttachPageAsync(s);
+                    else await AttachPageAsync(s, startUrl);
                 }
-                catch { await AttachPageAsync(s); }
+                catch { await AttachPageAsync(s, startUrl); }
 
                 var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
                 while (DateTime.UtcNow < deadline)
@@ -230,8 +239,11 @@ namespace OrangeJuiceMusic.Engine
                     try
                     {
                         if (!s.Alive) return new JsonObject { ["ok"] = false, ["message"] = "登录窗口已关闭" };
-                        var map = string.IsNullOrEmpty(s.SessionId) ? new JsonObject() : await GetAllCookiesAsync(s);
-                        if (!string.IsNullOrEmpty(J.Str(map, "MUSIC_U")))
+                        var map = string.IsNullOrEmpty(s.SessionId) ? new JsonObject() : await GetAllCookiesAsync(s, cookieDomain);
+                        var have = 0;
+                        foreach (var name in loginCookies)
+                            if (!string.IsNullOrEmpty(J.Str(map, name))) have++;
+                        if (loginCookies.Length > 0 && (requireAll ? have == loginCookies.Length : have > 0))
                         {
                             await DisposeAsync();
                             return new JsonObject { ["ok"] = true, ["cookies"] = map };
@@ -433,11 +445,11 @@ namespace OrangeJuiceMusic.Engine
             catch { }
         }
 
-        private async Task<Session> AttachPageAsync(Session s)
+        private async Task<Session> AttachPageAsync(Session s, string url = null)
         {
             if (!string.IsNullOrEmpty(s.SessionId) && !string.IsNullOrEmpty(s.TargetId)) return s;
 
-            var created = await s.Cdp.SendAsync("Target.createTarget", new JsonObject { ["url"] = Music + "/" });
+            var created = await s.Cdp.SendAsync("Target.createTarget", new JsonObject { ["url"] = string.IsNullOrEmpty(url) ? Music + "/" : url });
             s.TargetId = J.Str(created, "targetId");
 
             var attached = await s.Cdp.SendAsync("Target.attachToTarget", new JsonObject
@@ -492,7 +504,7 @@ namespace OrangeJuiceMusic.Engine
             return J.At(r, "result.value");
         }
 
-        private static async Task<JsonObject> GetAllCookiesAsync(Session s)
+        private static async Task<JsonObject> GetAllCookiesAsync(Session s, string domainContains = "music.163.com")
         {
             var map = new JsonObject();
             var r = await s.Cdp.SendAsync("Network.getAllCookies", new JsonObject(), s.SessionId);
@@ -500,7 +512,7 @@ namespace OrangeJuiceMusic.Engine
             foreach (var c in arr)
             {
                 var domain = J.Str(c, "domain");
-                if (!domain.Contains("music.163.com", StringComparison.Ordinal)) continue;
+                if (!domain.Contains(domainContains, StringComparison.OrdinalIgnoreCase)) continue;
                 var name = J.Str(c, "name");
                 if (name.Length == 0) continue;
                 map[name] = J.Str(c, "value");

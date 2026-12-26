@@ -49,6 +49,8 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private readonly QqHttp _http;
         private readonly CzEngine _engine;
+        // 真浏览器登录（与网易云同一套兜底）：可见 Edge 窗口里在 y.qq.com 正常登录后取回 cookie
+        private readonly BrowserBridge _bridge = new();
         private JsonObject _profile;
         private readonly object _lock = new();
 
@@ -276,7 +278,11 @@ namespace OrangeJuiceMusic.Engine.Sources
             await FollowForCookiesAsync(sigUrl);
             NormalizeJar();
 
-            if (!IsLogged()) await ExchangeMusickeyAsync();
+            /* ⚠️ 旧问题（2026-12-26 实测）：jar 里还留着上一次登录的过期 musickey 时，
+             * IsLogged() 为真 → 这里跳过换票 → 扫码"成功"后用的仍是旧凭证，
+             * 界面就显示「登录凭证未生效」。所以每次扫码确认都必须先清掉旧凭据、强制重新换票。 */
+            ClearMusicKeys();
+            var swapped = await ExchangeMusickeyAsync();
 
             // 收尾：访问一次个人页，部分账号的音乐 cookie 在这一跳才落地
             await _http.SendAsync("https://y.qq.com/portal/profile.html", "GET", null, null,
@@ -284,7 +290,15 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             NormalizeJar();
             _http.Save();
-            return IsLogged();
+            return swapped && IsLogged();
+        }
+
+        /// <summary>清掉音乐登录凭据（重新登录前调用：旧 key 优先级最高，会挡住新 key）</summary>
+        private void ClearMusicKeys()
+        {
+            foreach (var k in MusicKeys) _http.Remove(k);
+            _http.Remove("refresh_key");
+            _http.Remove("refresh_token");
         }
 
         private async Task<JsonNode> QrPollAsync(string key)
@@ -360,14 +374,14 @@ namespace OrangeJuiceMusic.Engine.Sources
         }
 
         /// <summary>
-        /// 登录态探针：未登录/假凭证时上游明确回 500003 或 subcode 860100001，真登录回 code 0 + 资料。
-        /// 用它判定「这段凭证认不认」，比读歌单靠谱（GetPlaylistByUin 对匿名请求也返回公开歌单）。
+        /// 登录态探针：先问 GetLoginUserInfo（能拿到资料就顺带返回），拿不到时用「个人主页」接口补证。
         ///
-        /// ⚠️ 2026-12-16 实测：**这个接口现在对有效登录也回 500003/860100001**。
-        /// 拿它当「过期」判据会误报（用户重新登录后仍显示「登录已过期」）。
-        /// 真能区分有效/过期的是「歌单搜索」：真 key 出数据，假/过期 key 出 0 条。
-        /// 所以这里改成：先问 GetLoginUserInfo，拿不到数据时再问 SearchPlaylistsAsync
-        /// 那种「要登录才有结果」的接口 —— 两个都不认才敢判 anonymous。
+        /// 判据（2026-12-26 实测校准）：
+        ///   - GetLoginUserInfo：有效登录回 code 0 + data；未登录/过期回 500003（subcode 860100001）。
+        ///   - 个人主页 fcg_get_profile_homepage：code 0 → 已登录；code 1000 → 未登录（开源 QQ 音乐 API 同判）。
+        ///   - 过期 musickey 实测两个接口都回「未登录」；拿不到明确信号回 unknown，不下结论，避免误报过期。
+        /// ⚠️ 曾用「歌单搜索」补证是错的：DoSearchForQQMusicDesktop 已下线（有效登录也回空），
+        ///     导致正常登录被误判过期、扫码被误判「登录凭证未生效」。
         /// </summary>
         private async Task<(string state, JsonNode data, long code)> ProbeAuthedAsync()
         {
@@ -394,46 +408,45 @@ namespace OrangeJuiceMusic.Engine.Sources
                     return ("unknown", null, code);   // 其它错误码 → 不下结论
             }
 
-            /* 走到这里：要么 req_0 为空，要么上游回 500003。
-             * 用「歌单搜索能否出数据」补证一次 —— 2026-12-16 实测：
-             *   真 key → 歌单搜索有结果（10+ 条）
-             *   假/过期 key → 0 条
-             * 两边一致才敢说 anonymous；真的有效就别冤枉用户。 */
-            if (await PlaylistSearchWorksAsync())
-                return ("ok", null, 0);   // 凭证其实有效（GetLoginUserInfo 误报）
-
-            return ("anonymous", null, 500003);
+            /* GetLoginUserInfo 回 500003/860100001（未登录）。再用「个人主页」接口补证：
+             * 开源 QQ 音乐 API（jsososo/QQMusicApi）对它的判定是 code=1000 → 未登录。
+             * 2026-12-26 实测：过期 musickey 时 GetLoginUserInfo 与个人主页**都**回未登录；
+             * 之前拿「歌单搜索」补证是错的 —— DoSearchForQQMusicDesktop 已下线，有效登录也回空，
+             * 结果把正常登录误判成过期，界面一直提示「登录凭证未生效 / 登录已过期」。
+             * 拿不到明确信号时回 unknown（不下结论，避免误报过期）。 */
+            var home = await ProfileHomepageProbeAsync();
+            if (home == "ok") return ("ok", null, 0);
+            if (home == "anonymous") return ("anonymous", null, 500003);
+            return ("unknown", null, 0);
         }
 
         /// <summary>
-        /// 登录态补证：歌单搜索能出数据 → 凭证有效。
-        /// 只用来配合 ProbeAuthedAsync 判「登录是否过期」，不返回给用户。
+        /// 个人主页探针：带本地 cookie 请求 fcg_get_profile_homepage，code=0 有效 / code=1000 未登录（过期）。
+        /// 返回 "ok" / "anonymous" / "unknown"（拿不到响应时不下结论，避免误报过期）。
         /// </summary>
-        private async Task<bool> PlaylistSearchWorksAsync()
+        private async Task<string> ProfileHomepageProbeAsync()
         {
             try
             {
-                var d = await CgiAsync("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", new JsonObject
-                {
-                    ["query"] = "周杰伦",
-                    ["num_per_page"] = 5,
-                    ["page_num"] = 1,
-                    ["search_type"] = 3
-                });
-                if (J.At(d, "req.data.body.songlist.list") is JsonArray arr && arr.Count > 0) return true;
+                var uin = MyUin();
+                if (uin.Length == 0) return "unknown";
+                var url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid="
+                          + Uri.EscapeDataString(uin) + "&reqfrom=1&format=json";
+                var r = await _http.SendAsync(url, "GET");
+                var code = J.Num(r.Json, "code", -1);
+                if (code == 0) return "ok";
+                if (code == 1000) return "anonymous";
             }
             catch { }
-            return false;
+            return "unknown";
         }
 
-        private async Task<JsonNode> ImportCookieAsync(string raw)
+        /// <summary>把整段 Cookie 头解析成键值表（跳过 __ 开头的内部键与带空白的非法名）</summary>
+        private static Dictionary<string, string> ParseCookiePairs(string raw)
         {
-            var backup = _http.Snapshot();
-
+            var fresh = new Dictionary<string, string>(StringComparer.Ordinal);
             var txt = Regex.Replace(raw ?? "", @"^\s*Cookie\s*:\s*", "", RegexOptions.IgnoreCase).Trim();
-            if (txt.Length == 0) return Fail("请先粘贴 Cookie");
-
-            var n = 0;
+            if (txt.Length == 0) return fresh;
             foreach (var seg in Regex.Split(txt, @"[;\r\n]+"))
             {
                 var s = seg.Trim();
@@ -441,28 +454,51 @@ namespace OrangeJuiceMusic.Engine.Sources
                 int i = s.IndexOf('=');
                 if (i <= 0) continue;
                 var k = s.Substring(0, i).Trim();
-                var v = s.Substring(i + 1).Trim();
-                if (k.Length == 0 || k.Any(char.IsWhiteSpace)) continue;
-                _http.Set(k, v.Trim('"'));
-                n++;
+                var v = s.Substring(i + 1).Trim().Trim('"');
+                if (k.Length == 0 || k.StartsWith("__", StringComparison.Ordinal) || k.Any(char.IsWhiteSpace)) continue;
+                fresh[k] = v;
             }
+            return fresh;
+        }
 
+        /// <summary>
+        /// 用一组新 cookie 整罐替换并重新推导 uin。
+        /// 必须整罐替换而不是合并：旧 jar 里残留的过期 musickey 优先级最高（MusicKey() 先读它），
+        /// 会把新的 qm_keyst 顶掉，看起来「导入成功」实际仍是旧凭证。
+        /// </summary>
+        private void AdoptCookies(Dictionary<string, string> fresh)
+        {
+            _http.Replace(fresh);
+            _http.MetaUin = "";
             NormalizeJar();
+            var detected = UinFrom(_http.First("pt2gguin", "superuin", "p_uin", "uin", "musicid"));
+            if (detected.Length > 0) _http.MetaUin = detected;
+        }
+
+        private async Task<JsonNode> ImportCookieAsync(string raw)
+        {
+            var backup = _http.Snapshot();
+            var backupMeta = _http.MetaUin;
 
             JsonNode Fail(string msg)
             {
                 _http.Replace(backup);
+                _http.MetaUin = backupMeta;
                 _http.Save();
                 return new JsonObject { ["ok"] = false, ["message"] = msg };
             }
 
-            if (n == 0) return Fail("没解析出任何 Cookie，请确认复制的是 `k=v; k=v` 形式");
-            if (!IsLogged()) return Fail("这段 Cookie 里没有音乐凭证（需要 qm_keyst= 或 qqmusic_key= / musickey=）");
+            var fresh = ParseCookiePairs(raw);
+            if (fresh.Count == 0) return Fail("没解析出任何 Cookie，请确认复制的是 `k=v; k=v` 形式");
+            if (!MusicKeys.Any(k => fresh.TryGetValue(k, out var mv) && !string.IsNullOrEmpty(mv)))
+                return Fail("这段 Cookie 里没有音乐凭证（需要 qm_keyst= 或 qqmusic_key= / musickey=）");
+
+            AdoptCookies(fresh);
             if (MyUin().Length == 0) return Fail("这段 Cookie 里没有 uin，请把整段都复制过来（含 uin= 或 qqmusic_uin=）");
 
             var probe = await ProbeAuthedAsync();
             if (probe.state == "anonymous")
-                return Fail("平台不认这段凭证（回 500003，说明没登录或已过期），请重新从浏览器复制整段 Cookie");
+                return Fail("平台不认这段凭证（可能已过期或不是 QQ 音乐的登录 Cookie），请重新从浏览器复制整段 Cookie");
 
             _http.Save();
             lock (_lock) _profile = null;
@@ -491,6 +527,79 @@ namespace OrangeJuiceMusic.Engine.Sources
                     ? "登录成功"
                     : "凭证已保存，但平台没回确认（网络波动），播放失败就重新复制一次"
             };
+        }
+
+        /// <summary>
+        /// 浏览器登录（与网易云同一套兜底）：弹出真实 Edge 窗口打开 y.qq.com 登录页，
+        /// 用户在窗口里正常登录（扫码/账号密码均可），成功后自动读回 cookie、校验并关窗。
+        /// </summary>
+        private async Task<JsonObject> BrowserLoginAsync()
+        {
+            JsonObject r;
+            try
+            {
+                r = await _bridge.VisibleLoginAsync("https://y.qq.com/n/ryqq/login",
+                    "qq.com", "qq.com", new[] { "qm_keyst", "qqmusic_key", "musickey" });
+            }
+            catch (Exception ex) { return new JsonObject { ["ok"] = false, ["message"] = "打开登录窗口失败：" + ex.Message }; }
+
+            if (J.At(r, "ok") == null || J.Str(r, "ok") != "true")
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["cancelled"] = true,
+                    ["message"] = J.Str(r, "message", "登录窗口已关闭，未获取到登录凭证")
+                };
+
+            var backup = _http.Snapshot();
+            var backupMeta = _http.MetaUin;
+            var fresh = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (J.At(r, "cookies") is JsonObject map)
+                foreach (var kv in map)
+                {
+                    var v = kv.Value?.ToString();
+                    if (string.IsNullOrEmpty(v)) continue;
+                    fresh[kv.Key] = v;
+                }
+
+            AdoptCookies(fresh);
+            if (!IsLogged())
+            {
+                _http.Replace(backup);
+                _http.MetaUin = backupMeta;
+                _http.Save();
+                return new JsonObject { ["ok"] = false, ["message"] = "浏览器里没读到 QQ 音乐凭证，请重试" };
+            }
+            _http.Save();
+            lock (_lock) _profile = null;
+
+            // 登录刚落地时平台偶尔慢半拍：最多校验 3 次；平台不认就回滚，不假装成功
+            string probeState = "unknown";
+            JsonNode prof = null;
+            for (int i = 0; i < 3; i++)
+            {
+                if (i > 0) await Task.Delay(700);
+                var probe = await ProbeAuthedAsync();
+                probeState = probe.state;
+                if (probeState == "anonymous") continue;
+                prof = await GetProfileAsync(true);
+                if (prof != null) break;
+            }
+
+            if (probeState == "anonymous" || prof == null)
+            {
+                _http.Replace(backup);
+                _http.MetaUin = backupMeta;
+                _http.Save();
+                lock (_lock) _profile = null;
+                return new JsonObject
+                {
+                    ["ok"] = false,
+                    ["message"] = "已读取到 Cookie，但平台未认可（可能登录没完成或凭证已失效），请重试"
+                };
+            }
+
+            return new JsonObject { ["ok"] = true, ["logged"] = true, ["profile"] = prof.DeepClone() };
         }
 
         private async Task<JsonNode> GetProfileAsync(bool force = false)
@@ -1713,6 +1822,10 @@ namespace OrangeJuiceMusic.Engine.Sources
 
                 case "/api/qq/import-cookie":
                     res.SetJson(await ImportCookieAsync(req.Q("cookie")));
+                    return true;
+
+                case "/api/qq/browser-login":
+                    res.SetJson(await BrowserLoginAsync());
                     return true;
 
                 case "/api/qq/playlists":

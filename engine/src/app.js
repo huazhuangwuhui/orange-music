@@ -2622,7 +2622,7 @@ async function renderLoginHub() {
       + '<div class="hub-status" data-hubst="' + s.key + '">' + (s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫') + '</div>'
       + '<div class="hub-alt" data-hubalt="' + s.key + '"></div>'
       + '<div class="hub-acts"><button class="btn tiny" data-hubrefresh="' + s.key + '">刷新二维码</button>'
-      + (s.key === 'netease' ? '<button class="btn tiny" data-hubquickblogin="1">浏览器登录</button>' : '')
+      + '<button class="btn tiny" data-hubquickblogin="' + s.key + '">浏览器登录</button>'
       + '</div>'
       + '</div>';
   }).join('');
@@ -2635,7 +2635,7 @@ async function renderLoginHub() {
     btn.onclick = () => startHubQr(btn.dataset.hubrefresh, true);
   });
   grid.querySelectorAll('[data-hubquickblogin]').forEach(btn => {
-    btn.onclick = () => hubNcBrowserLogin(btn);
+    btn.onclick = () => hubBrowserLogin(btn.dataset.hubquickblogin, btn);
   });
 
   // 未登录的列各自起二维码
@@ -2683,7 +2683,8 @@ async function startHubQr(key, force) {
       const settled = !!(chk && chk.logged && !chk.expired);
       if (!settled) {
         const stEl2 = document.querySelector('[data-hubst="' + key + '"]');
-        if (stEl2) stEl2.textContent = '登录凭证未生效，请点「刷新二维码」重试';
+        if (stEl2) stEl2.textContent = '登录凭证未生效，请点「刷新二维码」重试，或用下方「浏览器登录」/「粘贴 Cookie」';
+        showHubFallback(key, true);
         return;
       }
       renderLoginHub();          // 这一列立刻换成头像+昵称，其它列不动
@@ -2691,7 +2692,7 @@ async function startHubQr(key, force) {
     } else if (p.status === 'expired' || p.status === 'risk' || p.status === 'error') {
       clearInterval(hubPollers[key]); delete hubPollers[key];
       const stEl2 = document.querySelector('[data-hubst="' + key + '"]');
-      if (key === 'netease') showHubNcFallback(true);
+      showHubFallback(key, true);
       if (stEl2) {
         if (p.status === 'expired') stEl2.textContent = '二维码已过期，点「刷新二维码」重试';
         else if (p.status === 'risk') stEl2.textContent = '扫码被平台风控拦截了（8821），请改用下方「浏览器登录」或「粘贴 Cookie」';
@@ -2701,13 +2702,18 @@ async function startHubQr(key, force) {
   }, 1400);
 }
 
-/* 网易云扫码被风控（8821）时的兜底：真实浏览器登录 / 粘贴 Cookie。
- * 风控是账号级的，换协议换 UA 都绕不过；真实浏览器窗口里登录不会被拦，
- * 登录完自动取回凭证（等价于参考项目 NeriPlayer 的 Cookie 登录思路，只是更省事）。 */
-function showHubNcFallback(show) {
-  const box = document.querySelector('[data-hubalt="netease"]');
+/* 扫码走不通时的兜底（三个源通用）：真实浏览器登录 / 粘贴 Cookie。
+ * 真实浏览器窗口里正常登录不会被拦，登录完自动取回凭证（等价于参考项目 NeriPlayer 的 Cookie 登录思路，只是更省事）。 */
+const COOKIE_TIP = {
+  netease: '在浏览器打开 music.163.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 MUSIC_U=）',
+  qq: '在浏览器打开 y.qq.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 qm_keyst= 或 qqmusic_key=）',
+  bili: '在浏览器打开 bilibili.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 SESSDATA= 和 DedeUserID=）'
+};
+function hubApiBase(key) { return key === 'qq' ? '/api/qq' : key === 'netease' ? '/api/nc' : '/api'; }
+function showHubFallback(key, show) {
+  const box = document.querySelector('[data-hubalt="' + key + '"]');
   if (!box) return;
-  if (!show) { box.innerHTML = ''; return; }
+  if (!show) { box.innerHTML = ''; box.dataset.ready = ''; return; }
   if (box.dataset.ready === '1') { box.style.display = ''; return; }
   box.dataset.ready = '1';
   box.innerHTML =
@@ -2716,50 +2722,57 @@ function showHubNcFallback(show) {
     + '<button class="btn tiny" data-hubpastetoggle="1">粘贴 Cookie</button>'
     + '</div>'
     + '<div class="hub-alt-paste" data-hubpastebox="1" style="display:none">'
-    + '<textarea rows="3" placeholder="在浏览器打开 music.163.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 MUSIC_U=）"></textarea>'
+    + '<textarea rows="3" placeholder="' + (COOKIE_TIP[key] || COOKIE_TIP.netease) + '"></textarea>'
     + '<button class="btn tiny" data-hubpastesave="1">保存并登录</button>'
     + '</div>';
   const bLogin = box.querySelector('[data-hubblogin]');
-  if (bLogin) bLogin.onclick = () => hubNcBrowserLogin(bLogin);
+  if (bLogin) bLogin.onclick = () => hubBrowserLogin(key, bLogin);
   const bTog = box.querySelector('[data-hubpastetoggle]');
   if (bTog) bTog.onclick = () => {
     const pb = box.querySelector('[data-hubpastebox]');
     if (pb) pb.style.display = pb.style.display === 'none' ? 'block' : 'none';
   };
   const bSave = box.querySelector('[data-hubpastesave]');
-  if (bSave) bSave.onclick = () => hubNcPasteCookie(box);
+  if (bSave) bSave.onclick = () => hubPasteCookie(key, box);
 }
 
-async function hubNcBrowserLogin(btn) {
-  const st = document.querySelector('[data-hubst="netease"]');
+function reloadAfterHubLogin(key) {
+  if (key === 'qq' && view === 'qq-fav') loadQqFolders().catch(() => {});
+  if (key === 'netease' && view === 'nc-fav') loadNcFolders().catch(() => {});
+  if (key === 'bili' && view === 'bili-fav') loadFolders().catch(() => {});
+}
+async function hubBrowserLogin(key, btn) {
+  const st = document.querySelector('[data-hubst="' + key + '"]');
+  const base = hubApiBase(key);
   if (btn) { btn.disabled = true; btn.textContent = '等待浏览器登录…'; }
   if (st) st.textContent = '已打开浏览器登录窗口，请在弹出的窗口里完成登录（成功后会自动关闭并回填）…';
   let r = null;
-  try { r = await api('/api/nc/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
+  try { r = await api(base + '/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
   if (r && r.ok) {
     toast('登录成功：' + ((r.profile && r.profile.name) || '已登录'));
     await syncLoginUI().catch(() => {});
     renderLoginHub();
-    if (view === 'nc-fav') loadNcFolders().catch(() => {});
+    reloadAfterHubLogin(key);
     return;
   }
   if (btn) { btn.disabled = false; btn.textContent = '浏览器登录'; }
   if (st) st.textContent = (r && r.message) || '未获取到登录凭证，请重试';
 }
 
-async function hubNcPasteCookie(box) {
+async function hubPasteCookie(key, box) {
   const ta = box.querySelector('[data-hubpastebox] textarea');
-  const st = document.querySelector('[data-hubst="netease"]');
+  const st = document.querySelector('[data-hubst="' + key + '"]');
+  const base = hubApiBase(key);
   const raw = (ta && ta.value || '').trim();
   if (!raw) { if (st) st.textContent = '请先粘贴 Cookie'; return; }
   if (st) st.textContent = '正在校验 Cookie…';
   let r = null;
-  try { r = await api('/api/nc/import-cookie?cookie=' + encodeURIComponent(raw)); } catch (e) { r = null; }
+  try { r = await api(base + '/import-cookie?cookie=' + encodeURIComponent(raw)); } catch (e) { r = null; }
   if (r && r.ok) {
     toast('登录成功：' + ((r.profile && r.profile.name) || '已登录'));
     await syncLoginUI().catch(() => {});
     renderLoginHub();
-    if (view === 'nc-fav') loadNcFolders().catch(() => {});
+    reloadAfterHubLogin(key);
     return;
   }
   if (st) st.textContent = (r && r.message) || 'Cookie 无效';
@@ -2831,19 +2844,18 @@ async function refreshQR() {
   altBusy = false;
   const isNC = loginPlatform === 'netease';
   const isQQ = loginPlatform === 'qq';
+  const isBili = loginPlatform === 'bili';
   const alt = $('#qrAlt');
-  if (alt) alt.style.display = (isNC || isQQ) ? 'block' : 'none';
+  if (alt) alt.style.display = 'block';
   if ($('#altTip')) {
     $('#altTip').textContent = isQQ
-      ? '扫码走的是 QQ 网页登录，若提示换成音乐凭证失败，可直接粘贴浏览器里的 QQ 音乐 Cookie'
-      : '扫码由本机浏览器内核完成（带真实指纹），凭证只存本机；若仍提示 8821 再用浏览器登录';
+      ? '扫码由本机浏览器内核完成（带真实指纹），凭证只存本机；若仍登录不了，可点「浏览器登录」或在 y.qq.com 登录后粘贴 Cookie'
+      : (isBili
+        ? '扫码由本机浏览器内核完成（带真实指纹），凭证只存本机；若扫码不了，可点「浏览器登录」或在 bilibili.com 登录后粘贴 Cookie'
+        : '扫码由本机浏览器内核完成（带真实指纹），凭证只存本机；若仍提示 8821 再用浏览器登录');
   }
-  if ($('#btnBrowserLogin')) $('#btnBrowserLogin').style.display = isQQ ? 'none' : '';
-  if ($('#pasteCookie')) {
-    $('#pasteCookie').placeholder = isQQ
-      ? '浏览器打开 y.qq.com 并登录 → F12 → Network → 点任一请求 → 复制整段 Cookie（必须含 qm_keyst= 或 qqmusic_key=）'
-      : '在浏览器登录 music.163.com → 按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 MUSIC_U=）';
-  }
+  if ($('#btnBrowserLogin')) $('#btnBrowserLogin').style.display = '';
+  if ($('#pasteCookie')) $('#pasteCookie').placeholder = COOKIE_TIP[loginPlatform] || COOKIE_TIP.netease;
   if ($('#pasteBox')) $('#pasteBox').style.display = 'none';
   $('#qrBox').innerHTML = '<div class="qr-loading">正在获取二维码…</div>';
   $('#qrStatus').textContent = isQQ ? '用手机 QQ 扫码，扫完在手机上点「确认登录」' : '请使用对应 App 扫描二维码';
@@ -2860,7 +2872,15 @@ async function refreshQR() {
     if (p.status === 'ok') {
       clearInterval(loginTimer); loginTimer = null;
       if (isNC) { await afterNcLogin(p.profile && p.profile.name); return; }
+      if (isBili) { await afterBiliLogin(p.profile && p.profile.name); return; }
       await syncLoginUI();
+      if (isQQ && window._qqExpired) {
+        // 扫码回执说成功，但平台仍不认这组凭证：不报成功，直接摊开「浏览器登录 / 粘贴 Cookie」
+        altBusy = false;
+        $('#qrStatus').textContent = '扫码回执成功但登录凭证未生效，请重试，或改用下方「浏览器登录」/「粘贴 Cookie」';
+        if (alt) alt.style.display = 'block';
+        return;
+      }
       toast('登录成功：' + ((p.profile && p.profile.name) || '用户'));
       setTimeout(() => $('#loginModal').classList.remove('show'), 900);
       if (isQQ && view === 'qq-fav') loadQqFolders();
@@ -2883,6 +2903,41 @@ async function refreshQR() {
 /* 网易云登录兜底：真实浏览器登录 / 粘贴 Cookie */
 let altBusy = false;
 
+async function afterBiliLogin(name) {
+  altBusy = false;
+  try { await syncLoginUI(); } catch (e) {}
+  try { toast('登录成功：' + (name || 'B站用户')); } catch (e) {}
+  $('#qrStatus').textContent = '登录成功';
+  try { if (view === 'bili-fav') await loadFolders(); } catch (e) {}
+  setTimeout(() => $('#loginModal').classList.remove('show'), 700);
+}
+async function biliBrowserLogin() {
+  altBusy = true;
+  clearInterval(loginTimer); loginTimer = null;
+  $('#qrStatus').textContent = '已打开登录窗口，请在弹出的窗口里完成 B 站登录（成功后会自动关闭）…';
+  let r = null;
+  try { r = await api('/api/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
+  if (r && (r.ok || r.logged)) { await afterBiliLogin(r.profile && r.profile.name); return; }
+  altBusy = false;
+  $('#qrStatus').textContent = (r && r.message) || '未获取到登录凭证';
+  try {
+    const s = await api('/api/status');
+    if (s && s.logged) await afterBiliLogin(s.profile && s.profile.name);
+  } catch (e) {}
+}
+async function biliPasteCookie() {
+  const raw = ($('#pasteCookie').value || '').trim();
+  if (!raw) { $('#qrStatus').textContent = '请先粘贴 Cookie'; return; }
+  altBusy = true;
+  clearInterval(loginTimer); loginTimer = null;
+  $('#qrStatus').textContent = '正在校验 Cookie…';
+  let r = null;
+  try { r = await api('/api/import-cookie?cookie=' + encodeURIComponent(raw)); } catch (e) { r = null; }
+  if (r && r.ok) { await afterBiliLogin(r.profile && r.profile.name); return; }
+  altBusy = false;
+  $('#qrStatus').textContent = (r && r.message) || 'Cookie 无效';
+}
+
 /* QQ 音乐兜底：直接粘贴浏览器 Cookie（扫码被风控或换凭证失败时用） */
 async function qqPasteCookie() {
   const raw = ($('#pasteCookie').value || '').trim();
@@ -2902,6 +2957,28 @@ async function qqPasteCookie() {
     return;
   }
   $('#qrStatus').textContent = (r && r.message) || 'Cookie 无效';
+}
+async function afterQqLogin(name) {
+  altBusy = false;
+  try { await syncLoginUI(); } catch (e) {}
+  try { toast('登录成功：' + (name || 'QQ 音乐用户')); } catch (e) {}
+  $('#qrStatus').textContent = '登录成功';
+  try { if (view === 'qq-fav') await loadQqFolders(); } catch (e) {}
+  setTimeout(() => $('#loginModal').classList.remove('show'), 700);
+}
+async function qqBrowserLogin() {
+  altBusy = true;
+  clearInterval(loginTimer); loginTimer = null;
+  $('#qrStatus').textContent = '已打开 QQ 音乐登录窗口，请在弹出的窗口里完成登录（成功后会自动关闭）…';
+  let r = null;
+  try { r = await api('/api/qq/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
+  if (r && (r.ok || r.logged)) { await afterQqLogin(r.profile && r.profile.name); return; }
+  altBusy = false;
+  $('#qrStatus').textContent = (r && r.message) || '未获取到登录凭证';
+  try {
+    const s = await api('/api/qq/status');
+    if (s && s.logged && !s.expired) await afterQqLogin(s.profile && s.profile.name);
+  } catch (e) {}
 }
 // 登录成功后的统一收尾：刷账号信息 → 提示 → 关弹窗 → 刷新页面数据
 async function afterNcLogin(name) {
@@ -5245,12 +5322,20 @@ function bind() {
   $$('#sourceSeg button').forEach(b => b.onclick = () => switchSource(b.dataset.v));
   $('#modalClose').onclick = closeLogin;
   $('#qrRefresh').onclick = refreshQR;
-  if ($('#btnBrowserLogin')) $('#btnBrowserLogin').onclick = neteaseBrowserLogin;
+  if ($('#btnBrowserLogin')) $('#btnBrowserLogin').onclick = () => {
+    if (loginPlatform === 'qq') qqBrowserLogin();
+    else if (loginPlatform === 'bili') biliBrowserLogin();
+    else neteaseBrowserLogin();
+  };
   if ($('#btnPasteToggle')) $('#btnPasteToggle').onclick = () => {
     const box = $('#pasteBox');
     box.style.display = box.style.display === 'none' ? 'block' : 'none';
   };
-  if ($('#btnPasteSave')) $('#btnPasteSave').onclick = () => (loginPlatform === 'qq' ? qqPasteCookie() : neteasePasteCookie());
+  if ($('#btnPasteSave')) $('#btnPasteSave').onclick = () => {
+    if (loginPlatform === 'qq') qqPasteCookie();
+    else if (loginPlatform === 'bili') biliPasteCookie();
+    else neteasePasteCookie();
+  };
   $('#loginModal').addEventListener('click', e => { if (e.target.id === 'loginModal') closeLogin(); });
   $('#settingQuality').onchange = e => { library.settings.quality = e.target.value === 'exhigh' || e.target.value === 'lossless' || e.target.value === 'higher' ? e.target.value : Number(e.target.value); saveLibrary(); toast('音质设置已保存，下次播放生效'); };
   (function bindRadioSource() {
