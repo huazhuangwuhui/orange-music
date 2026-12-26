@@ -183,6 +183,7 @@ button{cursor:pointer;border:0;background:none}
 .sr-grid-1{grid-template-columns:1fr}
 .sr-grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}
 .sr-grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.sr-grid-4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .sr-col{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:12px;
   overflow:hidden;display:flex;flex-direction:column}
 .sr-col-head{display:flex;align-items:center;justify-content:space-between;
@@ -269,6 +270,7 @@ button{cursor:pointer;border:0;background:none}
   font-size:10px;font-weight:700;color:#fff;background:rgba(0,0,0,.5)}
 .pl-card .pl-src.nc{background:rgba(200,35,35,.82)}
 .pl-card .pl-src.qq{background:rgba(49,167,90,.82)}
+.pl-card .pl-src.catalog{background:rgba(255,149,34,.88)}
 
 /* 搜索歌单卡片右上角的收藏按钮 */
 .pl-card .pl-fav{position:absolute;right:7px;top:7px;z-index:3;width:26px;height:26px;

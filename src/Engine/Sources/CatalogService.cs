@@ -1,0 +1,1423 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace OrangeJuiceMusic.Engine.Sources
+{
+    /// <summary>
+    /// 本地曲库与推荐服务（/api/catalog/*）。
+    ///
+    /// 目标：推荐 / 歌单 / 歌手 三块能力不再绑在 QQ/网易云登录态上。
+    ///   · 元数据来自免登录开放接口，全部落 data/catalog.json 本地缓存；
+    ///   · 推荐算法基于本地播放行为（library.json）+ 曲库热度 + 曲风相近 + 探索随机；
+    ///   · 平台登录只用于「同步我自己的歌单/收藏」，过期也不影响曲库与推荐可用。
+    /// </summary>
+    internal sealed class CatalogService : ICzSource
+    {
+        private readonly string _file;
+        private readonly object _lock = new();
+        private readonly object _syncLock = new();
+        private CatalogData _data = new();
+        private readonly Dictionary<string, string> _trackByKey = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _artistByKey = new(StringComparer.Ordinal);
+        private Task<JsonObject> _syncTask;
+
+        private static readonly JsonSerializerOptions JsonOpts = new()
+        {
+            WriteIndented = false,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        private const long SyncIntervalMs = 6 * 3600 * 1000L;
+        private const long PlaylistIntervalMs = 12 * 3600 * 1000L;
+
+        public CatalogService()
+        {
+            _file = Path.Combine(CzPaths.DataDir, "catalog.json");
+            Load();
+        }
+
+        private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        /* ==================== 持久化 ==================== */
+
+        private void Load()
+        {
+            try
+            {
+                if (File.Exists(_file))
+                {
+                    var d = JsonSerializer.Deserialize<CatalogData>(File.ReadAllText(_file, Encoding.UTF8));
+                    if (d != null) _data = d;
+                }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "catalog", "读取 catalog.json 失败，使用空曲库：" + ex.Message);
+                _data = new CatalogData();
+            }
+            _data.Tracks ??= new();
+            _data.Artists ??= new();
+            _data.Playlists ??= new();
+            _data.Shown ??= new();
+            // v2：默认榜单描述去掉第三方品牌名（只写「公开榜单快照」），旧缓存加载时顺手迁移
+            if (_data.Version < 2)
+            {
+                if (_data.Playlists.TryGetValue("pl-cn-hot", out var pcn) && pcn != null)
+                    pcn.Desc = "公开榜单快照 · 华语地区最多播放 · 不依赖账号登录";
+                if (_data.Playlists.TryGetValue("pl-global-hot", out var pgl) && pgl != null)
+                    pgl.Desc = "公开榜单快照 · 欧美地区最多播放";
+                _data.Version = 2;
+            }
+            RebuildIndexes();
+        }
+
+        private void RebuildIndexes()
+        {
+            lock (_lock)
+            {
+                _trackByKey.Clear();
+                _artistByKey.Clear();
+                foreach (var kv in _data.Tracks)
+                {
+                    if (kv.Value == null) continue;
+                    var key = string.IsNullOrEmpty(kv.Value.Key)
+                        ? CatalogKeys.TrackKey(kv.Value.Title, kv.Value.Artist) : kv.Value.Key;
+                    _trackByKey[key] = kv.Key;
+                }
+                foreach (var kv in _data.Artists)
+                {
+                    var a = kv.Value;
+                    if (a == null) continue;
+                    if (!string.IsNullOrEmpty(a.Key)) _artistByKey[a.Key] = kv.Key;
+                    var nk = CatalogKeys.ArtistKey(a.Name);
+                    if (nk.Length > 0) _artistByKey[nk] = kv.Key;
+                }
+            }
+        }
+
+        private void Save()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    CzPaths.EnsureDir();
+                    _data.UpdatedAt = NowMs();
+                    var tmp = _file + ".tmp";
+                    File.WriteAllText(tmp, JsonSerializer.Serialize(_data, JsonOpts), Encoding.UTF8);
+                    File.Move(tmp, _file, true);
+                }
+                catch (Exception ex)
+                {
+                    CzLog.Error("warn", "catalog", "保存 catalog.json 失败：" + ex.Message);
+                }
+            }
+        }
+
+        /* ==================== 基础 Upsert ==================== */
+
+        private CatalogTrack UpsertTrack(string title, string artist, Action<CatalogTrack> fill = null)
+        {
+            title = CatalogKeys.ToSimp((title ?? "").Trim());
+            artist = CatalogKeys.ToSimp((artist ?? "").Trim());
+            if (title.Length == 0 || artist.Length == 0) return null;
+            var key = CatalogKeys.TrackKey(title, artist);
+            if (key.StartsWith("|", StringComparison.Ordinal)) return null;
+
+            lock (_lock)
+            {
+                if (!_trackByKey.TryGetValue(key, out var id) || !_data.Tracks.ContainsKey(id))
+                {
+                    id = CatalogKeys.TrackId(title, artist);
+                    // 极端情况下 hash 撞了但 key 不同：追加以保证不覆盖
+                    if (_data.Tracks.ContainsKey(id) && _data.Tracks[id].Key != key)
+                        id = id + "-" + CatalogKeys.Hash(key, 4);
+                    _data.Tracks[id] = new CatalogTrack
+                    {
+                        Id = id,
+                        Key = key,
+                        Title = title,
+                        Artist = artist,
+                        CreatedAt = NowMs()
+                    };
+                    _trackByKey[key] = id;
+                }
+                var tr = _data.Tracks[id];
+                fill?.Invoke(tr);
+                if (tr.DurationMs < 0) tr.DurationMs = 0;
+                if (string.IsNullOrEmpty(tr.ArtistId)) tr.ArtistId = CatalogKeys.ArtistId(tr.Artist);
+                return tr;
+            }
+        }
+
+        private CatalogArtist UpsertArtist(string name)
+        {
+            name = CatalogKeys.ToSimp((name ?? "").Trim());
+            var key = CatalogKeys.ArtistKey(name);
+            lock (_lock)
+            {
+                if (_artistByKey.TryGetValue(key, out var id) && _data.Artists.TryGetValue(id, out var exist))
+                    return exist;
+                id = CatalogKeys.ArtistId(name);
+                if (_data.Artists.ContainsKey(id) && _data.Artists[id].Key != key)
+                    id = id + "-" + CatalogKeys.Hash(key, 4);
+                var a = new CatalogArtist
+                {
+                    Id = id,
+                    Key = key,
+                    Name = name,
+                    UpdatedAt = NowMs()
+                };
+                _data.Artists[id] = a;
+                _artistByKey[key] = id;
+                return a;
+            }
+        }
+
+        private static void ApplyItunesFields(CatalogTrack t, JsonNode item, string source)
+        {
+            if (t == null || item == null) return;
+            var album = J.Str(item, "collectionName");
+            if (album.Length > 0) t.Album = CatalogKeys.ToSimp(album);
+            var art = CatalogProviders.ArtworkOf(item);
+            if (art.Length > 0) t.Artwork = art;
+            var dur = J.Num(item, "trackTimeMillis", 0);
+            if (dur > 0) t.DurationMs = dur;
+            var pv = J.Str(item, "previewUrl");
+            if (pv.Length > 0) t.PreviewUrl = pv;
+            var rd = J.Str(item, "releaseDate");
+            if (rd.Length >= 10) t.ReleaseDate = rd.Substring(0, 10);
+            var g = J.Str(item, "primaryGenreName");
+            if (g.Length > 0) t.Genre = CatalogKeys.ToSimp(g);
+            if (string.IsNullOrEmpty(t.Source)) t.Source = source;
+        }
+
+        private static string SecStr(long sec)
+        {
+            if (sec < 0) sec = 0;
+            return (sec / 60).ToString("00", CultureInfo.InvariantCulture) + ":" + (sec % 60).ToString("00", CultureInfo.InvariantCulture);
+        }
+
+        private JsonObject MapTrackSong(CatalogTrack t, string reason = null, double? score = null)
+        {
+            if (t == null) return null;
+            var durSec = t.DurationMs > 0 ? t.DurationMs / 1000 : 0;
+            var o = new JsonObject
+            {
+                ["id"] = t.Id,
+                ["title"] = t.Title,
+                ["author"] = t.Artist,
+                ["pic"] = t.Artwork ?? "",
+                ["album"] = t.Album ?? "",
+                ["durationMs"] = t.DurationMs,
+                ["durationSec"] = durSec,
+                ["duration"] = durSec > 0 ? SecStr(durSec) : "",
+                ["source"] = "catalog",
+                ["originSource"] = "catalog"
+            };
+            if (!string.IsNullOrEmpty(reason)) o["_reason"] = reason;
+            if (score.HasValue) o["_score"] = Math.Round(score.Value, 3);
+            return o;
+        }
+
+        /* ==================== 路由 ==================== */
+
+        public async Task<bool> HandleAsync(CzRequest req, string path, CzResponse res)
+        {
+            if (!path.StartsWith("/api/catalog/", StringComparison.Ordinal)) return false;
+            var sub = path.Substring("/api/catalog/".Length);
+            switch (sub)
+            {
+                case "status":
+                    res.SetJson(StatusJson(true));
+                    return true;
+
+                case "sync":
+                {
+                    var force = IsTrue(req.Q("force"));
+                    var wait = IsTrue(req.Q("wait"));
+                    if (wait) res.SetJson(await SyncAsync(force));
+                    else
+                    {
+                        var t = SyncAsync(force);
+                        res.SetJson(new JsonObject { ["ok"] = true, ["started"] = true, ["syncing"] = !t.IsCompleted });
+                    }
+                    return true;
+                }
+
+                case "search":
+                    res.SetJson(await SearchAsync(req.Q("type", "song"), req.Q("keyword", ""), req.QInt("page", 1), req.QInt("n", 20)));
+                    return true;
+
+                case "artist":
+                    res.SetJson(await ArtistAsync(req.Q("id", "")));
+                    return true;
+
+                case "artist-songs":
+                    res.SetJson(await ArtistSongsAsync(req.Q("id", "")));
+                    return true;
+
+                case "playlists":
+                    res.SetJson(PlaylistsJson());
+                    return true;
+
+                case "playlist":
+                    res.SetJson(PlaylistJson(req.Q("id", "")));
+                    return true;
+
+                case "recommend":
+                    res.SetJson(await RecommendAsync(req.QInt("n", 30), IsTrue(req.Q("force"))));
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsTrue(string s) => s == "1" || string.Equals(s, "true", StringComparison.OrdinalIgnoreCase);
+
+        public JsonObject StatusJson(bool withCode = false)
+        {
+            bool syncing;
+            lock (_syncLock) syncing = _syncTask != null && !_syncTask.IsCompleted;
+            lock (_lock)
+            {
+                var o = new JsonObject
+                {
+                    ["tracks"] = _data.Tracks.Count,
+                    ["artists"] = _data.Artists.Count,
+                    ["playlists"] = _data.Playlists.Count,
+                    ["lastSync"] = _data.LastSync,
+                    ["playlistsAt"] = _data.PlaylistsAt,
+                    ["syncing"] = syncing,
+                    ["ready"] = _data.Tracks.Count >= 20 && _data.Playlists.Count >= 2
+                };
+                if (withCode) o["code"] = 0;
+                return o;
+            }
+        }
+
+        /* ==================== 同步 ==================== */
+
+        /// <summary>启动 / 首次访问时调用：曲库为空或过期就在后台同步（不阻塞请求）</summary>
+        public void EnsureSync()
+        {
+            bool stale;
+            lock (_lock)
+            {
+                stale = _data.LastSync == 0
+                        || _data.Tracks.Count < 20
+                        || _data.Playlists.Count < 2
+                        || NowMs() - _data.LastSync > SyncIntervalMs;
+            }
+            if (stale) { _ = SyncAsync(false); }
+        }
+
+        public Task<JsonObject> SyncAsync(bool force)
+        {
+            lock (_syncLock)
+            {
+                if (_syncTask != null && !_syncTask.IsCompleted) return _syncTask;
+                _syncTask = Task.Run(() => RunSyncAsync(force));
+                return _syncTask;
+            }
+        }
+
+        private async Task<JsonObject> RunSyncAsync(bool force)
+        {
+            try
+            {
+                await EnsurePlaylistsAsync(force);
+
+                var lastFmKey = ReadLastFmKey();
+                var seeds = LoadSeedArtists();
+                for (int i = 0; i < seeds.Count; i++)
+                {
+                    await SyncArtistAsync(seeds[i], enrichMb: i < 4, lastFmKey: lastFmKey, syncSimilar: i < 2);
+                }
+
+                BuildFreshPlaylist();
+
+                lock (_lock) _data.LastSync = NowMs();
+                Save();
+                return StatusJson(true);
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "catalog", "曲库同步失败：" + ex.Message, ex.StackTrace);
+                return new JsonObject { ["code"] = -1, ["message"] = "曲库同步失败：" + ex.Message };
+            }
+        }
+
+        private static JsonNode ReadLibraryNode()
+        {
+            try
+            {
+                var f = CzPaths.LibraryFile;
+                if (File.Exists(f)) return JsonNode.Parse(File.ReadAllText(f, Encoding.UTF8));
+            }
+            catch { }
+            return null;
+        }
+
+        private static string ReadLastFmKey() => J.Str(ReadLibraryNode(), "settings.catalogLastfmKey").Trim();
+
+        /* ==================== 种子歌手 ==================== */
+
+        private static List<string> LoadSeedArtists(int max = 10)
+        {
+            var lib = ReadLibraryNode();
+            if (lib == null) return new List<string>();
+            var weights = new Dictionary<string, double>(StringComparer.Ordinal);
+            var names = new Dictionary<string, string>(StringComparer.Ordinal);
+            void Add(string artist, double w)
+            {
+                foreach (var part in CatalogKeys.ArtistParts(artist))
+                {
+                    var k = CatalogKeys.Loose(part);
+                    if (k.Length == 0) continue;
+                    weights[k] = weights.TryGetValue(k, out var old) ? old + w : w;
+                    if (!names.ContainsKey(k)) names[k] = part;
+                }
+            }
+            void Collect(JsonNode song, double w)
+            {
+                if (song == null) return;
+                Add(J.Str(song, "author"), w);
+            }
+
+            if (J.At(lib, "favorites") is JsonArray favs)
+                foreach (var s in favs) Collect(s, 3.0);
+            if (J.At(lib, "history") is JsonArray hist)
+            {
+                int n = hist.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    var pos = 1.0 - (double)i / Math.Max(20, n);
+                    Collect(hist[i], 0.9 * Math.Max(0.2, pos));
+                }
+            }
+            if (J.At(lib, "playlists") is JsonArray pls)
+            {
+                foreach (var p in pls)
+                {
+                    if (J.At(p, "songs") is JsonArray songs)
+                        foreach (var s in songs) Collect(s, 0.35);
+                }
+            }
+            // behavior：完播/跳过加权（用收藏+历史+歌单里的歌 id 映射）
+            var byId = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
+            void MapSongs(JsonNode song)
+            {
+                if (song == null) return;
+                var id = J.Str(song, "id");
+                if (id.Length > 0) byId[id] = song;
+            }
+            if (J.At(lib, "favorites") is JsonArray f2) foreach (var s in f2) MapSongs(s);
+            if (J.At(lib, "history") is JsonArray h2) foreach (var s in h2) MapSongs(s);
+            if (J.At(lib, "playlists") is JsonArray p2)
+                foreach (var p in p2) if (J.At(p, "songs") is JsonArray ss) foreach (var s in ss) MapSongs(s);
+            if (J.At(lib, "behavior") is JsonObject beh)
+            {
+                foreach (var kv in beh)
+                {
+                    if (!byId.TryGetValue(kv.Key, out var song) || kv.Value == null) continue;
+                    var done = J.Num(kv.Value, "done", 0);
+                    var plays = J.Num(kv.Value, "plays", 0);
+                    var skips = J.Num(kv.Value, "skips", 0);
+                    var w = done * 1.8 + plays * 0.5 - skips * 0.8;
+                    if (w != 0) Collect(song, w * 0.5);
+                }
+            }
+
+            return weights.Where(x => x.Value > 0.2)
+                .OrderByDescending(x => x.Value)
+                .Take(max)
+                .Select(x => names[x.Key])
+                .Where(x => x.Length > 0)
+                .ToList();
+        }
+
+        /* ==================== 歌手同步 ==================== */
+
+        private async Task<CatalogArtist> SyncArtistAsync(string name, bool enrichMb, string lastFmKey, bool syncSimilar)
+        {
+            name = (name ?? "").Trim();
+            if (name.Length == 0) return null;
+            var artist = UpsertArtist(name);
+
+            JsonNode best = null;
+            var arr = await CatalogProviders.SearchArtistsAsync(name, 5);
+            if (arr.Count > 0)
+            {
+                /* iTunes 歌手搜索里混着大量爱好者上传的同名歌手的空壳（没有 primaryGenreName，
+                 * 热歌往往只有一两首），简繁差异（周杰伦/周杰倫）又会让严格同名比较失效。
+                 * 这里做综合打分：完全同名优先、带曲风分类的优先、首字相同的优先。 */
+                var seedNorm = CatalogKeys.Loose(name);
+                int bestScore = int.MinValue;
+                foreach (var a in arr)
+                {
+                    var an = J.Str(a, "artistName");
+                    if (an.Length == 0) continue;
+                    int sc = 0;
+                    if (CatalogKeys.SameName(name, an)) sc += 80;
+                    if (CatalogKeys.Loose(an) == seedNorm) sc += 40;
+                    if (J.Str(a, "primaryGenreName").Length > 0) sc += 25;
+                    if (seedNorm.Length > 0 && CatalogKeys.Loose(an).Length > 0
+                        && CatalogKeys.Loose(an)[0] == seedNorm[0]) sc += 3;
+                    if (sc > bestScore) { bestScore = sc; best = a; }
+                }
+                best ??= arr[0];
+            }
+
+            string itunesId = best != null ? J.Str(best, "artistId") : "";
+            var trackIds = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            JsonArray songs = null;
+            if (itunesId.Length > 0)
+                songs = await CatalogProviders.LookupArtistSongsAsync(itunesId, 50);
+            if (songs == null || songs.Count == 0)
+                songs = await CatalogProviders.SearchSongsAsync(name, 30);
+
+            foreach (var s in songs)
+            {
+                var title = J.Str(s, "trackName");
+                var an = J.Str(s, "artistName");
+                if (title.Length == 0 || an.Length == 0) continue;
+                var tr = UpsertTrack(title, an, t =>
+                {
+                    ApplyItunesFields(t, s, "itunes");
+                    t.ArtistId = artist.Id;
+                });
+                if (tr != null && seen.Add(tr.Id) && trackIds.Count < 40) trackIds.Add(tr.Id);
+            }
+
+            string artwork = "";
+            string genre = "";
+            lock (_lock)
+            {
+                if (_data.Artists.TryGetValue(artist.Id, out var a))
+                {
+                    if (itunesId.Length > 0) a.ItunesId = itunesId;
+                    var g = best != null ? CatalogKeys.ToSimp(J.Str(best, "primaryGenreName")) : "";
+                    if (g.Length > 0) a.Genre = g;
+                    if (trackIds.Count > 0)
+                    {
+                        a.TrackIds = trackIds;
+                        foreach (var id in trackIds)
+                        {
+                            if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { artwork = t.Artwork; break; }
+                        }
+                        if (a.Artwork.Length == 0 && artwork.Length > 0) a.Artwork = artwork;
+                        if (a.Genre.Length == 0)
+                        {
+                            foreach (var id in trackIds)
+                                if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Genre)) { a.Genre = t.Genre; break; }
+                        }
+                    }
+                    a.TopSyncedAt = NowMs();
+                    a.UpdatedAt = NowMs();
+                    genre = a.Genre;
+                }
+            }
+
+            if (enrichMb)
+            {
+                var mb = await CatalogProviders.MusicBrainzArtistAsync(name);
+                if (mb != null)
+                {
+                    lock (_lock)
+                    {
+                        if (_data.Artists.TryGetValue(artist.Id, out var a))
+                        {
+                            a.MbId = J.Str(mb, "id");
+                            if (J.At(mb, "tags") is JsonArray tags)
+                            {
+                                a.Tags = tags.Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).Distinct().Take(8).ToList();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(lastFmKey))
+            {
+                var tags = await CatalogProviders.LastFmTagsAsync(name, lastFmKey);
+                if (tags.Count > 0)
+                {
+                    lock (_lock)
+                    {
+                        if (_data.Artists.TryGetValue(artist.Id, out var a))
+                        {
+                            foreach (var t in tags) if (!a.Tags.Contains(t)) a.Tags.Add(t);
+                            if (a.Tags.Count > 10) a.Tags = a.Tags.Take(10).ToList();
+                        }
+                    }
+                }
+                if (syncSimilar)
+                {
+                    var sims = await CatalogProviders.LastFmSimilarAsync(name, lastFmKey);
+                    var simIds = new List<string>();
+                    foreach (var (simName, _) in sims.Take(6))
+                    {
+                        var s = await SyncArtistAsync(simName, enrichMb: false, lastFmKey: null, syncSimilar: false);
+                        if (s != null) simIds.Add(s.Id);
+                    }
+                    if (simIds.Count > 0)
+                    {
+                        lock (_lock)
+                        {
+                            if (_data.Artists.TryGetValue(artist.Id, out var a)) a.Similar = simIds;
+                        }
+                    }
+                }
+            }
+
+            return artist;
+        }
+
+        private async Task<CatalogArtist> EnsureArtistTopAsync(string artistId)
+        {
+            CatalogArtist a;
+            bool need;
+            lock (_lock)
+            {
+                if (!_data.Artists.TryGetValue(artistId, out a)) return null;
+                need = a.TrackIds.Count == 0 || NowMs() - a.TopSyncedAt > 7 * 24 * 3600 * 1000L;
+            }
+            if (!need) return a;
+
+            // 有 iTunes ID 时直接按 ID 取热歌（最准）；否则重新走同步
+            if (!string.IsNullOrEmpty(a.ItunesId))
+            {
+                var songs = await CatalogProviders.LookupArtistSongsAsync(a.ItunesId, 50);
+                var ids = new List<string>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var s in songs)
+                {
+                    var title = J.Str(s, "trackName");
+                    var an = J.Str(s, "artistName");
+                    if (title.Length == 0 || an.Length == 0) continue;
+                    var tr = UpsertTrack(title, an, t => { ApplyItunesFields(t, s, "itunes"); t.ArtistId = artistId; });
+                    if (tr != null && seen.Add(tr.Id) && ids.Count < 40) ids.Add(tr.Id);
+                }
+                lock (_lock)
+                {
+                    if (_data.Artists.TryGetValue(artistId, out a))
+                    {
+                        if (ids.Count > 0) a.TrackIds = ids;
+                        if (string.IsNullOrEmpty(a.Artwork))
+                            foreach (var id in ids)
+                                if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { a.Artwork = t.Artwork; break; }
+                        a.TopSyncedAt = NowMs();
+                        a.UpdatedAt = NowMs();
+                    }
+                }
+                Save();
+                return a;
+            }
+
+            return await SyncArtistAsync(a.Name, enrichMb: false, lastFmKey: null, syncSimilar: false);
+        }
+
+        /* ==================== 歌单 / 榜单快照 ==================== */
+
+        private static readonly (string key, string name, string desc, string term)[] Themes =
+        {
+            ("huayu", "华语流行精选", "华语流行热歌 · 开放曲库快照", "華語流行"),
+            ("cantopop", "粤语经典", "百听不厌的粤语金曲", "粵語經典"),
+            ("classic", "华语经典回忆", "经典国语老歌", "經典國語老歌"),
+            ("folk", "民谣时光", "木吉他与故事", "民謠"),
+            ("rock", "摇滚现场", "热血与失真", "搖滾"),
+            ("rnb", "R&B 与灵魂", "律动与 Groove", "R&B"),
+            ("guofeng", "国风新韵", "民乐与戏腔", "中國風"),
+            ("jpop", "日语流行", "J-Pop 人气曲", "J-POP"),
+            ("kpop", "韩语流行", "K-Pop 热门", "K-POP"),
+            ("west", "欧美流行", "Global Pop Hits", "Pop Hits"),
+            ("light", "轻音乐", "放松与专注", "輕音樂"),
+            ("electronic", "电子律动", "EDM 节奏", "電子音樂")
+        };
+
+        private async Task EnsurePlaylistsAsync(bool force)
+        {
+            bool need;
+            lock (_lock)
+            {
+                need = force || _data.PlaylistsAt == 0
+                       || _data.Playlists.Count < 4
+                       || NowMs() - _data.PlaylistsAt > PlaylistIntervalMs;
+            }
+            if (!need) return;
+
+            var built = new List<CatalogPlaylist>();
+            var heat = new Dictionary<string, int>(StringComparer.Ordinal);
+            var ranks = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            void CountTrack(string id)
+            {
+                if (id == null) return;
+                heat[id] = heat.TryGetValue(id, out var h) ? h + 1 : 1;
+            }
+
+            /* ---- 榜单快照：Apple Music 中国区 / 美国区最多播放 ---- */
+            async Task BuildChartAsync(string region, string plId, string name, string desc, int limit, int enrichCount, int order)
+            {
+                var arr = await CatalogProviders.TopSongsAsync(region, limit);
+                if (arr.Count == 0) return;
+                var ids = new List<string>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                int rank = 0;
+                foreach (var it in arr)
+                {
+                    var title = J.Str(it, "name");
+                    var artist = J.Str(it, "artistName");
+                    if (title.Length == 0 || artist.Length == 0) continue;
+                    rank++;
+                    int myRank = rank;
+                    var tr = UpsertTrack(title, artist, t =>
+                    {
+                        var art = CatalogProviders.ArtworkOf(it);
+                        if (art.Length > 0) t.Artwork = art;
+                        var rd = J.Str(it, "releaseDate");
+                        if (rd.Length >= 10) t.ReleaseDate = rd.Substring(0, 10);
+                        if (string.IsNullOrEmpty(t.Genre)) t.Genre = "";
+                        if (string.IsNullOrEmpty(t.Source)) t.Source = "apple-rss";
+                        if (t.ChartRank == 0 || myRank < t.ChartRank) t.ChartRank = myRank;
+                    });
+                    if (tr == null) continue;
+                    if (seen.Add(tr.Id)) { ids.Add(tr.Id); CountTrack(tr.Id); if (!ranks.ContainsKey(tr.Id)) ranks[tr.Id] = myRank; }
+                    if (ids.Count >= limit) break;
+                }
+                if (ids.Count == 0) return;
+
+                /* 榜单 RSS 没有时长/专辑：前 N 首用 iTunes 搜索补全（严格匹配歌名，避免补错歌） */
+                for (int i = 0; i < Math.Min(enrichCount, ids.Count); i++)
+                {
+                    await EnrichTrackFromItunesAsync(ids[i]);
+                }
+
+                string cover = "";
+                lock (_lock)
+                    foreach (var id in ids)
+                        if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { cover = t.Artwork; break; }
+
+                built.Add(new CatalogPlaylist
+                {
+                    Id = plId, Name = name, Desc = desc, Creator = "榜单快照（免登录）",
+                    Source = "apple-rss", Order = order, Cover = cover,
+                    TrackIds = ids, UpdatedAt = NowMs()
+                });
+            }
+
+            await BuildChartAsync("cn", "pl-cn-hot", "华语热门榜", "公开榜单快照 · 华语地区最多播放 · 不依赖账号登录", 50, 16, 0);
+            await BuildChartAsync("us", "pl-global-hot", "全球热门榜", "公开榜单快照 · 欧美地区最多播放", 30, 10, 1);
+
+            /* ---- 曲风歌单：iTunes 搜索快照（中文词用繁体/英文，台湾区命中率最高） ---- */
+            int ord = 2;
+            foreach (var th in Themes)
+            {
+                var arr = await CatalogProviders.SearchSongsAsync(th.term, 25);
+                if (arr.Count == 0) { ord++; continue; }
+                var ids = new List<string>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var s in arr)
+                {
+                    var title = J.Str(s, "trackName");
+                    var artist = J.Str(s, "artistName");
+                    if (title.Length == 0 || artist.Length == 0) continue;
+                    var tr = UpsertTrack(title, artist, t => ApplyItunesFields(t, s, "itunes"));
+                    if (tr == null) continue;
+                    if (seen.Add(tr.Id)) { ids.Add(tr.Id); if (ids.Count >= 25) break; }
+                }
+                if (ids.Count == 0) { ord++; continue; }
+                foreach (var id in ids) CountTrack(id);
+                string cover = "";
+                lock (_lock)
+                    foreach (var id in ids)
+                        if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { cover = t.Artwork; break; }
+                built.Add(new CatalogPlaylist
+                {
+                    Id = "pl-" + th.key, Name = th.name, Desc = th.desc, Creator = "曲库编辑",
+                    Source = "itunes", Order = ord++, Cover = cover,
+                    TrackIds = ids, UpdatedAt = NowMs()
+                });
+            }
+
+            /* 汇总：重置热度后按本轮歌单重新计数（避免多次重建把热度越加越大） */
+            lock (_lock)
+            {
+                foreach (var t in _data.Tracks.Values) { t.Heat = 0; t.ChartRank = 0; }
+                foreach (var kv in heat)
+                    if (_data.Tracks.TryGetValue(kv.Key, out var t)) t.Heat = kv.Value;
+                foreach (var kv in ranks)
+                    if (_data.Tracks.TryGetValue(kv.Key, out var t)) t.ChartRank = kv.Value;
+
+                foreach (var pl in built) _data.Playlists[pl.Id] = pl;
+                _data.PlaylistsAt = NowMs();
+            }
+            Save();
+        }
+
+        private async Task EnrichTrackFromItunesAsync(string trackId)
+        {
+            string title, artist;
+            lock (_lock)
+            {
+                if (!_data.Tracks.TryGetValue(trackId, out var t)) return;
+                if (t.DurationMs > 0 && !string.IsNullOrEmpty(t.Album)) return; // 已经补齐
+                title = t.Title; artist = t.Artist;
+            }
+            var query = (artist + " " + Regex.Replace(title, @"[（(【\[].*?[）)】\]]", "")).Trim();
+            if (query.Length == 0) return;
+            var arr = await CatalogProviders.SearchSongsAsync(query, 5);
+            var want = CatalogKeys.TitleNorm(title);
+            JsonNode pick = PickEnriched(arr, title, artist);
+            if (pick == null)
+            {
+                /* 台湾区搜索对简体查询不稳（「孙燕姿 我不难过」可能 0 结果），退一步只用歌手名搜 */
+                var arr2 = await CatalogProviders.SearchSongsAsync(artist, 10);
+                pick = PickEnriched(arr2, title, artist);
+            }
+            if (pick == null) return;
+            UpsertTrack(title, artist, t => ApplyItunesFields(t, pick, "itunes"));
+        }
+
+        private static JsonNode PickEnriched(JsonArray arr, string title, string artist)
+        {
+            if (arr == null || arr.Count == 0) return null;
+            var want = CatalogKeys.TitleNorm(title);
+            if (want.Length == 0) return null;
+            var qa = CatalogKeys.Loose(CatalogKeys.PrimaryArtist(artist));
+            foreach (var s in arr)
+            {
+                var nt = CatalogKeys.TitleNorm(J.Str(s, "trackName"));
+                if (nt.Length == 0) continue;
+                if (!(nt == want || (want.Length >= 2 && (nt.StartsWith(want, StringComparison.Ordinal) || want.StartsWith(nt, StringComparison.Ordinal))))) continue;
+                var an = J.Str(s, "artistName");
+                var na = CatalogKeys.Loose(CatalogKeys.PrimaryArtist(an));
+                if (qa.Length == 0 || na.Length == 0 || na == qa || na.Contains(qa, StringComparison.Ordinal) || qa.Contains(na, StringComparison.Ordinal))
+                    return s;
+            }
+            return null;
+        }
+
+        private void BuildFreshPlaylist()
+        {
+            List<CatalogTrack> all;
+            lock (_lock) all = _data.Tracks.Values.ToList();
+            var fresh = all.Where(t => !string.IsNullOrEmpty(t.ReleaseDate) && t.ReleaseDate.Length >= 10)
+                .OrderByDescending(t => t.ReleaseDate, StringComparer.Ordinal)
+                .Take(40).ToList();
+            if (fresh.Count < 10) return;
+            var pl = new CatalogPlaylist
+            {
+                Id = "pl-fresh",
+                Name = "最新收录",
+                Desc = "曲库中发行日期最新的歌曲",
+                Creator = "曲库编辑",
+                Source = "itunes",
+                Order = 1,
+                Cover = fresh.FirstOrDefault(t => !string.IsNullOrEmpty(t.Artwork))?.Artwork ?? "",
+                TrackIds = fresh.Select(t => t.Id).ToList(),
+                UpdatedAt = NowMs()
+            };
+            lock (_lock) _data.Playlists[pl.Id] = pl;
+        }
+
+        /* ==================== 搜索 ==================== */
+
+        private async Task<JsonObject> SearchAsync(string type, string keyword, int page, int n)
+        {
+            keyword = (keyword ?? "").Trim();
+            var kwLoose = CatalogKeys.Loose(keyword);
+            n = Math.Clamp(n, 1, 50);
+            if (page < 1) page = 1;
+
+            if (type == "artist") return await SearchArtistsAsync(keyword, kwLoose, n);
+            if (type == "playlist") return SearchPlaylistsJson(keyword, kwLoose, n);
+            return await SearchSongsAsync(keyword, kwLoose, page, n);
+        }
+
+        private async Task<JsonObject> SearchSongsAsync(string keyword, string kwLoose, int page, int n)
+        {
+            var localIds = new List<(string id, int score)>();
+            lock (_lock)
+            {
+                foreach (var t in _data.Tracks.Values)
+                {
+                    if (kwLoose.Length == 0) { localIds.Add((t.Id, 0)); continue; }
+                    var nt = CatalogKeys.Loose(t.Title);
+                    var na = CatalogKeys.Loose(t.Artist);
+                    var nal = CatalogKeys.Loose(t.Album);
+                    int sc = -1;
+                    if (nt == kwLoose) sc = 100;
+                    else if (nt.StartsWith(kwLoose, StringComparison.Ordinal)) sc = 80;
+                    else if (nt.Contains(kwLoose, StringComparison.Ordinal)) sc = 60;
+                    else if (na.Contains(kwLoose, StringComparison.Ordinal)) sc = 45;
+                    else if (nal.Contains(kwLoose, StringComparison.Ordinal)) sc = 30;
+                    if (sc >= 0) localIds.Add((t.Id, sc));
+                }
+            }
+            var local = localIds.OrderByDescending(x => x.score).Select(x => x.id).ToList();
+
+            /* 本地命中少时联网补搜（iTunes 免登录，速度快） */
+            if (kwLoose.Length > 0 && local.Count < 8)
+            {
+                var arr = await CatalogProviders.SearchSongsAsync(keyword, 25);
+                bool added = false;
+                foreach (var s in arr)
+                {
+                    var title = J.Str(s, "trackName");
+                    var artist = J.Str(s, "artistName");
+                    if (title.Length == 0 || artist.Length == 0) continue;
+                    // 只收与关键词真的相关的条目，避免把 iTunes 的模糊推荐污染进曲库
+                    var nt = CatalogKeys.Loose(title);
+                    var naL = CatalogKeys.Loose(artist);
+                    if (!(nt.Contains(kwLoose, StringComparison.Ordinal) || naL.Contains(kwLoose, StringComparison.Ordinal)
+                          || kwLoose.Contains(nt, StringComparison.Ordinal))) continue;
+                    var before = 0;
+                    lock (_lock) before = _data.Tracks.Count;
+                    var tr = UpsertTrack(title, artist, t => ApplyItunesFields(t, s, "itunes"));
+                    lock (_lock) { if (_data.Tracks.Count > before) added = true; }
+                    if (tr != null && !local.Contains(tr.Id)) local.Add(tr.Id);
+                    if (local.Count >= n + 10) break;
+                }
+                if (added) Save();
+            }
+
+            var start = (page - 1) * n;
+            var pageIds = local.Skip(start).Take(n).ToList();
+            var list = new JsonArray();
+            lock (_lock)
+            {
+                foreach (var id in pageIds)
+                    if (_data.Tracks.TryGetValue(id, out var t)) list.Add(MapTrackSong(t));
+            }
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["type"] = "song",
+                ["list"] = list,
+                ["total"] = local.Count,
+                ["page"] = page,
+                ["hasMore"] = start + pageIds.Count < local.Count,
+                ["source"] = "catalog"
+            };
+        }
+
+        private async Task<JsonObject> SearchArtistsAsync(string keyword, string kwLoose, int n)
+        {
+            var resultIds = new List<string>();
+            lock (_lock)
+            {
+                foreach (var a in _data.Artists.Values)
+                {
+                    if (kwLoose.Length == 0 || CatalogKeys.Loose(a.Name).Contains(kwLoose, StringComparison.Ordinal)
+                        || (a.Key ?? "").Contains(kwLoose, StringComparison.Ordinal))
+                        resultIds.Add(a.Id);
+                }
+            }
+
+            if (kwLoose.Length > 0 && resultIds.Count < 5)
+            {
+                var arr = await CatalogProviders.SearchArtistsAsync(keyword, 6);
+                bool added = false;
+                foreach (var it in arr)
+                {
+                    var name = J.Str(it, "artistName");
+                    if (name.Length == 0) continue;
+                    var genre = J.Str(it, "primaryGenreName");
+                    // 没有曲风分类的多半是用户自己上传的爱好者条目（"XX战队""XX子(微唱)"），过滤掉
+                    if (genre.Length == 0) continue;
+                    // 只收名字与关键词对得上的（iTunes 会把合作歌手/相似歌手一并带出来）
+                    var normName = CatalogKeys.Loose(name);
+                    if (normName.Length == 0) continue;
+                    if (!(normName.Contains(kwLoose, StringComparison.Ordinal) || kwLoose.Contains(normName, StringComparison.Ordinal))) continue;
+                    var id = UpsertArtist(name).Id;
+                    var itunesId = J.Str(it, "artistId");
+                    lock (_lock)
+                    {
+                        if (_data.Artists.TryGetValue(id, out var a))
+                        {
+                            if (itunesId.Length > 0 && a.ItunesId.Length == 0) { a.ItunesId = itunesId; added = true; }
+                            if (genre.Length > 0 && a.Genre.Length == 0) { a.Genre = genre; added = true; }
+                            a.UpdatedAt = NowMs();
+                        }
+                    }
+                    if (!resultIds.Contains(id)) resultIds.Add(id);
+                    if (resultIds.Count >= n + 6) break;
+                }
+                if (added) Save();
+            }
+
+            var list = new JsonArray();
+            lock (_lock)
+            {
+                foreach (var id in resultIds.Take(n))
+                {
+                    if (!_data.Artists.TryGetValue(id, out var a)) continue;
+                    var o = new JsonObject
+                    {
+                        ["id"] = a.Id,
+                        ["name"] = a.Name,
+                        ["cover"] = a.Artwork ?? "",
+                        ["alias"] = string.Join(" · ", new[] { a.Genre }.Concat(a.Tags ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Take(2)),
+                        ["source"] = "catalog"
+                    };
+                    if (a.TrackIds != null && a.TrackIds.Count > 0) o["songCount"] = a.TrackIds.Count;
+                    list.Add(o);
+                }
+            }
+            return new JsonObject { ["code"] = 0, ["type"] = "artist", ["list"] = list, ["total"] = list.Count, ["source"] = "catalog" };
+        }
+
+        private JsonObject SearchPlaylistsJson(string keyword, string kwLoose, int n)
+        {
+            var list = new JsonArray();
+            lock (_lock)
+            {
+                var all = _data.Playlists.Values.OrderBy(p => p.Order).ToList();
+                var matched = kwLoose.Length == 0
+                    ? all
+                    : all.Where(p => CatalogKeys.Loose(p.Name).Contains(kwLoose, StringComparison.Ordinal)
+                                     || CatalogKeys.Loose(p.Desc).Contains(kwLoose, StringComparison.Ordinal)).ToList();
+                // 没有精确匹配时也给编辑歌单，保证歌单搜索永远有可用内容（不依赖平台登录）
+                var use = matched.Count > 0 ? matched : all;
+                foreach (var p in use.Take(n))
+                {
+                    list.Add(new JsonObject
+                    {
+                        ["id"] = p.Id,
+                        ["name"] = p.Name,
+                        ["cover"] = p.Cover ?? "",
+                        ["creator"] = p.Creator ?? "曲库编辑",
+                        ["desc"] = p.Desc ?? "",
+                        ["count"] = p.TrackIds?.Count ?? 0,
+                        ["source"] = "catalog",
+                        ["plId"] = p.Id
+                    });
+                }
+            }
+            return new JsonObject { ["code"] = 0, ["type"] = "playlist", ["list"] = list, ["total"] = list.Count, ["source"] = "catalog" };
+        }
+
+        /* ==================== 歌手 / 歌单详情 ==================== */
+
+        private async Task<JsonObject> ArtistAsync(string id)
+        {
+            CatalogArtist a = null;
+            lock (_lock)
+            {
+                if (_data.Artists.TryGetValue(id ?? "", out var found)) a = found;
+            }
+            if (a == null) return new JsonObject { ["code"] = -1, ["message"] = "曲库里没有这位歌手" };
+            var list = new JsonArray();
+            lock (_lock)
+            {
+                foreach (var tid in (a.TrackIds ?? new List<string>()).Take(30))
+                    if (_data.Tracks.TryGetValue(tid, out var t)) list.Add(MapTrackSong(t));
+            }
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["id"] = a.Id,
+                ["name"] = a.Name,
+                ["cover"] = a.Artwork ?? "",
+                ["desc"] = string.Join(" · ", new[] { a.Genre }.Concat(a.Tags ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x))),
+                ["list"] = list,
+                ["source"] = "catalog"
+            };
+        }
+
+        private async Task<JsonObject> ArtistSongsAsync(string id)
+        {
+            var artist = await EnsureArtistTopAsync(id ?? "");
+            if (artist == null) return new JsonObject { ["code"] = -1, ["message"] = "曲库里没有这位歌手" };
+            var list = new JsonArray();
+            string name, cover, desc;
+            lock (_lock)
+            {
+                name = artist.Name;
+                cover = artist.Artwork ?? "";
+                desc = string.Join(" · ", new[] { artist.Genre }.Concat(artist.Tags ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x)));
+                foreach (var tid in (artist.TrackIds ?? new List<string>()).Take(30))
+                    if (_data.Tracks.TryGetValue(tid, out var t)) list.Add(MapTrackSong(t));
+            }
+            return new JsonObject
+            {
+                ["code"] = list.Count > 0 ? 0 : 0,
+                ["id"] = artist.Id,
+                ["name"] = name,
+                ["cover"] = cover,
+                ["desc"] = desc,
+                ["list"] = list,
+                ["message"] = list.Count == 0 ? "这位歌手暂时没有可用的曲目数据" : "",
+                ["source"] = "catalog"
+            };
+        }
+
+        private JsonObject PlaylistsJson()
+        {
+            var list = new JsonArray();
+            lock (_lock)
+            {
+                foreach (var p in _data.Playlists.Values.OrderBy(p => p.Order))
+                {
+                    list.Add(new JsonObject
+                    {
+                        ["id"] = p.Id,
+                        ["name"] = p.Name,
+                        ["desc"] = p.Desc ?? "",
+                        ["cover"] = p.Cover ?? "",
+                        ["creator"] = p.Creator ?? "",
+                        ["count"] = p.TrackIds?.Count ?? 0,
+                        ["source"] = "catalog"
+                    });
+                }
+            }
+            return new JsonObject { ["code"] = 0, ["list"] = list, ["source"] = "catalog" };
+        }
+
+        private JsonObject PlaylistJson(string id)
+        {
+            CatalogPlaylist p;
+            lock (_lock)
+            {
+                if (!_data.Playlists.TryGetValue(id ?? "", out p))
+                    return new JsonObject { ["code"] = -1, ["message"] = "曲库里没有这个歌单" };
+            }
+            var list = new JsonArray();
+            lock (_lock)
+            {
+                foreach (var tid in p.TrackIds ?? new List<string>())
+                    if (_data.Tracks.TryGetValue(tid, out var t)) list.Add(MapTrackSong(t));
+            }
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["id"] = p.Id,
+                ["name"] = p.Name,
+                ["desc"] = p.Desc ?? "",
+                ["cover"] = p.Cover ?? "",
+                ["creator"] = p.Creator ?? "",
+                ["total"] = list.Count,
+                ["list"] = list,
+                ["source"] = "catalog"
+            };
+        }
+
+        /* ==================== 本地推荐算法 ==================== */
+
+        private sealed class TrackScore
+        {
+            public CatalogTrack Track;
+            public double Score;
+            public string Reason;
+            public string ArtistKey;
+        }
+
+        private async Task<JsonObject> RecommendAsync(int n, bool force)
+        {
+            n = Math.Clamp(n, 1, 50);
+            await EnsureReadyForRecommendAsync();
+
+            var lib = ReadLibraryNode();
+            var weights = new Dictionary<string, double>(StringComparer.Ordinal);
+            var displayNames = new Dictionary<string, string>(StringComparer.Ordinal);
+            var knownTitles = new HashSet<string>(StringComparer.Ordinal);
+            var knownKeys = new HashSet<string>(StringComparer.Ordinal);
+            var knownArtists = new HashSet<string>(StringComparer.Ordinal);
+
+            void AddArtist(string artist, double w)
+            {
+                foreach (var part in CatalogKeys.ArtistParts(artist))
+                {
+                    var k = CatalogKeys.Loose(part);
+                    if (k.Length == 0) continue;
+                    weights[k] = weights.TryGetValue(k, out var old) ? old + w : w;
+                    if (!displayNames.ContainsKey(k)) displayNames[k] = part;
+                    knownArtists.Add(k);
+                }
+            }
+            void Collect(JsonNode song, double w)
+            {
+                if (song == null) return;
+                var title = J.Str(song, "title");
+                var author = J.Str(song, "author");
+                if (title.Length > 0)
+                {
+                    knownTitles.Add(CatalogKeys.TitleNorm(title));
+                    knownKeys.Add(CatalogKeys.TrackKey(title, author));
+                }
+                AddArtist(author, w);
+            }
+
+            int favCount = 0, histCount = 0;
+            if (lib != null)
+            {
+                if (J.At(lib, "favorites") is JsonArray favs)
+                    foreach (var s in favs) { Collect(s, 3.0); favCount++; }
+                if (J.At(lib, "history") is JsonArray hist)
+                {
+                    int hn = hist.Count;
+                    for (int i = 0; i < Math.Min(hn, 60); i++)
+                    {
+                        var pos = 1.0 - (double)i / Math.Max(20, hn);
+                        Collect(hist[i], 0.8 * Math.Max(0.15, pos));
+                        histCount++;
+                    }
+                }
+                if (J.At(lib, "playlists") is JsonArray pls)
+                {
+                    foreach (var p in pls)
+                    {
+                        if (J.At(p, "songs") is JsonArray songs)
+                        {
+                            var w = songs.Count > 60 ? 0.2 : 0.35;
+                            foreach (var s in songs) Collect(s, w);
+                        }
+                    }
+                }
+            }
+
+            var topArtists = weights.Where(x => x.Value > 0.2).OrderByDescending(x => x.Value).Take(12).ToList();
+            var cold = topArtists.Count == 0;
+
+            /* 偏好曲风：把画像歌手的 catalog 曲风汇总加权（同时记下每个曲风下权重最高的 2 位歌手） */
+            var genreWeights = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var genreOwners = new Dictionary<string, List<(double w, string name)>>(StringComparer.OrdinalIgnoreCase);
+            var seedArtistIds = new HashSet<string>(StringComparer.Ordinal);
+            lock (_lock)
+            {
+                foreach (var kv in topArtists)
+                {
+                    if (!_artistByKey.TryGetValue(kv.Key, out var aid)) continue;
+                    seedArtistIds.Add(aid);
+                    if (!_data.Artists.TryGetValue(aid, out var a)) continue;
+                    var g = (a.Genre ?? "").Trim();
+                    if (g.Length > 0)
+                    {
+                        genreWeights[g] = (genreWeights.TryGetValue(g, out var gw) ? gw : 0) + kv.Value;
+                        if (!genreOwners.TryGetValue(g, out var gl)) { gl = new List<(double, string)>(); genreOwners[g] = gl; }
+                        gl.Add((kv.Value, displayNames[kv.Key]));
+                    }
+                    foreach (var tag in a.Tags ?? new List<string>())
+                    {
+                        if (string.IsNullOrWhiteSpace(tag)) continue;
+                        genreWeights[tag] = (genreWeights.TryGetValue(tag, out var tw) ? tw : 0) + kv.Value * 0.40;
+                    }
+                }
+            }
+            var topArtistNames = string.Join("、", topArtists.Take(2).Select(x => displayNames[x.Key]));
+            var genreMax = genreWeights.Values.DefaultIfEmpty(1).Max();
+            if (genreMax <= 0) genreMax = 1;
+
+            /* 候选池 */
+            var allTracks = new List<CatalogTrack>();
+            var trackReason = new Dictionary<string, (string reason, double heat, int rank)>(StringComparer.Ordinal);
+            lock (_lock)
+            {
+                allTracks = _data.Tracks.Values.ToList();
+                foreach (var p in _data.Playlists.Values.Where(x => x.Id != "pl-fresh"))
+                {
+                    var ids = p.TrackIds ?? new List<string>();
+                    for (int i = 0; i < ids.Count; i++)
+                    {
+                        var id = ids[i];
+                        if (!trackReason.TryGetValue(id, out var cur) || i < cur.rank)
+                        {
+                            var rr = p.Source == "apple-rss" && p.Id == "pl-cn-hot" && i < 50
+                                ? ("华语热门榜 · 第 " + (i + 1) + " 位")
+                                : ("歌单「" + p.Name + "」");
+                            trackReason[id] = (rr, (cur.heat) + (p.Source == "apple-rss" ? 1.0 : 0.55) / (i + 4.0), i);
+                        }
+                        else
+                        {
+                            trackReason[id] = (cur.reason, cur.heat + (p.Source == "apple-rss" ? 1.0 : 0.55) / (i + 4.0), cur.rank);
+                        }
+                    }
+                }
+            }
+
+            var todayStart = (long)(DateTime.Now.Date - new DateTime(1970, 1, 1)).TotalMilliseconds;
+            HashSet<string> shownToday;
+            lock (_lock)
+            {
+                var expired = _data.Shown.Where(kv => kv.Value < todayStart).Select(kv => kv.Key).ToList();
+                foreach (var k in expired) _data.Shown.Remove(k);
+                shownToday = new HashSet<string>(_data.Shown.Keys, StringComparer.Ordinal);
+            }
+
+            var rnd = new Random(unchecked((int)(DateTime.Now.Ticks & 0x7fffffff) ^ (force ? Environment.TickCount : 0)));
+            var scored = new List<TrackScore>();
+            foreach (var t in allTracks)
+            {
+                if (t == null) continue;
+                if (t.DurationMs > 0 && t.DurationMs < 45000) continue;   // 过滤片段/试听版
+                var nt = CatalogKeys.TitleNorm(t.Title);
+                var key = !string.IsNullOrEmpty(t.Key) ? t.Key : CatalogKeys.TrackKey(t.Title, t.Artist);
+                if (knownTitles.Contains(nt) || knownKeys.Contains(key)) continue;
+
+                var akey = CatalogKeys.ArtistKey(t.Artist);
+                double score = 0;
+                string reason = null;
+
+                // 1) 画像歌手本尊：给较低分（探索冷门歌，而不是重复热门）
+                if (weights.TryGetValue(akey, out var aw) && aw > 0.5)
+                {
+                    score += 0.30;
+                    if (!cold) reason = "你常听的「" + (displayNames.TryGetValue(akey, out var dn) ? dn : CatalogKeys.ToSimp(t.Artist)) + "」";
+                }
+                // 2) 曲风相近
+                double gBoost = 0;
+                if (!string.IsNullOrEmpty(t.Genre) && genreWeights.TryGetValue(t.Genre, out var gw))
+                {
+                    gBoost = 0.75 * Math.Min(1.0, gw / genreMax);
+                    score += gBoost;
+                    if (reason == null && topArtists.Count > 0)
+                    {
+                        string names = topArtistNames;
+                        if (genreOwners.TryGetValue(t.Genre ?? "", out var gl) && gl.Count > 0)
+                        {
+                            var ownNames = gl.OrderByDescending(x => x.w).Take(2).Select(x => x.name).Where(x => x.Length > 0).ToList();
+                            if (ownNames.Count > 0) names = string.Join("、", ownNames);
+                        }
+                        reason = "和常听的「" + names + "」同曲风";
+                    }
+                }
+                // 3) 相似歌手（Last.fm 有 key 时才存在）
+                lock (_lock)
+                {
+                    if (!string.IsNullOrEmpty(t.ArtistId) && _data.Artists.TryGetValue(t.ArtistId, out var ta))
+                    {
+                        foreach (var sid in ta.Similar ?? new List<string>())
+                        {
+                            if (seedArtistIds.Contains(sid)) { score += 0.55; if (reason == null) reason = "相似歌手推荐"; break; }
+                        }
+                    }
+                }
+                // 4) 榜单 / 歌单热度
+                if (trackReason.TryGetValue(t.Id, out var tr))
+                {
+                    score += 0.65 * Math.Min(1.0, tr.heat);
+                    if (reason == null) reason = tr.reason;
+                    if (t.ChartRank > 0) score += 0.20 * Math.Max(0, 1.0 - (t.ChartRank - 1) / 50.0);
+                }
+                else if (t.Heat > 0)
+                {
+                    score += 0.18 * Math.Min(4, t.Heat);
+                }
+                // 5) 新鲜度
+                if (t.ReleaseDate.Length >= 10 && DateTime.TryParse(t.ReleaseDate.Substring(0, 10), out var rd))
+                {
+                    var days = (DateTime.Now - rd).TotalDays;
+                    if (days >= 0 && days <= 730) score += 0.12 * (1 - days / 730.0);
+                }
+                // 6) 探索
+                score += rnd.NextDouble() * 0.45;
+
+                if (reason == null) reason = cold ? "大家都在听" : "按你的口味探索";
+                scored.Add(new TrackScore { Track = t, Score = score, Reason = reason, ArtistKey = akey });
+            }
+
+            if (scored.Count == 0)
+                return new JsonObject { ["code"] = -1, ["message"] = "曲库暂无可用曲目，稍后再试" };
+
+            scored.Sort((a, b) => b.Score.CompareTo(a.Score));
+
+            var picked = new List<TrackScore>();
+            var usedIds = new HashSet<string>(StringComparer.Ordinal);
+            var artistCount = new Dictionary<string, int>(StringComparer.Ordinal);
+            var genreCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            int artistCap = 2;
+            int genreCap = Math.Max(4, n / 4);
+
+            void Take(TrackScore ts, bool respectCaps)
+            {
+                if (ts == null || !usedIds.Add(ts.Track.Id)) return;
+                if (respectCaps)
+                {
+                    if (artistCount.TryGetValue(ts.ArtistKey, out var ac) && ac >= artistCap) { usedIds.Remove(ts.Track.Id); return; }
+                    var g = ts.Track.Genre ?? "";
+                    if (g.Length > 0 && genreCount.TryGetValue(g, out var gc) && gc >= genreCap) { usedIds.Remove(ts.Track.Id); return; }
+                }
+                picked.Add(ts);
+                artistCount[ts.ArtistKey] = artistCount.TryGetValue(ts.ArtistKey, out var x) ? x + 1 : 1;
+                var gg = ts.Track.Genre ?? "";
+                if (gg.Length > 0) genreCount[gg] = genreCount.TryGetValue(gg, out var y) ? y + 1 : 1;
+            }
+
+            // 第一轮：排除今天已经推过的（「换一批」绝不重复）
+            foreach (var ts in scored)
+            {
+                if (picked.Count >= n) break;
+                if (shownToday.Contains(ts.Track.Id)) continue;
+                Take(ts, true);
+            }
+            // 第二轮：放宽每位歌手上限
+            if (picked.Count < n)
+                foreach (var ts in scored)
+                {
+                    if (picked.Count >= n) break;
+                    if (shownToday.Contains(ts.Track.Id)) continue;
+                    Take(ts, false);
+                }
+            // 第三轮：曲库太小 / 换过多批后，允许重复今天推过的，但绝不推已知歌
+            if (picked.Count < n)
+                foreach (var ts in scored)
+                {
+                    if (picked.Count >= n) break;
+                    Take(ts, false);
+                }
+
+            var list = new JsonArray();
+            foreach (var ts in picked)
+                list.Add(MapTrackSong(ts.Track, ts.Reason, ts.Score));
+
+            lock (_lock)
+            {
+                var now = NowMs();
+                foreach (var ts in picked) _data.Shown[ts.Track.Id] = now;
+                if (_data.Shown.Count > 600)
+                {
+                    // 控制体积：保留最近 600 条
+                    foreach (var k in _data.Shown.OrderByDescending(kv => kv.Value).Skip(600).Select(kv => kv.Key).ToList())
+                        _data.Shown.Remove(k);
+                }
+            }
+            Save();
+
+            var topNames = new JsonArray();
+            foreach (var kv in topArtists.Take(8)) topNames.Add(displayNames[kv.Key]);
+
+            return new JsonObject
+            {
+                ["code"] = 0,
+                ["date"] = DateTime.Now.ToString("yyyy-MM-dd"),
+                ["source"] = "catalog",
+                ["cold"] = cold,
+                ["list"] = list,
+                ["artists"] = topNames
+            };
+        }
+
+        /// <summary>推荐请求时若曲库还没就绪：先起同步并等最多 12 秒，尽量首屏就有结果</summary>
+        private async Task EnsureReadyForRecommendAsync()
+        {
+            bool ready;
+            lock (_lock) ready = _data.Tracks.Count >= 20 && _data.Playlists.Count >= 2;
+            if (ready) return;
+            var task = SyncAsync(false);
+            try { await Task.WhenAny(task, Task.Delay(12000)); } catch { }
+        }
+    }
+}

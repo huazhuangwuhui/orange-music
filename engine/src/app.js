@@ -503,13 +503,36 @@ function clearFinalize(picked) {
   });
 }
 
+/* ============ 曲库推荐（免登录，首选） ============
+ * 后端 /api/catalog/recommend 用本地播放行为 + 开放曲库热度/曲风/探索度打分，
+ * 不依赖任何平台登录态；曲库未就绪（code!=0 或空）返回 null，由旧算法兜底。 */
+async function buildCatalogRecommend(force, keepCache, today) {
+  let r = null;
+  try {
+    r = await api('/api/catalog/recommend?n=' + REC_SIZE + (force ? '&force=1&_=' + Date.now() : '&_=' + Date.now()));
+  } catch (e) { return null; }
+  if (!r || r.code !== 0 || !Array.isArray(r.list) || !r.list.length) return null;
+  const rec = {
+    date: today,
+    v: REC_CACHE_V,
+    list: r.list,
+    cold: !!r.cold,
+    artists: r.artists || [],
+    builtAt: Date.now(),
+    source: 'catalog'
+  };
+  rec.list.forEach(x => { if (x && x.id) recSeenIds.add(x.id); });
+  if (!keepCache) { library.dailyRec = rec; saveLibrary(); }
+  return rec;
+}
+
 /* ============ 主入口 ============ */
 let _recBuilding = null;
 /* 「换一批」预生成用：已经推给过用户的歌曲 id，避免几批之间重复推同一首 */
 let recSeenIds = new Set();
 /* 今日推荐缓存版本：曲目映射/封面规则改了以后要让旧缓存作废，
    否则用户当天看到的还是旧数据（例如封面空着）。改规则就把这个数 +1。 */
-const REC_CACHE_V = 2;
+const REC_CACHE_V = 3;
 
 async function buildDailyRecommend(force = false, opts) {
   const keepCache = !!(opts && opts.keepCache);
@@ -523,6 +546,10 @@ async function buildDailyRecommend(force = false, opts) {
   if (_recBuilding) return _recBuilding;
 
   _recBuilding = (async () => {
+    /* 本地曲库推荐优先：数据来自免登录开放接口，QQ/网易云登录过期也能出结果。
+     * 曲库还没同步好（首启几十秒内）才回落到下面的平台三路召回旧算法。 */
+    const catRec = await buildCatalogRecommend(force, keepCache, today);
+    if (catRec) return catRec;
     const seed = hashSeed(today + '|' + (force ? String(Date.now()) : 'daily'));
     const rnd = mulberry32(seed);
 
@@ -726,7 +753,8 @@ function songRow(s, i, listName) {
   // 来源小标签：让用户一眼看出这首歌来自哪个平台（B站源不标，避免满屏都是）
   const src = songSource(s);
   const alt = s._altBvid ? '<span class="src-tag alt" title="原平台放不了，已换到B站">换源</span>' : '';
-  const tag = src !== 'bili' ? '<span class="src-tag">' + (src === 'netease' ? '网易云' : 'QQ') + '</span>' : '';
+  const tagText = src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ' : (src === 'catalog' ? '曲库' : ''));
+  const tag = tagText ? '<span class="src-tag">' + tagText + '</span>' : '';
   return '<div class="song-row' + (playing ? ' playing' : '') + '" data-id="' + esc(s.id) + '" data-list="' + listName + '" data-i="' + i + '">' +
     '<div class="idx">' + (playing ? ico('music') : String(i + 1).padStart(2, '0')) + '</div>' +
     '<div class="thumb"><img src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"></div>' +
@@ -788,13 +816,16 @@ function songSource(song) {
   if (o === 'netease' || o === 'nc') return 'netease';
   if (o === 'qq') return 'qq';
   if (o === 'bili' || o === 'bilibili') return 'bili';
+  if (o === 'catalog') return 'catalog';
   // 兜底看 id 前缀（老数据可能没有 source 字段）
   const id = String(song.id || '');
+  if (id.startsWith('cat-')) return 'catalog';
   if (id.startsWith('nc-')) return 'netease';
   if (id.startsWith('qq-')) return 'qq';
   return 'bili';
 }
 function sourceLabel(src) {
+  if (src === 'catalog') return '曲库（公开音源）';
   return src === 'netease' ? '网易云音乐' : (src === 'qq' ? 'QQ 音乐' : '哔哩哔哩');
 }
 
@@ -915,6 +946,15 @@ async function playSong(song, list, index) {
   const isQQ = src === 'qq';
   let res, cid = song.cid || 0;
   const q = library.settings.quality || 80;
+  if (src === 'catalog') {
+    /* 曲库只提供元数据；播放统一按「歌名 + 歌手」去 B 站找同款音源（用户本意就是走 B 站）。
+     * playViaBiliFallback 会记住换源结果，同一首之后直接复用。 */
+    probeMv(song);
+    renderDrawer(); renderCurrentViews();
+    const ok = await playViaBiliFallback(song);
+    if (!ok) toast('B 站没找到可用音源：' + String(song.title || '').slice(0, 20));
+    return;
+  }
   if (isQQ) {
     const mid = song.mid || String(song.id).replace(/^qq-/, '');
     res = await api('/api/qq/stream?id=' + encodeURIComponent(mid));
@@ -1660,6 +1700,7 @@ let mvState = { song: null, source: '', id: '', available: false, src: '', quali
 
 function mvParams(s) {
   if (!s) return null;
+  if (songSource(s) === 'catalog') return null;   // 曲库只管元数据，MV 不探测
   if (isQQSong(s)) return { source: 'qq', id: String(s.mid || s.id).replace(/^qq-/, '') };
   if (isNCsong(s)) return { source: 'nc', id: String(s.id).replace(/^nc-/, ''), mvid: s.mvid || s.mv || '' };
   return { source: 'bili', id: String(s.bvid || s.id).replace(/^bili-/, ''), cid: s.cid || '' };
@@ -3151,7 +3192,7 @@ async function loadFolders() {
 }
 
 /* ---------- 歌单详情（二级页面） ---------- */
-const PD_KIND = { nc: '网易云歌单', bili: 'B 站收藏夹', local: '本机歌单', artist: '歌手' };
+const PD_KIND = { nc: '网易云歌单', bili: 'B 站收藏夹', local: '本机歌单', artist: '歌手', catalog: '曲库歌单' };
 function renderPdHead() {
   const s = pdState;
   const img = $('#pdCover');
@@ -3217,6 +3258,28 @@ function openLocalPlaylist(p) {
   go('pl-detail');
   renderPdHead();
   renderSimple($('#pdList'), pdState.list, '这个歌单还没有歌曲');
+}
+/* 曲库歌单 / 榜单详情：数据来自本地曲库（免登录快照），播放自动匹配 B 站音源 */
+async function openCatalogPlaylist(id, fallback) {
+  const f = fallback || {};
+  pdState = {
+    kind: 'catalog', id: String(id), name: f.name || '曲库歌单', cover: f.cover || '',
+    count: f.count || 0, creator: f.creator || '曲库编辑', desc: f.desc || '', play: null, list: []
+  };
+  go('pl-detail');
+  renderPdHead();
+  $('#pdList').innerHTML = '<div class="loading">正在加载歌曲…</div>';
+  const r = await api('/api/catalog/playlist?id=' + encodeURIComponent(id))
+    .catch(e => ({ code: -1, message: '加载失败：' + (e.message || ''), list: [] }));
+  if (String(pdState.id) !== String(id)) return;   // 期间已切到别的歌单
+  pdState.list = r.list || [];
+  if (r.name) pdState.name = r.name;
+  if (r.cover) pdState.cover = r.cover;
+  if (r.desc) pdState.desc = r.desc;
+  if (r.creator) pdState.creator = r.creator;
+  if (r.total || r.count) pdState.count = r.total || r.count;
+  renderPdHead();
+  renderSimple($('#pdList'), pdState.list, r.message || '这个歌单还没有歌曲');
 }
 /* ---------- 版本显示与更新检查（GitHub Releases）---------- */
 let _appVersion = '';
@@ -3918,27 +3981,53 @@ async function loadDiscoverMix() {
    * 下标整体后移了一位，按下标会把排行/最新/热门的标题写错到别的区块上。
    * 改成按区块特征查找，后续再加区块也不会错位。 */
   const heads = $$('#view-discover .section-head');
+  /* 区块标题栏是网格的「前一个兄弟节点」（不是祖先：原实现往上找 parent 永远找不到，
+   * 标题改名全部静默失效）。这里改成往同级的 previousElementSibling 找。 */
   const headOf = id => {
     const el = document.getElementById(id);
     if (!el) return null;
-    const box = el.closest('.view');
-    let n = el.parentElement;
-    while (n && n !== box) {
+    let n = el.previousElementSibling;
+    while (n) {
       if (n.classList && n.classList.contains('section-head')) return n;
-      n = n.parentElement;
+      n = n.previousElementSibling;
     }
     return null;
   };
   const hRank = headOf('rankGrid'), hNew = headOf('newList'), hPop = headOf('popularList');
+  const note = hPop && hPop.querySelector('.sub');
+
+  rank.innerHTML = '<div class="loading">正在读取曲库榜单…</div>';
+  nw.innerHTML = '<div class="loading">加载中…</div>';
+  pop.innerHTML = '<div class="loading">加载中…</div>';
+
+  /* ── 首选：本地曲库快照（免登录；QQ / 网易云凭据过期也不影响首屏） ── */
+  try {
+    const [cnHot, fresh, gHot] = await Promise.all([
+      fetchSafe(() => api('/api/catalog/playlist?id=pl-cn-hot')),
+      fetchSafe(() => api('/api/catalog/playlist?id=pl-fresh')),
+      fetchSafe(() => api('/api/catalog/playlist?id=pl-global-hot'))
+    ]);
+    const cnList = (cnHot && cnHot.list) || [];
+    const freshList = (fresh && fresh.list) || [];
+    const gList = (gHot && gHot.list) || [];
+    if (cnList.length || freshList.length || gList.length) {
+      if (hRank) hRank.querySelector('h2').textContent = '华语热门榜';
+      if (hNew) hNew.querySelector('h2').textContent = '最新收录';
+      if (hPop) hPop.querySelector('h2').textContent = '全球热门榜';
+      if (note) { note.style.display = ''; note.textContent = '本地曲库快照 · 免登录 · 播放自动匹配公开音源'; }
+      window._rank = cnList; window._newlist = freshList; window._popular = gList;
+      if (cnList.length) renderSongCards(rank, cnList); else rank.innerHTML = '<div class="empty">榜单同步中，稍后重试</div>';
+      if (freshList.length) renderSimple(nw, freshList.slice(0, 20), '暂无新歌'); else nw.innerHTML = '<div class="empty">暂无新歌</div>';
+      if (gList.length) renderSimple(pop, gList.slice(0, 20), '暂无热门推荐'); else pop.innerHTML = '<div class="empty">暂无热门推荐</div>';
+      return;
+    }
+  } catch (e) { /* 曲库还没同步好 → 走下面的平台兜底 */ }
+
+  /* ── 兜底：曲库为空时仍用平台榜单（QQ → 网易云 → B站） ── */
   if (hRank) hRank.querySelector('h2').textContent = 'QQ 音乐排行榜';
   if (hNew) hNew.querySelector('h2').textContent = '最新音乐';
   if (hPop) hPop.querySelector('h2').textContent = '热门推荐';
-  const note = hPop && hPop.querySelector('.sub');
   if (note) { note.style.display = ''; note.textContent = '来自网易云与 B站，按可用性自动挑选'; }
-
-  rank.innerHTML = '<div class="loading">正在读取 QQ 音乐榜单…</div>';
-  nw.innerHTML = '<div class="loading">加载中…</div>';
-  pop.innerHTML = '<div class="loading">加载中…</div>';
 
   /* ── 主区块：QQ 排行榜 + QQ 最新 ── */
   const [qqHot, qqNew] = await Promise.all([
@@ -3956,7 +4045,7 @@ async function loadDiscoverMix() {
     const nc = await fetchSafe(() => api('/api/nc/recommend'));
     const ncList = (nc && nc.songs) || [];
     if (ncList.length) {
-      if (heads[0]) heads[0].querySelector('h2').textContent = '网易云热歌榜';
+      if (hRank) hRank.querySelector('h2').textContent = '网易云热歌榜';
       window._rank = ncList;
       renderSongCards(rank, ncList);
     } else {
@@ -4052,10 +4141,10 @@ async function loadDiscover() {
  * 所以在 QQ/B站 音源下切到歌单会给出明确提示，而不是静默失败。 */
 let searchType = 'song';
 let searchPlResults = [];
-/* 歌单双源累积状态：QQ / 网易云 各自一列，翻页往对应列追加 */
-let plMix = { qq: [], nc: [], more: { qq: true, nc: true } };
-/* 歌手双源累积状态：结构与歌单一致（B站没有歌手概念，只查 QQ / 网易云） */
-let arMix = { qq: [], nc: [], more: { qq: true, nc: true }, err: { qq: '', nc: '' } };
+/* 歌单多源累积状态：曲库 / QQ / 网易云 各自一列，翻页往对应列追加 */
+let plMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true } };
+/* 歌手多源累积状态：结构与歌单一致（曲库 + QQ + 网易云） */
+let arMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true }, err: { catalog: '', qq: '', nc: '' } };
 let searchArResults = [];
 /* 无限滚动状态：滑到底自动加载下一页，结果累加而不是替换 */
 let srchMore = false;      // 还有没有更多
@@ -4068,14 +4157,15 @@ function searchAggregate() {
   return v === undefined ? true : !!v;
 }
 
-/* 三源聚合搜索：三列并排，支持"往下拉加载更多"（每列各自追加）。
- * 累积结构：mixState.cols 里按源保存已加载的条目，翻页时往对应列追加，
+/* 多源聚合搜索：曲库 + QQ + 网易云 + B站 并排，支持"往下拉加载更多"（每列各自追加）。
+ * 累积结构：mixState 里按源保存已加载的条目，翻页时往对应列追加，
  * 这样滚动加载不会把已经看到的结果冲掉。 */
-let mixState = { qq: [], nc: [], bili: [], more: { qq: true, nc: true, bili: true } };
+let mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, qq: true, nc: true, bili: true } };
 
 function renderMixColumns() {
   const listEl = $('#searchList');
   const defs = [
+    { key: 'catalog', name: '本地曲库' },
     { key: 'qq', name: 'QQ 音乐' },
     { key: 'nc', name: '网易云' },
     { key: 'bili', name: 'B站' }
@@ -4125,30 +4215,32 @@ async function doSearchMix(kw, isFirst, page) {
   if (isFirst || pg <= 1) {
     window._searchResults = [];
     srchMore = false; srchBusy = false; srchTotal = 0;
-    mixState = { qq: [], nc: [], bili: [], more: { qq: true, nc: true, bili: true } };
-    $('#searchSub').textContent = '正在同时搜索 QQ音乐 / 网易云 / B站…';
-    listEl.innerHTML = '<div class="loading">三源并行搜索中…</div>';
+    mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, qq: true, nc: true, bili: true } };
+    $('#searchSub').textContent = '正在同时搜索 曲库 / QQ音乐 / 网易云 / B站…';
+    listEl.innerHTML = '<div class="loading">多源并行搜索中…</div>';
   } else {
     updateLoadMore('#searchMore', (window._searchResults || []).length, '条');
   }
 
-  const [qq, nc, bili] = await Promise.all([
+  const [catalog, qq, nc, bili] = await Promise.all([
+    mixState.more.catalog ? fetchSafe(() => api('/api/catalog/search?type=song&keyword=' + kw + '&page=' + pg + '&n=20')) : null,
     mixState.more.qq ? fetchSafe(() => api('/api/qq/search?keyword=' + kw + '&page=' + pg)) : null,
     mixState.more.nc ? fetchSafe(() => api('/api/nc/search?keyword=' + kw + '&page=' + pg)) : null,
     mixState.more.bili ? fetchSafe(() => api('/api/search?keyword=' + kw + '&page=' + pg)) : null
   ]);
 
   const got = {
+    catalog: (catalog && catalog.list) || [],
     qq: (qq && (qq.list || qq.songs)) || [],
     nc: (nc && nc.list) || [],
     bili: (bili && bili.list) || []
   };
   // 每个源本页没返回数据 → 该源不再有更多
-  ['qq', 'nc', 'bili'].forEach(k => {
+  ['catalog', 'qq', 'nc', 'bili'].forEach(k => {
     if (got[k].length) mixState[k] = mixState[k].concat(got[k]);
     else mixState.more[k] = false;
   });
-  srchMore = mixState.more.qq || mixState.more.nc || mixState.more.bili;
+  srchMore = mixState.more.catalog || mixState.more.qq || mixState.more.nc || mixState.more.bili;
 
   if (!renderMixColumns()) {
     if (window._searchResults && window._searchResults.length) {
@@ -4156,15 +4248,15 @@ async function doSearchMix(kw, isFirst, page) {
       setLoadMore('#searchMore', 'none');
       return;
     }
-    listEl.innerHTML = '<div class="empty">三个音源都没有找到「' + esc(searchKeyword) + '」<br>换个关键词试试</div>';
+    listEl.innerHTML = '<div class="empty">没有找到「' + esc(searchKeyword) + '」<br>换个关键词试试</div>';
     $('#searchSub').textContent = '未找到相关结果';
     setLoadMore('#searchMore', 'none');
     return;
   }
 
   const total = (window._searchResults || []).length;
-  $('#searchSub').textContent = '共 ' + total + ' 首 · QQ ' + mixState.qq.length
-    + ' / 网易云 ' + mixState.nc.length + ' / B站 ' + mixState.bili.length + '（下滑加载更多）';
+  $('#searchSub').textContent = '共 ' + total + ' 首 · 曲库 ' + mixState.catalog.length
+    + ' / QQ ' + mixState.qq.length + ' / 网易云 ' + mixState.nc.length + ' / B站 ' + mixState.bili.length + '（下滑加载更多）';
   updateLoadMore('#searchMore', total, '条');
 }
 
@@ -4200,17 +4292,21 @@ async function doSearch(page = 1) {
     $('#searchPlGrid').style.display = 'grid';
     $('#searchPager').style.display = 'none';
 
-    if (isFirst) $('#searchSub').textContent = '正在同时搜索 QQ音乐 / 网易云 歌单…';
+    if (isFirst) $('#searchSub').textContent = '正在同时搜索 曲库 / QQ音乐 / 网易云 歌单…';
 
-    if (isFirst) plMix = { qq: [], nc: [], more: { qq: true, nc: true } };
+    if (isFirst) plMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true } };
 
-    const [qqR, ncR] = await Promise.all([
+    const [catR, qqR, ncR] = await Promise.all([
+      (isFirst && plMix.more.catalog) ? fetchSafe(() => api('/api/catalog/search?type=playlist&keyword=' + kw + '&n=30')) : null,
       plMix.more.qq ? fetchSafe(() => api('/api/qq/search-playlist?keyword=' + kw + '&page=' + page)) : null,
       plMix.more.nc ? fetchSafe(() => api('/api/nc/search-playlist?keyword=' + kw + '&page=' + page)) : null
     ]);
 
+    const catList = (catR && catR.list) || [];
     const qqList = (qqR && qqR.list) || [];
     const ncList = (ncR && ncR.list) || [];
+    if (catList.length) plMix.catalog = plMix.catalog.concat(catList);
+    plMix.more.catalog = false;       // 曲库歌单一次给全，不参与翻页
     if (qqList.length) plMix.qq = plMix.qq.concat(qqList); else plMix.more.qq = false;
     if (ncList.length) plMix.nc = plMix.nc.concat(ncList); else plMix.more.nc = false;
     srchMore = plMix.more.qq || plMix.more.nc;
@@ -4222,15 +4318,15 @@ async function doSearch(page = 1) {
     plMix.err.nc = (!ncList.length && ncR && ncR.code !== 0) ? (ncR.message || '') : '';
 
     // 打平成单数组，供索引绑定与打开逻辑复用
-    searchPlResults = plMix.qq.concat(plMix.nc);
+    searchPlResults = plMix.catalog.concat(plMix.qq, plMix.nc);
 
     if (!searchPlResults.length) {
       const msg = plMix.err.qq || plMix.err.nc || '';
       $('#searchPlGrid').innerHTML = '';
       $('#searchSub').textContent = msg || '没有找到相关歌单';
     } else {
-      let sub = '共 ' + searchPlResults.length + ' 个歌单 · QQ '
-        + plMix.qq.length + ' / 网易云 ' + plMix.nc.length + '（下滑加载更多）';
+      let sub = '共 ' + searchPlResults.length + ' 个歌单 · 曲库 ' + plMix.catalog.length
+        + ' / QQ ' + plMix.qq.length + ' / 网易云 ' + plMix.nc.length + '（下滑加载更多）';
       if (plMix.err.qq) sub += ' · QQ 音乐：' + plMix.err.qq;
       $('#searchSub').textContent = sub;
     }
@@ -4249,15 +4345,19 @@ async function doSearch(page = 1) {
     $('#searchPager').style.display = 'none';
 
     if (isFirst) {
-      $('#searchSub').textContent = '正在同时搜索 QQ音乐 / 网易云 歌手…';
-      arMix = { qq: [], nc: [], more: { qq: true, nc: true }, err: { qq: '', nc: '' }, warn: { qq: '' } };
+      $('#searchSub').textContent = '正在同时搜索 曲库 / QQ音乐 / 网易云 歌手…';
+      arMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true }, err: { catalog: '', qq: '', nc: '' }, warn: { qq: '' } };
     }
 
-    const [qqR, ncR] = await Promise.all([
+    const [catAr, qqR, ncR] = await Promise.all([
+      isFirst ? fetchSafe(() => api('/api/catalog/search?type=artist&keyword=' + kw + '&n=12')) : null,
       arMix.more.qq ? fetchSafe(() => api('/api/qq/search-artist?keyword=' + kw + '&page=' + page)) : null,
       arMix.more.nc ? fetchSafe(() => api('/api/nc/search-artist?keyword=' + kw + '&page=' + page)) : null
     ]);
 
+    const catArList = (catAr && catAr.list) || [];
+    if (catArList.length) arMix.catalog = catArList;
+    arMix.more.catalog = false;        // 曲库歌手一次给全，不参与翻页
     const qqList = (qqR && qqR.list) || [];
     const ncList = (ncR && ncR.list) || [];
     if (qqList.length) arMix.qq = arMix.qq.concat(qqList); else arMix.more.qq = false;
@@ -4273,7 +4373,7 @@ async function doSearch(page = 1) {
     if (qqR && qqR.warning) arMix.warn.qq = qqR.warning;
 
     srchMore = arMix.more.qq || arMix.more.nc;
-    searchArResults = arMix.qq.concat(arMix.nc);
+    searchArResults = arMix.catalog.concat(arMix.qq, arMix.nc);
 
     if (!searchArResults.length) {
       const msg = arMix.err.qq || arMix.err.nc || '';
@@ -4281,7 +4381,7 @@ async function doSearch(page = 1) {
         + (msg ? '<br><span class="sub">' + esc(msg) + '</span>' : '') + '</div>';
       $('#searchSub').textContent = msg || '没有找到相关歌手';
     } else {
-      let sub = '共 ' + searchArResults.length + ' 位歌手 · QQ ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
+      let sub = '共 ' + searchArResults.length + ' 位歌手 · 曲库 ' + arMix.catalog.length + ' / QQ ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
       if (arMix.err.qq) sub += ' · QQ 音乐：' + arMix.err.qq;
       if (arMix.warn && arMix.warn.qq) sub += ' · QQ 音乐：' + arMix.warn.qq;
       $('#searchSub').textContent = sub;
@@ -4383,17 +4483,19 @@ function renderSearchPlaylists() {
   }
 
   const cardHtml = (p, idx) => {
-    const from = p.source === 'qq' ? 'qq' : 'netease';
+    const from = p.source === 'catalog' ? 'catalog' : (p.source === 'qq' ? 'qq' : 'netease');
     const pid = String(p.plId || p.rawId || p.id || '');
-    const saved = (library.playlists || []).some(x => String(x.srcPlId) === pid && x.importedFrom === from);
+    const saved = from !== 'catalog' && (library.playlists || []).some(x => String(x.srcPlId) === pid && x.importedFrom === from);
+    const srcLabel = from === 'catalog' ? '曲库' : (from === 'qq' ? 'QQ' : '网易云');
     return '<div class="pl-card" data-spl="' + idx + '">'
       + '<div class="pl-cover">'
       + (p.cover ? '<img src="' + esc(pic(p.cover)) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : '')
       + '<div class="pl-cover-ph">' + ico('music') + '</div>'
-      + '<span class="pl-src ' + from + '">' + (from === 'qq' ? 'QQ' : '网易云') + '</span>'
+      + '<span class="pl-src ' + from + '">' + srcLabel + '</span>'
       + '<span class="pl-num">' + (p.count || 0) + ' 首</span>'
-      + '<button class="pl-fav' + (saved ? ' on' : '') + '" data-plfav="' + idx + '" title="' + (saved ? '已收藏' : '收藏到我的歌单') + '">'
-      + ico('heart', saved ? 'fill' : '') + '</button>'
+      + (from === 'catalog' ? '' :
+        '<button class="pl-fav' + (saved ? ' on' : '') + '" data-plfav="' + idx + '" title="' + (saved ? '已收藏' : '收藏到我的歌单') + '">'
+        + ico('heart', saved ? 'fill' : '') + '</button>')
       + '</div>'
       + '<div class="pl-name">' + esc(p.name) + '</div>'
       + '<div class="pl-count">' + esc(p.creator || '') + (p.playCount ? ' · ' + fmtNum(p.playCount) + ' 播放' : '') + '</div>'
@@ -4402,6 +4504,11 @@ function renderSearchPlaylists() {
 
   const cols = [];
   let idx = 0;
+  if (plMix.catalog.length) {
+    const startI = idx;
+    const cards = plMix.catalog.map(p => cardHtml(p, idx++)).join('');
+    cols.push({ key: 'catalog', name: '本地曲库', n: plMix.catalog.length, html: cards, startI });
+  }
   if (plMix.qq.length) {
     const startI = idx;
     const cards = plMix.qq.map(p => cardHtml(p, idx++)).join('');
@@ -4413,8 +4520,8 @@ function renderSearchPlaylists() {
     cols.push({ key: 'nc', name: '网易云', n: plMix.nc.length, html: cards, startI });
   }
 
-  // 单源时占满整行；双源时并排两列
-  const cls = cols.length === 1 ? 'sr-grid-1' : 'sr-grid-2';
+  // 单源时占满整行；多源时按列数并排（最多 3 列）
+  const cls = 'sr-grid-' + Math.min(3, cols.length);
   const scrollTops = {};
   grid.querySelectorAll('.sr-col-body').forEach(b => { scrollTops[b.dataset.col] = b.scrollTop; });
 
@@ -4442,7 +4549,8 @@ function renderSearchPlaylists() {
       if (e.target.closest('[data-plfav]')) return;
       const p = searchPlResults[Number(card.dataset.spl)];
       if (!p) return;
-      if (p.source === 'qq') openQqPlaylist(p.plId, p);
+      if (p.source === 'catalog') openCatalogPlaylist(p.id, p);
+      else if (p.source === 'qq') openQqPlaylist(p.plId, p);
       else openNcPlaylist(p.rawId, p);
     };
   });
@@ -4485,6 +4593,10 @@ function renderSearchArtists() {
 
   const cols = [];
   let idx = 0;
+  if (arMix.catalog.length) {
+    const cards = arMix.catalog.map(a => cardHtml(a, idx++)).join('');
+    cols.push({ key: 'catalog', name: '本地曲库', n: arMix.catalog.length, html: cards });
+  }
   if (arMix.qq.length) {
     const cards = arMix.qq.map(a => cardHtml(a, idx++)).join('');
     cols.push({ key: 'qq', name: 'QQ 音乐', n: arMix.qq.length, html: cards });
@@ -4494,7 +4606,7 @@ function renderSearchArtists() {
     cols.push({ key: 'nc', name: '网易云', n: arMix.nc.length, html: cards });
   }
 
-  grid.className = 'sr-grid ' + (cols.length === 1 ? 'sr-grid-1' : 'sr-grid-2');
+  grid.className = 'sr-grid sr-grid-' + Math.min(3, cols.length);
   grid.innerHTML = cols.map(c =>
     '<div class="sr-col">'
     + '<div class="sr-col-head"><span class="sr-col-name">' + c.name + '</span>'
@@ -4514,7 +4626,9 @@ function renderSearchArtists() {
   $$('#searchArGrid .ar-card').forEach(card => {
     card.onclick = () => {
       const a = searchArResults[Number(card.dataset.sar)];
-      if (a) openArtist(a.source === 'qq' ? 'qq' : 'nc', a.id, a);
+      if (!a) return;
+      const src = a.source === 'catalog' ? 'catalog' : (a.source === 'qq' ? 'qq' : 'nc');
+      openArtist(src, a.id, a);
     };
   });
 }
@@ -4523,7 +4637,7 @@ function renderSearchArtists() {
  * 只把 kind 换掉，让标题栏显示「歌手」。 */
 async function openArtist(src, id, fallback) {
   const f = fallback || {};
-  const srcName = src === 'qq' ? 'QQ 音乐' : '网易云';
+  const srcName = src === 'catalog' ? '本地曲库' : (src === 'qq' ? 'QQ 音乐' : '网易云');
   pdState = {
     kind: 'artist', id: String(id), name: f.name || '歌手', cover: f.cover || '',
     count: f.songCount || 0, creator: srcName, desc: '', play: null, list: []
@@ -4532,7 +4646,8 @@ async function openArtist(src, id, fallback) {
   renderPdHead();
   $('#pdList').innerHTML = '<div class="loading">正在加载歌手的热门歌曲…</div>';
 
-  const url = (src === 'qq' ? '/api/qq/artist-songs?id=' : '/api/nc/artist-songs?id=') + encodeURIComponent(id);
+  const url = (src === 'catalog' ? '/api/catalog/artist-songs?id='
+    : (src === 'qq' ? '/api/qq/artist-songs?id=' : '/api/nc/artist-songs?id=')) + encodeURIComponent(id);
   const r = await api(url).catch(e => ({ code: -1, message: '加载失败：' + (e.message || ''), list: [] }));
   if (String(pdState.id) !== String(id)) return;   // 期间已切到别的页面
   pdState.list = r.list || [];
@@ -4546,6 +4661,7 @@ async function openArtist(src, id, fallback) {
 
 /* 收藏 / 取消收藏搜索出来的歌单（按来源归到「网易云歌单」或「QQ 音乐歌单」分类） */
 async function toggleSaveSearchPlaylist(p) {
+  if (!p || p.source === 'catalog') return;   // 曲库歌单本身就是本地快照，无需收藏
   const from = p.source === 'qq' ? 'qq' : 'netease';
   const pid = String(p.plId || p.rawId || p.id || '');
   const idx = (library.playlists || []).findIndex(x => String(x.srcPlId) === pid && x.importedFrom === from);
@@ -4874,9 +4990,10 @@ function clearSearchBox() {
     searchKeyword = ''; lastSearchedKw = ''; searchPage = 1;
     clearTimeout(sgLiveTimer);
     // 清空要连带复位聚合状态，否则下次搜索会带着旧的列数据
-    mixState = { qq: [], nc: [], bili: [], more: { qq: true, nc: true, bili: true } };
-    plMix = { qq: [], nc: [], more: { qq: true, nc: true } };
-    window._searchResults = []; searchPlResults = [];
+    mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, qq: true, nc: true, bili: true } };
+    plMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true } };
+    arMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true }, err: { catalog: '', qq: '', nc: '' } };
+    window._searchResults = []; searchPlResults = []; searchArResults = [];
     srchMore = false; srchBusy = false; srchTotal = 0;
     const list = $('#searchList');
     if (list) { list.innerHTML = ''; list.style.display = ''; }

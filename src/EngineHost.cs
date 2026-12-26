@@ -52,6 +52,11 @@ namespace OrangeJuiceMusic
                 _engine.Register(cloud);
                 _engine.Register(licensed);
 
+                // 本地曲库 / 推荐（免登录）：推荐、歌单、歌手不再依赖平台登录态
+                var catalog = new CatalogService();
+                _engine.Register(catalog);
+                catalog.EnsureSync();
+
                 // 下载管理要能向云端/正版库取原始地址，所以放在它们之后构造
                 _engine.Register(new DownloadManager(cloud, licensed));
                 _engine.Register(new UpdateManager());
