@@ -3972,6 +3972,9 @@ async function nextRecBatch() {
   return rec;
 }
 
+/* 首次启动时曲库还要后台同步几十秒：榜单为空时先占位，每 8 秒重试（最多 8 次），
+ * 之后仍为空才退回平台榜单，避免首屏直接显示「读取失败」。 */
+let _discCatTries = 0;
 async function loadDiscoverMix() {
   const rank = $('#rankGrid'), nw = $('#newList'), pop = $('#popularList');
   if (!rank || !nw || !pop) return;
@@ -4011,6 +4014,7 @@ async function loadDiscoverMix() {
     const freshList = (fresh && fresh.list) || [];
     const gList = (gHot && gHot.list) || [];
     if (cnList.length || freshList.length || gList.length) {
+      _discCatTries = 0;
       if (hRank) hRank.querySelector('h2').textContent = '华语热门榜';
       if (hNew) hNew.querySelector('h2').textContent = '最新收录';
       if (hPop) hPop.querySelector('h2').textContent = '全球热门榜';
@@ -4022,6 +4026,22 @@ async function loadDiscoverMix() {
       return;
     }
   } catch (e) { /* 曲库还没同步好 → 走下面的平台兜底 */ }
+
+  /* 曲库尚未就绪（首次同步约 1 分钟）：先显示同步提示并定时重试，最多 8 次后再走平台兜底 */
+  if (view === 'discover' && _discCatTries < 8) {
+    _discCatTries++;
+    const wait = '<div class="loading">本地曲库首次同步中（约 1 分钟），稍后自动刷新…</div>';
+    rank.innerHTML = wait; nw.innerHTML = ''; pop.innerHTML = '';
+    if (hRank) hRank.querySelector('h2').textContent = '本地曲库';
+    if (hNew) hNew.querySelector('h2').textContent = '';
+    if (hPop) hPop.querySelector('h2').textContent = '';
+    if (note) note.style.display = 'none';
+    setTimeout(() => {
+      if (view === 'discover' && discoverMode() === 'mix') loadDiscoverMix();
+    }, 8000);
+    return;
+  }
+  _discCatTries = 0;
 
   /* ── 兜底：曲库为空时仍用平台榜单（QQ → 网易云 → B站） ── */
   if (hRank) hRank.querySelector('h2').textContent = 'QQ 音乐排行榜';

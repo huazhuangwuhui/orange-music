@@ -1417,7 +1417,8 @@ namespace OrangeJuiceMusic.Engine.Sources
             lock (_lock) ready = _data.Tracks.Count >= 20 && _data.Playlists.Count >= 2;
             if (ready) return;
             var task = SyncAsync(false);
-            try { await Task.WhenAny(task, Task.Delay(12000)); } catch { }
+            // 首次启动时容错：歌单快照约 15~20 秒就绪，先等 25 秒（只阻塞这一次首屏请求）
+            try { await Task.WhenAny(task, Task.Delay(25000)); } catch { }
         }
     }
 }
