@@ -74,6 +74,7 @@ namespace OrangeJuiceMusic
                 UpdateDragBarWidth();
                 // 启动即挂托盘图标：窗口句柄此时已就绪，用户一开软件就能在托盘看到橙汁图标
                 EnsureTray();
+                InitHotkeys();          // 全局快捷键：软件运行期间（含最小化到托盘）控制播放/切歌
                 WatchWakeSignal();       // 监听"再次启动"的唤醒信号，托盘隐藏时也能被叫出来
                 await BootAsync();
             };
@@ -114,6 +115,10 @@ namespace OrangeJuiceMusic
         private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
         {
             if (_reallyExit) return;      // 真的要走，放行
+
+            // 正在录制快捷键时先结束录制并恢复热键：接下来可能只是隐藏到托盘，
+            // 不恢复的话键盘会被钩子扣住、全局热键也停留在暂停状态。
+            CancelKeyCaptureIfActive();
 
             var (action, dontAsk) = ReadClosePref();
             App.Log("closing: action=" + action + " dontAsk=" + dontAsk);
@@ -308,6 +313,169 @@ namespace OrangeJuiceMusic
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hwnd);
 
+        /* ---------- 全局快捷键控制器 ----------
+         * 配置存在 library.json 的 settings.hotkeys：
+         *   { enabled: true, playPause: 'Ctrl+Alt+Space', prev: 'Ctrl+Alt+ArrowLeft', next: 'Ctrl+Alt+ArrowRight' }
+         * 用 RegisterHotKey 挂在主窗口 HWND 上：软件运行期间（含最小化到托盘、焦点在别的程序）全局有效。
+         * 偏好设置里改键 → 网页 postMessage({type:'hotkeys'}) → 立刻重新注册并把结果回执给 __hotkeyResult。 */
+        private HotkeyManager _hotkeys;
+        private KeyCaptureHook _keyCapture;   // 录制快捷键期间的键盘钩子（见 KeyCaptureHook.cs）
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer _captureTimer;   // 录制超时兜底：绝不把键盘一直扣住
+        private const string DefaultHkPlayPause = "Ctrl+Alt+Space";
+        private const string DefaultHkPrev = "Ctrl+Alt+ArrowLeft";
+        private const string DefaultHkNext = "Ctrl+Alt+ArrowRight";
+        // 最近一次生效的热键配置：录制期间会被暂停，取消/超时要按这份配置恢复
+        private bool _hkCfgEnabled = true;
+        private string _hkCfgPlayPause = DefaultHkPlayPause;
+        private string _hkCfgPrev = DefaultHkPrev;
+        private string _hkCfgNext = DefaultHkNext;
+
+        private (bool enabled, string playPause, string prev, string next) ReadHotkeyPref()
+        {
+            bool enabled = true;
+            string playPause = DefaultHkPlayPause, prev = DefaultHkPrev, next = DefaultHkNext;
+            try
+            {
+                var p = Path.Combine(EngineHost.DataDir, "library.json");
+                if (!File.Exists(p)) return (enabled, playPause, prev, next);
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(p));
+                if (doc.RootElement.TryGetProperty("settings", out var st) &&
+                    st.TryGetProperty("hotkeys", out var hk) &&
+                    hk.ValueKind == System.Text.Json.JsonValueKind.Object)
+                {
+                    if (hk.TryGetProperty("enabled", out var en))
+                        enabled = en.ValueKind != System.Text.Json.JsonValueKind.False;
+                    // 没写这个字段用默认值；写了空串 "" 表示用户主动清除，保持为空
+                    if (hk.TryGetProperty("playPause", out var a) && a.ValueKind == System.Text.Json.JsonValueKind.String) playPause = a.GetString() ?? "";
+                    if (hk.TryGetProperty("prev", out var b) && b.ValueKind == System.Text.Json.JsonValueKind.String) prev = b.GetString() ?? "";
+                    if (hk.TryGetProperty("next", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.String) next = c.GetString() ?? "";
+                }
+            }
+            catch (Exception ex) { App.Log("read hotkeys: " + ex.Message); }
+            return (enabled, playPause, prev, next);
+        }
+
+        /// <summary>重新注册热键并返回 JSON 回执（失败为 null）。</summary>
+        private string ApplyHotkeys(bool enabled, string playPause, string prev, string next)
+        {
+            try
+            {
+                if (_hotkeys == null)
+                {
+                    if (_hwnd == IntPtr.Zero) _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                    _hotkeys = new HotkeyManager(_hwnd, OnHotkeyPressed);
+                }
+                var res = _hotkeys.Apply(enabled, playPause, prev, next);
+                _hkCfgEnabled = enabled; _hkCfgPlayPause = playPause; _hkCfgPrev = prev; _hkCfgNext = next;
+                return res;
+            }
+            catch (Exception ex)
+            {
+                App.Log("hotkeys apply fail: " + ex.Message);
+                return null;
+            }
+        }
+
+        /* ---------- 录制快捷键（低级键盘钩子）----------
+         * 网页进入录制时发 {type:'hotkeys', capture:true, suspend:true}：
+         *   ① 先注销全局热键 —— 不然用户按到已注册的组合会被 WM_HOTKEY 抢走，录不进来；
+         *   ② 装键盘钩子 —— Ctrl+Space 这类组合会被输入法吞掉，网页 keydown 收不到，
+         *      低级钩子在输入法之前截到按键，翻译后经 window.__hotkeyCapture(...) 发给网页。
+         * 录制结束（保存/取消/失焦/关窗）或 60 秒超时都会卸钩子并恢复全局热键。 */
+        private const int KeyCaptureTimeoutSec = 60;
+
+        private void StartKeyCapture()
+        {
+            try
+            {
+                if (_keyCapture == null) _keyCapture = new KeyCaptureHook(OnCaptureKey);
+                _keyCapture.Start();
+                if (_captureTimer == null)
+                {
+                    _captureTimer = DispatcherQueue.CreateTimer();
+                    _captureTimer.Interval = TimeSpan.FromSeconds(KeyCaptureTimeoutSec);
+                    _captureTimer.IsRepeating = false;
+                    _captureTimer.Tick += (s, e) => OnCaptureTimeout();
+                }
+                _captureTimer.Stop();
+                _captureTimer.Start();
+            }
+            catch (Exception ex) { App.Log("keycapture start fail: " + ex.Message); }
+        }
+
+        private void EndKeyCapture()
+        {
+            try { _captureTimer?.Stop(); } catch { }
+            try { _keyCapture?.Stop(); } catch { }
+        }
+
+        /// <summary>钩子把按键翻译成和网页一致的 code / 修饰键，交给网页走同一套录制校验。</summary>
+        private void OnCaptureKey(string code, bool ctrl, bool alt, bool shift, bool win)
+        {
+            try
+            {
+                var ev = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    code,
+                    ctrlKey = ctrl,
+                    altKey = alt,
+                    shiftKey = shift,
+                    metaKey = win,
+                });
+                _ = CoreWebView2Execute("window.__hotkeyCapture && window.__hotkeyCapture(" + ev + ")");
+            }
+            catch (Exception ex) { App.Log("keycapture dispatch: " + ex.Message); }
+        }
+
+        /// <summary>录制超时兜底：卸钩子、恢复热键，并让网页退出录制状态。</summary>
+        private void OnCaptureTimeout()
+        {
+            App.Log("keycapture: 录制超时（" + KeyCaptureTimeoutSec + "s），自动结束并恢复热键");
+            EndKeyCapture();
+            try { _hotkeys?.Apply(_hkCfgEnabled, _hkCfgPlayPause, _hkCfgPrev, _hkCfgNext); } catch { }
+            _ = CoreWebView2Execute("window.__hotkeyCapture && window.__hotkeyCapture({code:'Escape',ctrlKey:false,altKey:false,shiftKey:false,metaKey:false})");
+        }
+
+        /// <summary>录制中关闭/隐藏窗口时调用：结束录制并立刻恢复全局热键，不能让键盘一直被钩子扣着。</summary>
+        private void CancelKeyCaptureIfActive()
+        {
+            try
+            {
+                bool hooked = _keyCapture != null && _keyCapture.IsActive;
+                bool timerOn = _captureTimer != null && _captureTimer.IsRunning;
+                if (!hooked && !timerOn) return;
+                App.Log("keycapture: 关闭时取消录制并恢复热键");
+                EndKeyCapture();
+                _hotkeys?.Apply(_hkCfgEnabled, _hkCfgPlayPause, _hkCfgPrev, _hkCfgNext);
+            }
+            catch (Exception ex) { App.Log("keycapture cancel: " + ex.Message); }
+        }
+
+        /// <summary>启动时按 library.json 里的设置注册热键（不弹提示，失败只记日志）。</summary>
+        private void InitHotkeys()
+        {
+            try
+            {
+                var (enabled, playPause, prev, next) = ReadHotkeyPref();
+                var res = ApplyHotkeys(enabled, playPause, prev, next);
+                App.Log("hotkeys init: enabled=" + enabled + " playPause=[" + playPause + "] prev=[" + prev + "] next=[" + next + "] → " + res);
+            }
+            catch (Exception ex) { App.Log("hotkeys init fail: " + ex.Message); }
+        }
+
+        /// <summary>WM_HOTKEY 回调：转成网页的 window.__mediaKey(...)，复用现有播放控制。</summary>
+        private void OnHotkeyPressed(string action)
+        {
+            try
+            {
+                App.Log("hotkey pressed: " + action);
+                // 'toggle' 是真·播放↔暂停；__mediaKey('play') 是"确保播放"，不能拿来切换
+                string fn = action == HotkeyManager.ActPlayPause ? "toggle" : action;
+                _ = CoreWebView2Execute("window.__mediaKey && window.__mediaKey('" + fn + "')");
+            }
+            catch (Exception ex) { App.Log("hotkey dispatch fail: " + ex.Message); }
+        }
+
         /// <summary>
         /// 托盘菜单命令：转成网页的既有动作，避免两套播放逻辑。
         /// playpause/prev/next 复用 window.__mediaKey；桌面歌词复用 __onDlClosed 的反向开关。
@@ -320,7 +488,9 @@ namespace OrangeJuiceMusic
                 switch (cmd)
                 {
                     case "playpause":
-                        _ = CoreWebView2Execute("window.__mediaKey && window.__mediaKey('play')");
+                        // 托盘菜单写的是「播放 / 暂停」，要用 toggle 才是真的切换；
+                        // __mediaKey('play') 只保证"变成播放"，正在放的时候不会暂停。
+                        _ = CoreWebView2Execute("window.__mediaKey && window.__mediaKey('toggle')");
                         break;
                     case "prev":
                         _ = CoreWebView2Execute("window.__mediaKey && window.__mediaKey('prev')");
@@ -712,6 +882,41 @@ namespace OrangeJuiceMusic
                                 }
                                 catch { }
                                 SaveClosePref(act, dontAsk);
+                                return;
+                            }
+                            // 偏好设置里改了全局快捷键：立刻重新注册，回执给网页（被占用/格式错误时提示用户）
+                            // 录制时（suspend:true）则先停掉全局热键并装键盘钩子，见 StartKeyCapture。
+                            case "hotkeys":
+                            {
+                                bool hkEn = true, capture = false, suspend = false; string hkPP = "", hkPv = "", hkNx = "";
+                                try
+                                {
+                                    using var dh = System.Text.Json.JsonDocument.Parse(json);
+                                    var rh = dh.RootElement;
+                                    if (rh.TryGetProperty("enabled", out var e1)) hkEn = e1.ValueKind != System.Text.Json.JsonValueKind.False;
+                                    if (rh.TryGetProperty("capture", out var e5)) capture = e5.ValueKind == System.Text.Json.JsonValueKind.True;
+                                    if (rh.TryGetProperty("suspend", out var e6)) suspend = e6.ValueKind == System.Text.Json.JsonValueKind.True;
+                                    if (rh.TryGetProperty("playPause", out var e2) && e2.ValueKind == System.Text.Json.JsonValueKind.String) hkPP = e2.GetString() ?? "";
+                                    if (rh.TryGetProperty("prev", out var e3) && e3.ValueKind == System.Text.Json.JsonValueKind.String) hkPv = e3.GetString() ?? "";
+                                    if (rh.TryGetProperty("next", out var e4) && e4.ValueKind == System.Text.Json.JsonValueKind.String) hkNx = e4.GetString() ?? "";
+                                }
+                                catch (Exception ex) { App.Log("hotkeys parse: " + ex.Message); }
+
+                                if (suspend)
+                                {
+                                    // 录制中：先停掉全局热键（不然按到已注册的组合会被 WM_HOTKEY 抢走），再装键盘钩子
+                                    try { _hotkeys?.Apply(false, "", "", ""); } catch { }
+                                    if (capture) StartKeyCapture();
+                                    App.Log("hotkeys <- web: 录制中 capture=" + capture);
+                                    return;
+                                }
+
+                                // 非录制消息（保存/取消录制/开关/恢复默认）：先卸钩子再按新配置注册
+                                EndKeyCapture();
+                                var hkRes = ApplyHotkeys(hkEn, hkPP, hkPv, hkNx);
+                                App.Log("hotkeys <- web: enabled=" + hkEn + " pp=[" + hkPP + "] prev=[" + hkPv + "] next=[" + hkNx + "] → " + hkRes);
+                                if (hkRes != null)
+                                    _ = CoreWebView2Execute("window.__hotkeyResult && window.__hotkeyResult(" + hkRes + ")");
                                 return;
                             }
                             case "openLocal":
@@ -1170,6 +1375,8 @@ namespace OrangeJuiceMusic
             App.Log("window closed, stopping engine");
             try { if (_smtc != null) { _smtc.IsEnabled = false; _smtc = null; } } catch { }
             try { _smtcPlayer?.Dispose(); } catch { }
+            try { EndKeyCapture(); _keyCapture?.Dispose(); _keyCapture = null; } catch { }
+            try { _hotkeys?.Dispose(); _hotkeys = null; } catch { }
             try { _lyric.Dispose(); } catch { }
             _engine.Dispose();
             // 释放单实例互斥量：窗口真正关掉后，下一次启动才能拿到它。

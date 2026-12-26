@@ -5,6 +5,8 @@
   --text:#f3ebe4; --sub:#9b8c82; --line:#2d251f; --hover:#2b211b; --green:#ff9522;
   --green-2:#f2780a; --shadow:0 18px 44px rgba(0,0,0,.55); --radius:14px;
   --accent-soft:rgba(255,149,34,.14); --glass:rgba(19,16,13,.82);
+  /* 告警（登录已过期 / 快捷键被占用）：深色与浅色主题都保证对比度 */
+  --warn:#ff9384; --warn-soft:rgba(255,111,92,.14); --warn-line:rgba(255,111,92,.38);
   /* 底部播放条高度：.app 的底部留白、歌词页与抽屉的下边界都跟着它走，
      改高度只改这一处，避免以前四处硬编码 82px 各改一遍 */
   --player-h:100px;
@@ -17,6 +19,7 @@
   --text:#221b16; --sub:#8b7d74; --line:#e9dfd6; --hover:#f5ece4; --green:#ef7a08;
   --green-2:#d26504; --shadow:0 14px 34px rgba(120,70,30,.14);
   --accent-soft:rgba(239,122,8,.12); --glass:rgba(255,255,255,.86);
+  --warn:#c23a2b; --warn-soft:rgba(214,69,55,.10); --warn-line:rgba(214,69,55,.32);
   --dr-grad:linear-gradient(108deg,#ffdcb6 0%,#ffe9d4 48%,#fff4e8 100%);
 }
 *{box-sizing:border-box;margin:0;padding:0}
@@ -313,6 +316,17 @@ button{cursor:pointer;border:0;background:none}
 .dl-color::-webkit-color-swatch-wrapper{padding:0}
 .dl-color::-webkit-color-swatch{border:none;border-radius:5px}
 .dl-color::-moz-color-swatch{border:none;border-radius:5px}
+
+/* 全局快捷键：设置行右侧的录制按钮 */
+.hk-head-acts{display:flex;align-items:center;gap:12px;flex-shrink:0}
+.hk-btn{min-width:172px;padding:7px 14px;text-align:center;font-size:12px;
+  font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+.hk-btn.empty{color:var(--sub);border-style:dashed}
+.hk-btn.off{opacity:.5}
+.hk-btn:disabled{opacity:.4;cursor:default}
+.hk-btn.capturing{border-color:var(--green);color:var(--green);background:var(--accent-soft);
+  animation:hkPulse 1.2s ease-in-out infinite}
+@keyframes hkPulse{0%,100%{opacity:1}50%{opacity:.62}}
 
 /* 歌词页 */
 .lyric-page{position:fixed;inset:0 0 var(--player-h) 212px;background:var(--panel);z-index:30;transform:translateY(102%);transition:transform .35s cubic-bezier(.2,.8,.2,1);overflow:hidden}
@@ -1413,6 +1427,15 @@ button .ico{pointer-events:none}
 
 .hub-status{font-size:11.5px;color:var(--sub);margin:10px 0 4px;min-height:32px;
   line-height:1.45;text-align:center;display:flex;align-items:center;justify-content:center}
+/* 登录已过期：扫码列顶部常驻的提醒（不会被轮询状态文案覆盖） */
+.hub-expired-tip{width:100%;margin:0 0 10px;padding:7px 9px;border-radius:8px;
+  font-size:11.5px;line-height:1.45;text-align:center;font-weight:600;
+  color:var(--warn);background:var(--warn-soft);border:1px solid var(--warn-line)}
+.hub-col.expired{border-color:var(--warn-line)}
+/* 单平台扫码弹窗里的过期提醒（与登录中心那条同款） */
+.qr-expired-tip{max-width:280px;margin:0 auto 10px;padding:7px 10px;border-radius:8px;
+  font-size:12px;line-height:1.45;font-weight:600;text-align:center;
+  color:var(--warn);background:var(--warn-soft);border:1px solid var(--warn-line)}
 .hub-acts{display:flex;gap:8px;margin-top:auto;padding-top:6px}
 .hub-acts .btn.tiny{padding:4px 10px;font-size:11.5px}
 /* 扫码被风控时的兜底操作区（浏览器登录 / 粘贴 Cookie） */

@@ -355,6 +355,22 @@
           <div class="setting-row"><div><b>锁定歌词</b><div class="sub">锁定后鼠标可穿透，不会挡住桌面操作</div></div>
             <label class="switch"><input type="checkbox" id="dlLock"><span>锁定</span></label>
           </div>
+          <!-- 全局快捷键：点右侧按钮后直接按组合键即录制；Backspace 清除；存在 settings.hotkeys，外壳读取后 RegisterHotKey -->
+          <div class="setting-row"><div><b>全局快捷键</b><div class="sub">软件开着时（包括最小化到托盘）按快捷键就能控制播放；点右侧按钮可重新录制，录制时按 Backspace 清除</div></div>
+            <div class="hk-head-acts">
+              <button class="btn tiny" id="hkReset" type="button">恢复默认</button>
+              <label class="switch"><input type="checkbox" id="hotkeyEnabled" checked><span>开启</span></label>
+            </div>
+          </div>
+          <div class="setting-row"><div><b>播放 / 暂停</b><div class="sub">切换当前歌曲的播放状态</div></div>
+            <button class="btn hk-btn" id="hkPlayPause" type="button" data-hk="playPause">未设置</button>
+          </div>
+          <div class="setting-row"><div><b>上一首</b><div class="sub">切到播放队列里的上一首歌</div></div>
+            <button class="btn hk-btn" id="hkPrev" type="button" data-hk="prev">未设置</button>
+          </div>
+          <div class="setting-row"><div><b>下一首</b><div class="sub">切到播放队列里的下一首歌</div></div>
+            <button class="btn hk-btn" id="hkNext" type="button" data-hk="next">未设置</button>
+          </div>
           <div class="setting-row"><div><b>主题</b><div class="sub">深色 / 浅色</div></div><button class="btn" id="settingTheme">切换主题</button></div>
           <div class="setting-row"><div><b>B 站登录</b><div class="sub" id="settingLogin">未登录</div></div><button class="btn" id="settingLoginBtn">扫码登录</button></div>
           <div class="setting-row"><div><b>网易云登录</b><div class="sub" id="ncSettingLogin">未登录</div></div><button class="btn" id="ncSettingLoginBtn">扫码登录</button></div>
@@ -484,6 +500,8 @@
     <div class="modal">
       <button class="modal-close" id="modalClose">×</button>
       <h3 id="loginTitle">扫码登录</h3>
+      <!-- 登录已过期（本地有旧凭证但平台已不认）：扫码弹窗里也常驻提醒，不能被轮询状态文案盖掉 -->
+      <div class="qr-expired-tip" id="qrExpiredTip" style="display:none">登录已过期，请重新扫码登录</div>
       <div class="qr-box" id="qrBox"><div class="qr-loading">正在获取二维码…</div></div>
       <div class="qr-status" id="qrStatus">请使用对应 App 扫描二维码</div>
       <button class="btn" id="qrRefresh">刷新二维码</button>

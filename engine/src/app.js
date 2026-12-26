@@ -123,7 +123,12 @@ async function api(path, opts) {
 }
 function saveLibrary() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => fetch('/api/library', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(library) }).catch(() => {}), 200);
+  saveTimer = setTimeout(() => { fetch('/api/library', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(library) }).catch(() => {}); }, 200);
+}
+/* 立刻落盘（不等 200ms 防抖）：改快捷键后外壳/进程可能马上退出，防抖没跑就丢了 */
+function saveLibraryNow() {
+  clearTimeout(saveTimer);
+  return fetch('/api/library', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(library) }).catch(() => {});
 }
 function isLiked(id) { return library.favorites.some(s => s.id === id); }
 function toggleLike(song) {
@@ -1365,7 +1370,10 @@ window.__trayOpenSettings = function () {
  * 外壳收到键盘媒体键/耳机线控后调用 window.__mediaKey(action)，转发到现有播放控制。 */
 window.__mediaKey = function (action) {
   try {
-    if (action === 'play' || action === 'pause') {
+    if (action === 'toggle') {
+      // 全局快捷键 / 托盘「播放 / 暂停」：真切换（正在放就暂停，暂停中了就继续）
+      togglePlay();
+    } else if (action === 'play' || action === 'pause') {
       // 明确指定播放/暂停，而不是 toggle：按系统播放键时要确保是播放态
       if (action === 'play' && audio.paused) togglePlay();
       else if (action === 'pause' && !audio.paused) togglePlay();
@@ -2535,6 +2543,8 @@ const HUB_SOURCES = [
 ];
 let hubPollers = {};
 let hubProfiles = {};
+let hubExpired = {};        // 各源「本地有凭证但平台已不认」（过期）：扫码面板同样要提醒并给二维码
+let hubExpiredNames = {};   // 过期账号上次的昵称，提示里带上方便确认是哪个号
 
 function hubStopAll() {
   Object.keys(hubPollers).forEach(k => { clearInterval(hubPollers[k]); delete hubPollers[k]; });
@@ -2559,11 +2569,24 @@ async function renderLoginHub() {
     api('/api/nc/status').catch(() => null),
     api('/api/qq/status').catch(() => null)
   ]);
+  /* 登录凭证过期（本地仍有 cookie、平台已经不再认可）：接口会回 expired=true。
+   * 扫码面板不能把它画成「已登录」——那样用户看到已登录、实际歌单/搜索全失效；
+   * 统一当作未登录：直接展示二维码，并在该列顶部明确标出「登录已过期，请重新扫码登录」。 */
+  hubExpired = {
+    bili: !!(b && b.logged && b.expired),
+    netease: !!(n && n.logged && n.expired),
+    qq: !!(q && q.logged && q.expired)
+  };
+  hubExpiredNames = {
+    bili: (b && b.profile && b.profile.name) || '',
+    netease: (n && n.profile && n.profile.name) || '',
+    qq: (q && q.profile && q.profile.name) || ''
+  };
   hubProfiles = {
-    bili: (b && b.profile) || null,
+    bili: (b && b.profile && !hubExpired.bili) ? b.profile : null,
     // 网易云登录后偶尔会短暂拿不到昵称资料（接口抖动），不能因此当成未登录去重拉二维码
-    netease: (n && n.logged) ? (n.profile || { name: '已登录用户' }) : null,
-    qq: (q && q.logged && q.profile) || null
+    netease: (n && n.logged && !hubExpired.netease) ? (n.profile || { name: '已登录用户' }) : null,
+    qq: (q && q.logged && q.profile && !hubExpired.qq) ? q.profile : null
   };
   // 顺手同步一下全局登录态，侧栏胶囊和其它页面的文案也一起更新
   biliProfile = hubProfiles.bili || biliProfile;
@@ -2588,8 +2611,13 @@ async function renderLoginHub() {
         + '<div class="hub-acts"><button class="btn tiny" data-hubout="' + s.key + '">退出登录</button></div>'
         + '</div>';
     }
-    return '<div class="hub-col" data-hub="' + s.key + '">'
+    return '<div class="hub-col' + (hubExpired[s.key] ? ' expired' : '') + '" data-hub="' + s.key + '">'
       + '<div class="hub-name"><i class="hub-dot"></i>' + esc(s.label) + '</div>'
+      + (hubExpired[s.key]
+        ? '<div class="hub-expired-tip" data-hubexpired="' + s.key + '">登录已过期'
+          + (hubExpiredNames[s.key] ? '（' + esc(hubExpiredNames[s.key]) + '）' : '')
+          + '，请重新扫码登录</div>'
+        : '')
       + '<div class="hub-qr" data-hubqr="' + s.key + '"><div class="qr-loading">正在获取二维码…</div></div>'
       + '<div class="hub-status" data-hubst="' + s.key + '">' + (s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫') + '</div>'
       + '<div class="hub-alt" data-hubalt="' + s.key + '"></div>'
@@ -2770,7 +2798,20 @@ async function openLogin(platform) {
   $('#loginModal').classList.add('show');
   // 先拉一次真实登录态：已登录就不再给二维码，避免“明明登录了还在扫码”的困惑
   await syncLoginUI();
-  const cur = isNC ? (ncLogged ? ncProfile : null) : (isQQ ? (qqLogged ? qqProfile : null) : biliProfile);
+  // QQ 本地凭证已过期：不能当"已登录"挡住扫码，直接给二维码，并在弹窗顶部常驻提醒
+  const qqExpired = isQQ && !!window._qqExpired;
+  const expTip = $('#qrExpiredTip');
+  if (expTip) {
+    if (qqExpired) {
+      const nm = (qqProfile && qqProfile.name) || '';
+      expTip.textContent = 'QQ 音乐登录已过期' + (nm ? '（' + nm + '）' : '') + '，请重新扫码登录';
+      expTip.style.display = 'block';
+    } else {
+      expTip.style.display = 'none';
+    }
+  }
+  const cur = isNC ? (ncLogged ? ncProfile : null)
+    : (isQQ ? (qqLogged && !qqExpired ? qqProfile : null) : biliProfile);
   if (cur && cur.name) {
     clearInterval(loginTimer); loginTimer = null;
     $('#qrBox').innerHTML = '<div class="qr-loading">当前账号已登录<br><b>' + esc(cur.name) + '</b></div>';
@@ -2779,6 +2820,11 @@ async function openLogin(platform) {
     return;
   }
   await refreshQR();
+  if (qqExpired) {
+    // refreshQR 写的是普通扫码提示；这里覆盖成过期提醒（之后轮询的 p.message 仍会正常刷新）
+    const st = $('#qrStatus');
+    if (st) st.textContent = 'QQ 音乐登录已过期，请重新扫码登录';
+  }
 }
 async function refreshQR() {
   clearInterval(loginTimer); loginTimer = null;
@@ -3306,7 +3352,222 @@ async function checkForUpdate() {
   }
 }
 
+/* ---------- 全局快捷键（设置页录制 → 外壳 RegisterHotKey） ----------
+ * 配置存在 library.settings.hotkeys：{ enabled, playPause, prev, next }。
+ * 键名用 KeyboardEvent.code 的原生名（Ctrl+Alt+Space / Ctrl+Alt+ArrowLeft …），存盘全 ASCII，
+ * C# 的 HotkeyManager 按同一套名字解析成 VK；显示时再由 hkLabel 翻成中文。
+ * 注册由外壳负责：改键后 postToShell({type:'hotkeys'}) 立刻生效，结果经 window.__hotkeyResult 回执。 */
+const HK_DEFAULTS = { enabled: true, playPause: 'Ctrl+Alt+Space', prev: 'Ctrl+Alt+ArrowLeft', next: 'Ctrl+Alt+ArrowRight' };
+const HK_ACTIONS = [
+  { key: 'playPause', el: '#hkPlayPause', name: '播放 / 暂停' },
+  { key: 'prev', el: '#hkPrev', name: '上一首' },
+  { key: 'next', el: '#hkNext', name: '下一首' }
+];
+const HK_KEY_LABEL = {
+  Space: '空格', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓',
+  Enter: '回车', Tab: 'Tab', Backspace: '退格', Delete: 'Del', Insert: 'Ins',
+  Home: 'Home', End: 'End', PageUp: 'PgUp', PageDown: 'PgDn',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`',
+  NumpadAdd: '小键盘+', NumpadSubtract: '小键盘-', NumpadMultiply: '小键盘*',
+  NumpadDivide: '小键盘/', NumpadDecimal: '小键盘.', NumpadEnter: '小键盘回车'
+};
+const HK_NAMED = new Set(['Space', 'Tab', 'Enter', 'Backspace', 'Delete', 'Insert', 'Home', 'End', 'PageUp', 'PageDown',
+  'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+  'Semicolon', 'Quote', 'Comma', 'Period', 'Slash', 'Backquote',
+  'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal', 'NumpadEnter']);
+let hkCapturing = null;   // 正在录制的动作 key（null = 没在录制）
+/* 应用内录制时由外壳的低级键盘钩子送键（见 window.__hotkeyCapture）：
+ * Ctrl+Space 会被系统输入法吞掉、网页原生 keydown 根本收不到（实测 keys=[]），
+ * 所以录制期间忽略原生 keydown，只认外壳送来的 {code, ctrlKey, altKey, shiftKey, metaKey}。 */
+let hkHostCapture = false;
+
+function hotkeyCfg() {
+  const h = (library.settings && library.settings.hotkeys) || {};
+  return {
+    enabled: h.enabled !== false,
+    playPause: typeof h.playPause === 'string' ? h.playPause : HK_DEFAULTS.playPause,
+    prev: typeof h.prev === 'string' ? h.prev : HK_DEFAULTS.prev,
+    next: typeof h.next === 'string' ? h.next : HK_DEFAULTS.next
+  };
+}
+function hkKeyLabel(tok) {
+  if (/^Key[A-Z]$/.test(tok)) return tok.slice(3);
+  if (/^Digit[0-9]$/.test(tok)) return tok.slice(5);
+  if (/^Numpad[0-9]$/.test(tok)) return '小键盘' + tok.slice(6);
+  return HK_KEY_LABEL[tok] || tok;
+}
+function hkLabel(binding) {
+  if (!binding) return '未设置';
+  return String(binding).split('+').map(t => hkKeyLabel(t)).join(' + ');
+}
+/* 与 C# HotkeyManager.TryKeyVk 支持的键名保持一致 */
+function hkSupportedCode(code) {
+  if (/^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-9]|2[0-4])|Numpad[0-9])$/.test(code)) return true;
+  return HK_NAMED.has(code);
+}
+function hkPostConfig() {
+  const c = hotkeyCfg();
+  // 不带 capture/suspend 的消息 = 外壳卸掉录制钩子并按这份配置（重新）注册全局热键
+  postToShell({ type: 'hotkeys', enabled: c.enabled, playPause: c.playPause, prev: c.prev, next: c.next });
+}
+function hkPost() {
+  saveLibraryNow();
+  hkPostConfig();
+}
+/* 开始/切换录制：外壳先注销全局热键（否则按到已注册的组合会被抢走），再装键盘钩子 */
+function hkStartCapture(key) {
+  hkCapturing = key;
+  hkHostCapture = hasWebView();
+  if (hkHostCapture) postToShell({ type: 'hotkeys', capture: true, suspend: true });
+  renderHotkeys();
+}
+/* 取消录制（Esc / 点别处 / 失焦 / 超时）：恢复全局热键，不改配置 */
+function hkEndCapture() {
+  if (!hkCapturing) return;
+  hkCapturing = null;
+  hkHostCapture = false;
+  renderHotkeys();
+  hkPostConfig();
+}
+function saveHotkeyCfg(patch) {
+  const c = Object.assign(hotkeyCfg(), patch);
+  library.settings.hotkeys = c;
+  return c;
+}
+function renderHotkeys() {
+  const c = hotkeyCfg();
+  const en = $('#hotkeyEnabled');
+  if (en) en.checked = c.enabled;
+  HK_ACTIONS.forEach(a => {
+    const btn = $(a.el);
+    if (!btn) return;
+    const cap = hkCapturing === a.key;
+    btn.classList.toggle('capturing', cap);
+    btn.classList.toggle('empty', !cap && !c[a.key]);
+    btn.classList.toggle('off', !cap && !c.enabled);
+    btn.textContent = cap ? '请按下组合键…' : hkLabel(c[a.key]);
+  });
+}
+window.__hotkeyResult = function (res) {
+  try {
+    if (!res) return;
+    const failed = res.failed || [];
+    if (failed.length) {
+      const names = { playpause: '播放 / 暂停', prev: '上一首', next: '下一首' };
+      const why = f => f.code === 1409 ? '已被其他程序占用'
+        : (f.code === 0 ? '系统不认识这个按键' : '注册失败（错误 ' + f.code + '）');
+      toast('快捷键没生效：' + failed.map(f => names[f.action] + ' ' + why(f)).join('；'));
+    }
+    // 全部成功不弹：改键/开关时调用方已提示，重复弹会盖掉上一条
+  } catch (e) {}
+};
+function bindHotkeys() {
+  const en = $('#hotkeyEnabled');
+  if (!en && !$('#hkPlayPause')) return;
+  if (en) en.onchange = () => {
+    const c = saveHotkeyCfg({ enabled: en.checked });
+    renderHotkeys();
+    hkPost();
+    toast(c.enabled ? '全局快捷键已开启' : '全局快捷键已关闭');
+  };
+  const reset = $('#hkReset');
+  if (reset) reset.onclick = () => {
+    saveHotkeyCfg({ enabled: true, playPause: HK_DEFAULTS.playPause, prev: HK_DEFAULTS.prev, next: HK_DEFAULTS.next });
+    hkCapturing = null;
+    hkHostCapture = false;
+    renderHotkeys();
+    hkPost();
+    toast('已恢复默认快捷键');
+  };
+  HK_ACTIONS.forEach(a => {
+    const btn = $(a.el);
+    if (!btn) return;
+    btn.onclick = () => {
+      if (!hasWebView()) { toast('全局快捷键需要在应用里使用'); return; }
+      if (hkCapturing === a.key) { hkEndCapture(); return; }
+      hkStartCapture(a.key);
+    };
+  });
+  // 点录制按钮以外的地方：取消录制
+  document.addEventListener('mousedown', e => {
+    if (!hkCapturing) return;
+    const t = e.target;
+    if (t && t.closest && t.closest('.hk-btn')) return;
+    hkEndCapture();
+  }, true);
+  // 窗口失焦 / 页面卸载：取消录制，别让外壳的键盘钩子和「热键暂停」状态留着
+  window.addEventListener('blur', () => { if (hkCapturing) hkEndCapture(); });
+  window.addEventListener('pagehide', () => { if (hkCapturing) hkEndCapture(); });
+  // 应用内：外壳低级键盘钩子送来的按键（Ctrl+Space 被输入法吞掉时也能录）
+  window.__hotkeyCapture = function (ev) { if (hkCapturing && ev) hkApplyKey(ev); };
+  // 普通浏览器兜底（没有外壳）：直接用原生按键事件
+  window.addEventListener('keydown', e => {
+    if (!hkCapturing || hkHostCapture) return;
+    // 录制中吞掉所有按键：不然空格会触发播放、Alt+← 会触发页面切歌
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.repeat) return;
+    hkApplyKey(e);
+  }, true);
+  window.addEventListener('keyup', e => {
+    if (!hkCapturing || hkHostCapture) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  renderHotkeys();
+}
+
+/* 录制中的一个按键：校验组合、查重、保存并通知外壳。
+ * 传入对象只需 {code, ctrlKey, altKey, shiftKey, metaKey}（原生事件与外壳钩子事件通用）。 */
+function hkApplyKey(e) {
+  const code = e.code || '';
+  // 只按了修饰键（Ctrl/Alt/Shift/Win 本身）：继续等主键，不结束录制
+  if (/^(Control|Alt|Shift|Meta)(Left|Right)$/.test(code)) return;
+  const cur = HK_ACTIONS.find(x => x.key === hkCapturing);
+  if (!cur) { hkEndCapture(); return; }
+  if (code === 'Escape') { hkEndCapture(); return; }
+  const noMod = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+  // 无修饰键的 Backspace / Delete = 清除这个动作的快捷键
+  if (noMod && (code === 'Backspace' || code === 'Delete')) {
+    saveHotkeyCfg({ [cur.key]: '' });
+    hkCapturing = null;
+    hkHostCapture = false;
+    renderHotkeys();
+    hkPost();
+    toast('已清除「' + cur.name + '」的快捷键');
+    return;
+  }
+  const parts = [];
+  if (e.ctrlKey) parts.push('Ctrl');
+  if (e.altKey) parts.push('Alt');
+  if (e.shiftKey) parts.push('Shift');
+  if (e.metaKey) parts.push('Win');
+  const isFn = /^F([1-9]|1[0-9]|2[0-4])$/.test(code);
+  // 和 C# 侧同规则：裸键只允许 F1~F24，单 Shift 也不行（否则会拦下全系统的正常打字）
+  if (!parts.length && !isFn) { toast('快捷键至少要带 Ctrl / Alt / Shift / Win 之一（F1~F12 可单独用）'); return; }
+  if (parts.length === 1 && parts[0] === 'Shift' && !isFn) { toast('单用 Shift 会挡住正常打字，请再加上 Ctrl 或 Alt'); return; }
+  if (!hkSupportedCode(code)) { toast('这个按键不支持，换一个试试'); return; }
+  // 系统/浏览器保留的组合：注册也会被拒，或会干扰正常操作，干脆不让录
+  const risky = code === 'F5' || code === 'F11' || code === 'F12'
+    || (e.altKey && (code === 'Tab' || code === 'F4'))
+    || (e.ctrlKey && !e.altKey && !e.shiftKey && ['KeyW', 'KeyR', 'KeyT', 'KeyN', 'KeyP', 'KeyS', 'KeyF'].indexOf(code) >= 0)
+    || (e.metaKey && (code === 'KeyL' || code === 'KeyD' || code === 'KeyE' || code === 'KeyR' || code === 'Tab'));
+  if (risky) { toast('这个组合被系统或浏览器占用，换一个吧'); return; }
+  parts.push(code);
+  const combo = parts.join('+');
+  const conflict = HK_ACTIONS.find(x => x.key !== cur.key && hotkeyCfg()[x.key] === combo);
+  if (conflict) { toast('「' + combo + '」已经分配给「' + conflict.name + '」了'); return; }
+  saveHotkeyCfg({ [cur.key]: combo });
+  hkCapturing = null;
+  hkHostCapture = false;
+  renderHotkeys();
+  hkPost();
+  toast('「' + cur.name + '」已设为 ' + hkLabel(combo));
+}
+
 function syncSettings() {
+  renderHotkeys();
   $('#settingQuality').value = String(library.settings.quality || 80);
   const picked = radioSourceKeys();
   $$('#radioSourceGroup input[type=checkbox]').forEach(cb => { cb.checked = picked.indexOf(cb.value) >= 0; });
@@ -4565,6 +4826,7 @@ function bind() {
   };
   $('#btnTheme').onclick = () => { library.settings.theme = library.settings.theme === 'dark' ? 'light' : 'dark'; applyTheme(); saveLibrary(); };
   $('#settingTheme').onclick = $('#btnTheme').onclick;
+  bindHotkeys();   // 全局快捷键录制 / 开关 / 恢复默认
 
   // 输入即联想（不再自动搜索，回车或点条目才搜索，与 QQ 音乐一致）
   $('#searchInput').addEventListener('input', e => {
