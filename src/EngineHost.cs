@@ -41,6 +41,7 @@ namespace OrangeJuiceMusic
                 Environment.SetEnvironmentVariable("CZ_DATA", DataDir);
 
                 SeedData();
+                ClearCachesOnVersionChange();
 
                 _engine = new CzEngine(0);
 
@@ -92,6 +93,62 @@ namespace OrangeJuiceMusic
                 }
             }
             catch (Exception ex) { App.Log("seed 失败 " + ex.Message); }
+        }
+
+        /// <summary>
+        /// 版本变了就清缓存（用户要求：每次更新都自动清，别再吃旧版本/旧数据的亏）。
+        /// 只清「可再生的缓存」：图片/歌词缓存、下载缓存、Edge 登录用的临时 profile；
+        /// 用户数据（登录 cookie、library.json、catalog.json、下载成品）一律不动。
+        /// 用一个小文件记住上次启动的版本号，升级后第一次启动发现不一致才清，平时不白清。
+        /// </summary>
+        private static void ClearCachesOnVersionChange()
+        {
+            try
+            {
+                var verFile = Path.Combine(DataDir, "last-version.txt");
+                var cur = ReadCurrentVersion();
+                var last = File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "";
+                if (cur.Length == 0 || cur == last) return;
+
+                ClearCacheDirs();
+                File.WriteAllText(verFile, cur);
+                App.Log("cache: 版本变化 " + (last.Length == 0 ? "(首次)" : last) + " → " + cur + "，已清缓存");
+            }
+            catch (Exception ex) { App.Log("清缓存失败 " + ex.Message); }
+        }
+
+        private static string ReadCurrentVersion()
+        {
+            try
+            {
+                var f = Path.Combine(EngineDir, "version.txt");
+                if (File.Exists(f)) return File.ReadAllText(f).Trim();
+            }
+            catch { }
+            try
+            {
+                var f = Path.Combine(AppContext.BaseDirectory, "version.txt");
+                if (File.Exists(f)) return File.ReadAllText(f).Trim();
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>清可再生的缓存目录（不删用户数据）。</summary>
+        public static void ClearCacheDirs()
+        {
+            try
+            {
+                var cache = Path.Combine(DataDir, "cache");
+                if (Directory.Exists(cache)) Directory.Delete(cache, true);
+            }
+            catch (Exception ex) { App.Log("清 cache 失败 " + ex.Message); }
+            try
+            {
+                var edge = Path.Combine(DataDir, "edge-profile");
+                if (Directory.Exists(edge)) Directory.Delete(edge, true);
+            }
+            catch (Exception ex) { App.Log("清 edge-profile 失败 " + ex.Message); }
         }
 
         public void Dispose()

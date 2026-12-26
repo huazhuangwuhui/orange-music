@@ -6037,6 +6037,8 @@ function initDrNav() {
 async function init() {
   const lib = await api('/api/library');
   library = Object.assign(library, lib || {});
+  /* 换源缓存（song._altBvid 等）只活在内存里，不落盘；每次启动/刷新都是干净的。
+   * 如果哪天把换源结果做成了持久化，记得在这里带版本号做校验，别让旧算法留下的错配继续生效。 */
   library.settings = Object.assign({ theme: 'dark', quality: 80, radioSource: ['qq', 'nc', 'bili'], eqGains: EQ_PRESETS['原声'].slice(), eqEnabled: false }, library.settings || {});
   if (!Array.isArray(library.settings.eqGains)) library.settings.eqGains = EQ_PRESETS['原声'].slice();
   ['favorites', 'history', 'playlists', 'searchHistory'].forEach(k => { if (!Array.isArray(library[k])) library[k] = []; });

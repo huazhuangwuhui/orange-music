@@ -96,6 +96,20 @@ try {
 $now = Get-AppxPackage -Name $pkgName -ErrorAction SilentlyContinue
 if (-not $now) { Fail '安装命令已执行，但系统里查不到该应用包。' }
 
+# ---------- 3b/4 清掉旧版本留下的运行缓存（每次更新自动清，避免旧数据串进来） ----------
+# 只清可再生的缓存：图片/歌词缓存、Edge 登录用 profile、旧版残留进程；
+# 登录态与用户数据（cookies / library / catalog / downloads）不动，程序启动时也会按版本号再清一次。
+try {
+  $czData = Join-Path $env:LOCALAPPDATA 'OrangeJuiceMusic\data'
+  foreach ($d in @('cache', 'edge-profile')) {
+    $p = Join-Path $czData $d
+    if (Test-Path -LiteralPath $p) {
+      Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Write-Host '  [3b/4] 已清旧版本缓存（图片/歌词缓存、登录临时 profile）。'
+} catch { }
+
 # ---------- 4/4 创建桌面快捷方式 ----------
 Write-Host '  [4/4] 创建桌面快捷方式…'
 
