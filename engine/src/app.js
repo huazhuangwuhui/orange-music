@@ -62,7 +62,7 @@ window.addEventListener('unhandledrejection', e => {
 let library = {
   favorites: [], history: [], playlists: [],
   /* 播放行为统计：songId -> { plays, sec, dur, done, skips, last }
-   * 为什么需要它：音源 A/音源 B 的排序模型核心信号就是"完播/收藏/跳过"，
+   * 为什么需要它：网易云/QQ 音乐的排序模型核心信号就是"完播/收藏/跳过"，
    * 只有听歌列表（history 是去重的最近 100 首）没法区分"听了 3 秒跳掉"和"完整听了五遍"。
    * 这是每日推荐算子的主要输入。 */
   behavior: {},
@@ -142,13 +142,13 @@ function toggleLike(song) {
   saveLibrary(); updateLikeUI(); renderCurrentViews();
 }
 /* ==================== 每日推荐 ====================
- * 设计依据（音源 B 算法备案 + Spotify Discover Weekly）：
+ * 设计依据（QQ 音乐算法备案 + Spotify Discover Weekly）：
  *
  * 1) 「必须过滤掉已经播放/收藏过的曲目」—— Spotify 的硬约束，也是用户最直接的诉求：
  *    推了一堆《七里香》《发如雪》这种听烂的老歌，等于没推荐。
- * 2) 「相似歌手召回」—— 音源 B 备案里明确的一路召回：
+ * 2) 「相似歌手召回」—— QQ 音乐备案里明确的一路召回：
  *    用用户歌单里的歌手，扩展到"相似歌手"，而不是原歌手本人的热门老歌。
- * 3) 「头部热门需要干预」—— 音源 B 自己承认的问题，解法是「听感相似」优先于「热度」。
+ * 3) 「头部热门需要干预」—— QQ 音乐自己承认的问题，解法是「听感相似」优先于「热度」。
  * 4) 排序目标是「是否收藏/完播」，不是「是否热门」。
  *
  * 因此本实现的三路召回是：
@@ -158,7 +158,7 @@ function toggleLike(song) {
  * 三路召回结果统一过 knownSongs 硬过滤 → 排序（相似度+热度+探索）→ 多样性配额
  */
 
-const REC_SIZE = 30;            // 每日 30 首（对齐音源 B「每日 30 首」）
+const REC_SIZE = 30;            // 每日 30 首（对齐QQ 音乐「每日 30 首」）
 const REC_ARTIST_CAP = 3;       // 同一歌手最多 3 首
 const REC_RECENT_DAYS = 14;     // 14 天内播过的不再推（已知库已挡住所有听过的，这里只是加强）
 const REC_HALF_LIFE_DAYS = 21;  // 画像时间衰减半衰期
@@ -286,7 +286,7 @@ function buildProfile() {
   return { artistScore, topArtists: sorted.slice(0, 24) };
 }
 
-/* ============ 路 A：相似歌手召回（音源 B「相似歌手」） ============
+/* ============ 路 A：相似歌手召回（QQ 音乐「相似歌手」） ============
  * 关键点：只推"相似歌手本人的歌"，不推偏好歌手自己的（那些早听腻了）。
  * 相似歌手来源（本地可得，不依赖需要登录的 simi 接口）：
  *   ① 歌单/收藏里的合唱歌手（合作者往往风格接近）
@@ -548,7 +548,7 @@ async function buildDailyRecommend(force = false, opts) {
   if (_recBuilding) return _recBuilding;
 
   _recBuilding = (async () => {
-    /* 本地曲库推荐优先：数据来自免登录开放接口，QQ/音源 A 登录过期也能出结果。
+    /* 本地曲库推荐优先：数据来自免登录开放接口，QQ/网易云登录过期也能出结果。
      * 曲库还没同步好（首启几十秒内）才回落到下面的平台三路召回旧算法。 */
     const catRec = await buildCatalogRecommend(force, keepCache, today);
     if (catRec) return catRec;
@@ -720,7 +720,11 @@ function updateLikeUI() {
 /* ---------- 视图切换 ---------- */
 const views = ['discover', 'search', 'favorite', 'history', 'playlists', 'bili-fav', 'nc-fav', 'qq-fav', 'pl-detail', 'comments', 'mv', 'downloads', 'eq', 'settings'];
 let viewBefore = '';   // 记录上一个视图，用来判断「离开 MV 页」要不要停视频
+let cloudTab = 'qq-fav';   // 云端歌单页内当前分类：qq-fav = QQ 音乐歌单 / nc-fav = 网易云歌单
 function go(v, push = true) {
+  // 侧栏「云端歌单」是合并入口：落到页内当前分类（默认 QQ 音乐歌单），
+  // 内部仍复用原来的 qq-fav / nc-fav 两个视图 id，登录态刷新等既有逻辑无需改动。
+  if (v === 'cloud') v = cloudTab || 'qq-fav';
   if (!views.includes(v)) return;
   if (push && v !== view) { viewStack = viewStack.slice(0, viewPos + 1); viewStack.push(v); viewPos = viewStack.length - 1; }
   // 离开 MV 页必须停视频（否则会一直后台播放、还占着带宽）
@@ -729,9 +733,10 @@ function go(v, push = true) {
   // ② 进入搜索以外的"换场景"操作时也不停 —— 真正的停止由用户点暂停或切歌触发。
   if (view === 'mv' && v !== 'mv' && typeof leaveMvStage === 'function') leaveMvStage();
   view = v;
+  if (v === 'qq-fav' || v === 'nc-fav') cloudTab = v;
   views.forEach(x => { const el = $('#view-' + x); if (el) el.style.display = x === v ? '' : 'none'; });
   $$('.nav-item').forEach(b => {
-    const on = b.dataset.view === v;
+    const on = b.dataset.view === ((v === 'qq-fav' || v === 'nc-fav') ? 'cloud' : v);
     b.classList.toggle('active', on);
     if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
@@ -756,10 +761,10 @@ function forward() { if (viewPos < viewStack.length - 1) { viewPos++; go(viewSta
 function songRow(s, i, listName) {
   const playing = current && current.id === s.id;
   const liked = isLiked(s.id);
-  // 来源小标签：让用户一眼看出这首歌来自哪个平台（音源 C 源不标，避免满屏都是）
+  // 来源小标签：让用户一眼看出这首歌来自哪个平台（B 站源不标，避免满屏都是）
   const src = songSource(s);
-  const alt = s._altBvid ? '<span class="src-tag alt" title="原平台放不了，已换到音源 C">换源</span>' : '';
-  const tagText = src === 'netease' ? '音源 A' : (src === 'qq' ? '音源 B' : (src === 'catalog' ? '曲库' : ''));
+  const alt = s._altBvid ? '<span class="src-tag alt" title="原平台放不了，已换到B站">换源</span>' : '';
+  const tagText = src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ' : (src === 'catalog' ? '曲库' : ''));
   const tag = tagText ? '<span class="src-tag">' + tagText + '</span>' : '';
   return '<div class="song-row' + (playing ? ' playing' : '') + '" data-id="' + esc(s.id) + '" data-list="' + listName + '" data-i="' + i + '">' +
     '<div class="idx">' + (playing ? ico('music') : String(i + 1).padStart(2, '0')) + '</div>' +
@@ -842,7 +847,7 @@ function getList(name) {
 /* ---------- 歌曲来源判定（唯一入口，别在别处另写一套） ---------- *
  * 每首歌都带「原始来源」，播放时**永远优先用原平台的源**：
  *   原平台能播 → 直接用，画质/歌词/音质都是原生的；
- *   原平台放不了（没版权/没会员/下架）→ 才用歌名去音源 C 找替代（playViaBiliFallback）。
+ *   原平台放不了（没版权/没会员/下架）→ 才用歌名去B 站找替代（playViaBiliFallback）。
  * 判定优先级：originSource（导入时显式写的）> source > id 前缀 > 默认 bili。
  */
 function songSource(song) {
@@ -861,18 +866,18 @@ function songSource(song) {
 }
 function sourceLabel(src) {
   if (src === 'catalog') return '曲库（公开音源）';
-  return src === 'netease' ? '音源 A' : (src === 'qq' ? '音源 B' : '音源 C');
+  return src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ 音乐' : 'B 站');
 }
 
-/* ---------- 换源：原平台放不了就去音源 C 找 ---------- *
- * 私人使用场景：音源 A/QQ 歌单里没版权、没会员的歌，用歌名去音源 C 找同款播放。
+/* ---------- 换源：原平台放不了就去B 站找 ---------- *
+ * 私人使用场景：网易云/QQ 歌单里没版权、没会员的歌，用歌名去B 站找同款播放。
  * 引擎侧用「书名号 + 歌名/歌手 + 时长」综合评分挑选（见 bili-core.js findByTitle），
  * 这里只负责：请求候选 → 逐个试能否拿到音源 → 成功就换过去。
  * 换源结果会记在 song 上（_altBvid），同一首重复播放就不用再搜一次。
  */
 async function playViaBiliFallback(song) {
   if (!song || !song.id) return false;
-  // 本来就是音源 C 源的不用换（音源 C 自己放不出来说明视频本身有问题）
+  // 本来就是B 站源的不用换（B 站自己放不出来说明视频本身有问题）
   if (songSource(song) === 'bili') return false;
 
   try {
@@ -924,14 +929,14 @@ async function playViaBiliFallback(song) {
       song._altScore = c._score;
       audio.src = pr.src;
       audio.currentTime = 0;
-      $('#qualityTag').textContent = fmtQuality(pr.quality) + '·音源 C';
+      $('#qualityTag').textContent = fmtQuality(pr.quality) + '·B 站';
       wantPlay = true;
       audio.play().catch(() => toast('浏览器阻止了自动播放，请再点一次播放'));
-      // 歌词改用这首音源 C 视频的（原平台歌词可能对不上，音源 C 这边按标题重新匹配）
+      // 歌词改用这首B 站视频的（原平台歌词可能对不上，B 站这边按标题重新匹配）
       loadLyrics(c.bvid || c.id, cid, c.title, c.author, false, (c.durationSec || 0) * 1000, false);
       renderCurrentViews();
-      refreshCommentCount(song);   // 评论/评论数跟着换到的这条音源 C 视频走
-      toast('已切换到音源 C：' + String(c.title || '').slice(0, 24));
+      refreshCommentCount(song);   // 评论/评论数跟着换到的这条B 站视频走
+      toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
       return true;
     }
   } catch (e) { }
@@ -977,20 +982,20 @@ async function playSong(song, list, index) {
   // 应用这首歌的响度增益（没测过就先按 1 播，后台采样后自动修正）
   applyLoudGain(song);
   toast('正在解析音源：' + String(song.title || '').slice(0, 20));
-  // 统一按「原始来源」判定：音源 A 的歌优先用音源 A 解析，QQ 的优先用 QQ，
-  // 只有原平台解析失败才在下面走音源 C 换源
+  // 统一按「原始来源」判定：网易云的歌优先用网易云解析，QQ 的优先用 QQ，
+  // 只有原平台解析失败才在下面走B 站换源
   const src = songSource(song);
   const isNC = src === 'netease';
   const isQQ = src === 'qq';
   let res, cid = song.cid || 0;
   const q = library.settings.quality || 80;
   if (src === 'catalog') {
-    /* 曲库只提供元数据；播放统一按「歌名 + 歌手」去音源 C 找同款音源（用户本意就是走音源 C）。
+    /* 曲库只提供元数据；播放统一按「歌名 + 歌手」去B 站找同款音源（用户本意就是走B 站）。
      * playViaBiliFallback 会记住换源结果，同一首之后直接复用。 */
     probeMv(song);
     renderDrawer(); renderCurrentViews();
     const ok = await playViaBiliFallback(song);
-    if (!ok) toast('音源 C 没找到可用音源：' + String(song.title || '').slice(0, 20));
+    if (!ok) toast('B 站没找到可用音源：' + String(song.title || '').slice(0, 20));
     return;
   }
   if (isQQ) {
@@ -1011,14 +1016,14 @@ async function playSong(song, list, index) {
     res = await api('/api/playurl?bvid=' + encodeURIComponent(song.id) + '&cid=' + cid + '&qn=' + (Number(q) || 80));
   }
   if (!res || res.code !== 0) {
-    // ⭐ 音源放不出来（没版权/没会员/已下架）→ 自动去音源 C 找同名歌曲替代
-    toast((res && res.message) || '音源解析失败，正在寻找替代音源…');
+    // ⭐ 音源放不出来（没版权/没会员/已下架）→ 自动去B 站找同名歌曲替代
+    toast((res && res.message) || '音源解析失败，正在从 B 站找替代源…');
     loadLyrics(song.id, cid, song.title, song.author, isNC, song.durationMs, isQQ);
     refreshCommentCount(song);
     probeMv(song);
     renderDrawer(); renderCurrentViews();
     const ok = await playViaBiliFallback(song);
-    if (!ok) toast('音源 C 也没找到可用音源：' + String(song.title || '').slice(0, 20));
+    if (!ok) toast('B 站也没找到可用音源：' + String(song.title || '').slice(0, 20));
     return;
   }
   audio.src = res.src;
@@ -1055,7 +1060,7 @@ function updatePlayerUI() {
   const s = current;
   if (!s) { const b = $('#cmCount'); if (b) b.textContent = ''; }
   $('#pTitle').textContent = s ? s.title : '还没有播放的歌曲';
-  $('#pArtist').textContent = s ? s.author : '发现好音乐';
+  $('#pArtist').textContent = s ? s.author : '从 B 站发现好音乐';
   $('#pCover').style.backgroundImage = s && s.pic ? 'url("' + pic(s.pic) + '")' : '';
   $('#lyricTitle').textContent = s ? s.title : '—';
   $('#lyricArtist').textContent = s ? s.author : '—';
@@ -1068,7 +1073,7 @@ function updatePlayerUI() {
     if (s) {
       const origin = songSource(s);
       if (s._altBvid) {
-        srcName = sourceLabel(origin) + ' → 音源 C（换源）';
+        srcName = sourceLabel(origin) + ' → B 站（换源）';
       } else {
         srcName = sourceLabel(origin);
       }
@@ -1154,12 +1159,12 @@ function togglePlay() {
 }
 let radioBusy = false;
 /* 「随便听听」的音源策略，可在设置里改：
- *   mix 多源混合 / bili 仅音源 C / qq 仅QQ / nc 仅音源 A
+ *   mix 多源混合 / bili 仅B 站 / qq 仅QQ / nc 仅网易云
  * 混合模式下每次随机挑一个源，保证听感不会永远卡在同一个平台。 */
 const RADIO_SOURCES = {
-  bili: { name: '音源 C', url: () => '/api/radio', pick: r => (r && r.list) || [] },
-  nc: { name: '音源 A', url: () => '/api/nc/recommend', pick: r => (r && r.songs) || [] },
-  qq: { name: '音源 B', url: () => '/api/qq/toplist?id=26&n=30', pick: r => (r && r.list) || [] },
+  bili: { name: 'B 站', url: () => '/api/radio', pick: r => (r && r.list) || [] },
+  nc: { name: '网易云', url: () => '/api/nc/recommend', pick: r => (r && r.songs) || [] },
+  qq: { name: 'QQ 音乐', url: () => '/api/qq/toplist?id=26&n=30', pick: r => (r && r.list) || [] },
 };
 /* 用户勾选的音源集合（多选）。兼容老数据：
  * 旧版 radioSource 是 'mix'/'bili'/'qq'/'nc' 单值字符串，这里统一转成数组。 */
@@ -1535,7 +1540,7 @@ function stopDlTicker() {
   if (dlTickTimer) { clearInterval(dlTickTimer); dlTickTimer = null; }
 }
 /* 音源降级契约：歌词多级兜底。
- * 原音源（QQ/音源 A/音源 C）拿不到歌词时，统一用「歌名 + 歌手 + 时长」去音源 A 曲库匹配。
+ * 原音源（QQ/网易云/B 站）拿不到歌词时，统一用「歌名 + 歌手 + 时长」去网易云曲库匹配。
  * 时长是防止匹配到同名翻唱/串烧的最可靠依据，必须带上。 */
 async function matchLyricFallback(title, author, durationMs) {
   if (!title) return null;
@@ -1560,18 +1565,18 @@ async function loadLyrics(id, cid, title, author, isNCExplicit, durationMs, isQQ
     r = await api('/api/qq/lyric?id=' + encodeURIComponent(String(id).replace(/^qq-/, '')));
     via = 'qq';
   } else if (isNC) {
-    // 音源 A 接口要纯数字 id，传入的可能是 'nc-509781655' 形式，必须去掉前缀
+    // 网易云接口要纯数字 id，传入的可能是 'nc-509781655' 形式，必须去掉前缀
     r = await api('/api/nc/lyric?id=' + encodeURIComponent(String(id).replace(/^nc-/, '')));
     via = 'netease';
   } else {
-    /* 音源 C 源不用视频 CC 字幕当歌词。
+    /* B 站源不用视频 CC 字幕当歌词。
      * CC 字幕是视频内容本身（开箱、解说、剧情片段），跟这首歌没关系：
      * 实测播放「轨迹」时，字幕页面显示的是某段开锁视频的对白
      * （「兄弟们啊」「来开锁了」「你看我这款锁能不能开啊」），用户直接反馈了这个问题。
-     * 所以音源 C 源也统一走「歌名 + 歌手 + 时长」到正版曲库匹配，匹配不到就明说没歌词。 */
+     * 所以B 站源也统一走「歌名 + 歌手 + 时长」到正版曲库匹配，匹配不到就明说没歌词。 */
     r = null; via = '';
   }
-  // 统一降级：任何音源歌词为空都走匹配兜底（原来的音源 C 专属逻辑扩展到 QQ/音源 A）
+  // 统一降级：任何音源歌词为空都走匹配兜底（原来的B 站专属逻辑扩展到 QQ/网易云）
   if (!((r && r.lines) || []).length && title) {
     $('#lyricLines').innerHTML = '<div class="lyric-empty">正在匹配歌词…</div>';
     const m = await matchLyricFallback(title, author, durationMs);
@@ -1587,11 +1592,11 @@ async function loadLyrics(id, cid, title, author, isNCExplicit, durationMs, isQQ
 function applyLyricResult(r, via) {
   lyricLines = (r && r.lines) || [];
   lyricType = (r && r.type) || via;
-  const srcName = (r && r.source) === 'qq' ? '音源 B' : '音源 A';
+  const srcName = (r && r.source) === 'qq' ? 'QQ 音乐' : '网易云';
   const note = lyricType === 'yrc' || lyricType === 'ttml'
     ? '逐字歌词 · ' + lyricType.toUpperCase() + ' · 点击跳转'
     : (via === 'match' ? '歌词来自' + srcName + '匹配 · ' + ((r && r.matched) || '') + ' · 点击跳转'
-    : (via === 'qq' ? '音源 B 歌词 · 点击跳转' : (via === 'netease' ? '音源 A 歌词 · 点击跳转'
+    : (via === 'qq' ? 'QQ 音乐歌词 · 点击跳转' : (via === 'netease' ? '网易云歌词 · 点击跳转'
     : (via === 'cc' ? '视频字幕 · 点击跳转' : '没有匹配到歌词'))));
   $('#lyricNote').textContent = note;
   if (!lyricLines.length) {
@@ -1740,12 +1745,12 @@ async function probeMv(song) {
 }
 
 /* ---------- MV（二级页面）----------
- * 三个音源统一走 /api/mv：音源 C 直接播它的视频；QQ / 音源 A 播对应 MV。
+ * 三个音源统一走 /api/mv：B 站直接播它的视频；QQ / 网易云播对应 MV。
  * 设计要点：
  *  ① 进页面就把音频暂停，避免 MV 和音频同时出声；
  *  ② 离开 MV 页"不停"视频：去翻评论、看歌单、搜索时 MV 继续播（用 leaveMvStage 只退全屏）；
  *     只有切歌、用户点暂停、或重新打开 MV 时才真正 stopVideo。
- *  ③ 拿不到 MV 时给出明确原因，并允许「看这首歌的视频」兜底（音源 C 源）。
+ *  ③ 拿不到 MV 时给出明确原因，并允许「看这首歌的视频」兜底（B 站源）。
  */
 let mvReq = 0;
 let mvState = { song: null, source: '', id: '', available: false, src: '', qualities: [], activeKey: '' };
@@ -1860,7 +1865,7 @@ function openMv(song) {
   $('#mvQualities').innerHTML = '';
   $('#mvTitle').textContent = s.title || 'MV';
   $('#mvSub').textContent = s.author || '';
-  $('#mvKind').textContent = p.source === 'bili' ? '视频（音源 C）' : (p.source === 'qq' ? 'MV（音源 B）' : 'MV（音源 A）');
+  $('#mvKind').textContent = p.source === 'bili' ? '视频（B 站）' : (p.source === 'qq' ? 'MV（QQ 音乐）' : 'MV（网易云）');
   // 进 MV 页先把播放条同步到 MV 应该起播的位置，拿到真实时长后再接管
   $('#seek').value = 0; $('#curTime').textContent = secStr(seekTo); $('#durTime').textContent = '00:00';
   setIco('#btnPlay', 'pause', 'fill');
@@ -1888,7 +1893,7 @@ async function loadMv(qKey) {
     $('#mvLoading').style.display = 'none';
     $('#mvEmpty').style.display = 'flex';
     $('#mvEmptyText').textContent = r.message || '这首歌没有 MV';
-    // 音源 C 源本身就是视频，理论上总能播；兜底按钮只在「解析有问题」时给
+    // B 站源本身就是视频，理论上总能播；兜底按钮只在「解析有问题」时给
     $('#mvFallback').style.display = (p.source === 'bili' && p.song && p.song.bvid) ? '' : 'none';
     p.opening = false; returnToAudioIfNeeded();
     return;
@@ -1911,8 +1916,8 @@ async function loadMv(qKey) {
   $('#mvLoading').style.display = 'none';
   v.onloadedmetadata = () => {
     // 音画同步的关键：把视频定位到音频的当前时间。
-    // 音源 C 源 MV 与音频是同一个视频文件，时间轴完全一致，可以直接对齐；
-    // QQ / 音源 A 的 MV 常带片头、与音频时长不同，按比例换算到 MV 的时间轴上。
+    // B 站源 MV 与音频是同一个视频文件，时间轴完全一致，可以直接对齐；
+    // QQ / 网易云的 MV 常带片头、与音频时长不同，按比例换算到 MV 的时间轴上。
     // ⚠️ 无论哪种情况都**绝不从头播**（用户明确要求：点 MV 永远接着当前位置）。
     if (startAt > 0 && isFinite(v.duration) && v.duration > 0) {
       const sameAxis = p.source === 'bili';
@@ -1949,11 +1954,11 @@ async function loadMv(qKey) {
   if (wasPlaying) play();
 }
 
-/* ---------- 评论（二级页面）：音源 C 源看音源 C 评论，音源 A 源看音源 A 评论 ---------- */
+/* ---------- 评论（二级页面）：B 站源看B 站评论，网易云源看网易云评论 ---------- */
 let cmState = { source: 'bili', rawId: '', title: '', sub: '', cover: '', list: [], page: 0, total: 0, more: false, loading: false };
 let cmReq = 0;
 
-/* 播放条评论图标的右上角数字（模仿音源 B）：按歌曲缓存，切歌时异步补一次 */
+/* 播放条评论图标的右上角数字（模仿QQ 音乐）：按歌曲缓存，切歌时异步补一次 */
 const cmCountCache = new Map();
 function cmFmt(n) {
   n = Number(n) || 0;
@@ -1972,8 +1977,8 @@ async function refreshCommentCount(song) {
   if (hit) { badge.textContent = cmFmt(hit); badge.title = hit + ' 条评论'; return; }
   // 三个音源都走统一入口：QQ 之前在这里被硬编码 return 掉，所以永远没有角标
   const source = isQQSong(song) ? 'qq' : (isNCsong(song) ? 'nc' : 'bili');
-  // 曲库歌曲没有自己的评论：它实际播放的是换源到的音源 C 视频（_altBvid），评论数按这个视频算。
-  // 以前这里直接拿 song.id（cat-xxx）当 bvid 去查，音源 C 回了 -400「请求错误」。
+  // 曲库歌曲没有自己的评论：它实际播放的是换源到的B 站视频（_altBvid），评论数按这个视频算。
+  // 以前这里直接拿 song.id（cat-xxx）当 bvid 去查，B 站回了 -400「请求错误」。
   const isCat = songSource(song) === 'catalog';
   const raw = isQQSong(song) ? String(song.mid || song.id).replace(/^qq-/, '')
     : (isNCsong(song) ? String(song.id).replace(/^nc-/, '')
@@ -1996,8 +2001,8 @@ function openComments(song) {
   const cat = songSource(s) === 'catalog';
   cmState = {
     source: qqm ? 'qq' : (nc ? 'nc' : 'bili'),
-    // 曲库歌曲本身没有评论区，它播放时已换源到音源 C 视频，看那条视频的评论；
-    // 还没换过源（_altBvid 为空）就留空，由 loadComments 按歌名去音源 C 找一次。
+    // 曲库歌曲本身没有评论区，它播放时已换源到B 站视频，看那条视频的评论；
+    // 还没换过源（_altBvid 为空）就留空，由 loadComments 按歌名去B 站找一次。
     rawId: qqm ? String(s.mid || s.id).replace(/^qq-/, '')
       : (nc ? String(s.id).replace(/^nc-/, '') : (cat ? String(s._altBvid || s.bvid || '') : (s.bvid || s.id))),
     song: s, catalog: cat, emptyHint: '',
@@ -2017,8 +2022,8 @@ async function loadComments(page) {
   if (st.loading) return;
   st.loading = true;
   const my = ++cmReq;
-  // 曲库歌曲还没拿到对应的音源 C 视频（比如刚启动、从最近播放恢复还没换源）：
-  // 先按「歌名 + 歌手 + 时长」找一次音源 C 视频，再查它的评论。
+  // 曲库歌曲还没拿到对应的B 站视频（比如刚启动、从最近播放恢复还没换源）：
+  // 先按「歌名 + 歌手 + 时长」找一次B 站视频，再查它的评论。
   if (!st.rawId && st.catalog && st.song) {
     if (page === 1 && st.page === 0) {
       try {
@@ -2032,7 +2037,7 @@ async function loadComments(page) {
     }
     if (!st.rawId) {
       st.loading = false;
-      st.emptyHint = '这首歌还没匹配到音源 C 视频，暂时看不到评论';
+      st.emptyHint = '这首歌还没匹配到B 站视频，暂时看不到评论';
       renderComments();
       return;
     }
@@ -2057,8 +2062,8 @@ async function loadComments(page) {
 
 function renderComments() {
   const st = cmState;
-  $('#cmKind').textContent = st.source === 'nc' ? '音源 A 评论'
-    : (st.source === 'qq' ? '音源 B 评论' : '音源 C 评论');
+  $('#cmKind').textContent = st.source === 'nc' ? '网易云评论'
+    : (st.source === 'qq' ? 'QQ 音乐评论' : 'B 站评论');
   $('#cmTitle').textContent = st.title || '评论';
   const cnt = st.total ? fmtNum(st.total) + ' 条评论' : (st.list.length ? '' : '还没有评论');
   $('#cmSub').textContent = [cnt, st.sub].filter(Boolean).join(' · ');
@@ -2111,7 +2116,7 @@ function renderLyInfo() {
     row('歌曲', s.title) +
     row('歌手', s.author) +
     row('专辑', s.album || (isQQSong(s) ? '单曲' : (isNCsong(s) ? '单曲' : '视频'))) +
-    row('音源', isQQSong(s) ? '音源 B' : (isNCsong(s) ? '音源 A' : '音源 C')) +
+    row('音源', isQQSong(s) ? 'QQ 音乐' : (isNCsong(s) ? '网易云' : 'B 站')) +
     row('时长', s.duration || '—') +
     row('热度', s.play ? fmtNum(s.play) + ' 次播放' : '—') +
     '<div class="ly-info-acts"><button class="btn" id="lyInfoComment">查看评论</button><button class="btn" id="lyInfoDl">下载这首</button></div>';
@@ -2146,10 +2151,10 @@ function togglePlSel(id) {
   if (plSel.has(id)) plSel.delete(id); else plSel.add(id);
   renderPlaylists();
 }
-/* ---------- 从音源 A / 音源 B 一键导入歌单 ---------- *
+/* ---------- 从网易云 / QQ 音乐一键导入歌单 ---------- *
  * 数据都在自己的账号里，登录后就能读到。
  * 导入时保留歌曲原始来源（id 带 nc-/qq- 前缀），这样播放时如果原平台放不了，
- * playViaBiliFallback 会自动用歌名去音源 C 找替代音源 —— 也就是"能听所有歌"的关键。
+ * playViaBiliFallback 会自动用歌名去B 站找替代音源 —— 也就是"能听所有歌"的关键。
  */
 let importSource = '';      // 'nc' | 'qq'
 let importPicked = new Set();
@@ -2158,10 +2163,10 @@ async function openImport(src) {
   importSource = src;
   importPicked = new Set();
   const isNc = src === 'nc';
-  $('#importTitle').textContent = isNc ? '选择要导入的音源 A 歌单' : '选择要导入的音源 B 歌单';
+  $('#importTitle').textContent = isNc ? '选择要导入的网易云歌单' : '选择要导入的 QQ 音乐歌单';
   $('#importTip').textContent = isNc
-    ? '导入后可批量勾选；放不了的歌会自动去音源 C 找替代音源'
-    : '导入后可批量勾选；放不了的歌会自动去音源 C 找替代音源';
+    ? '导入后可批量勾选；放不了的歌会自动去B 站找替代音源'
+    : '导入后可批量勾选；放不了的歌会自动去B 站找替代音源';
   $('#importList').innerHTML = '<div class="loading">正在读取歌单…</div>';
   const allBox = $('#importAll');
   if (allBox) { allBox.checked = false; allBox.indeterminate = false; allBox.disabled = true; }
@@ -2174,7 +2179,7 @@ async function openImport(src) {
     if (!r || r.code !== 0) {
       $('#importList').innerHTML = '<div class="import-empty">'
         + esc((r && r.message) || '读取失败')
-        + '<br><br>请先到「偏好设置」里登录' + (isNc ? '音源 A' : ' 音源 B') + '</div>';
+        + '<br><br>请先到「偏好设置」里登录' + (isNc ? '网易云' : ' QQ 音乐') + '</div>';
       return;
     }
     const list = (r.list || []).filter(p => p && p.id);
@@ -2269,7 +2274,7 @@ async function doImport() {
     renderPlaylists();
     $('#importModal').classList.remove('show');
     toast('已导入 ' + okCount + ' 个歌单，共 ' + songCount + ' 首'
-      + (okCount ? '（放不了的会自动找音源 C 替代）' : ''));
+      + (okCount ? '（放不了的会自动找 B 站源）' : ''));
   } finally {
     btn.disabled = false;
     btn.textContent = '导入选中';
@@ -2290,11 +2295,11 @@ function renderPlaylists() {
   syncPlSelUI();
   if (!list.length) { grid.innerHTML = '<div class="empty">还没有歌单，保存当前队列即可创建</div>'; return; }
 
-  // 按来源分组收纳：我的歌单 / 音源 A 歌单 / 音源 B 歌单，避免几百个歌单糊成一片
+  // 按来源分组收纳：我的歌单 / 网易云歌单 / QQ 音乐歌单，避免几百个歌单糊成一片
   const GROUPS = [
     { key: 'local', name: '我的歌单', icon: 'music' },
-    { key: 'netease', name: '音源 A 歌单', icon: 'download' },
-    { key: 'qq', name: '音源 B 歌单', icon: 'download' }
+    { key: 'netease', name: '网易云歌单', icon: 'download' },
+    { key: 'qq', name: 'QQ 音乐歌单', icon: 'download' }
   ];
   const buckets = { local: [], netease: [], qq: [] };
   for (const p of list) {
@@ -2333,8 +2338,8 @@ function plCard(p) {
   const n = (p.songs || []).length;
   const raw = plCoverOf(p);
   const cover = raw ? pic(raw) : '';
-  const badge = p.importedFrom === 'netease' ? '<span class="pl-src nc">音源 A</span>'
-    : (p.importedFrom === 'qq' ? '<span class="pl-src qq">音源 B</span>' : '');
+  const badge = p.importedFrom === 'netease' ? '<span class="pl-src nc">网易云</span>'
+    : (p.importedFrom === 'qq' ? '<span class="pl-src qq">QQ 音乐</span>' : '');
   return '<div class="pl-card' + (plSel.has(p.id) ? ' sel' : '') + '" data-id="' + esc(p.id) + '">'
     + '<div class="pl-check"></div>'
     + '<button class="pl-more" data-plmore="' + esc(p.id) + '" title="更多操作">' + ico('queue') + '</button>'
@@ -2539,7 +2544,7 @@ const EQ_PRESETS = {
   '电子': [4,3,1,-1,2,1,-1,3,4,4]
 };
 /* ==================== 响度归一化 ====================
- * 三家的母带响度不同（音源 C 视频音轨常常偏小、音源 A 偏大），
+ * 三家的母带响度不同（B 站视频音轨常常偏小、网易云偏大），
  * 切歌时音量突变很难受。这里按歌曲测一次 RMS，算一个固定增益补回去。
  *
  * 目标：把每首歌拉向同一个目标响度（-18 dBFS 左右，接近流媒体通行的 ReplayGain 目标）。
@@ -2659,7 +2664,7 @@ function applyEq() {
 
 /* ---------- 三平台扫码登录 ---------- */
 let loginPlatform = 'bili';
-const LOGIN_APP = { bili: '音源 C', netease: '音源 A', qq: '音源 B' };
+const LOGIN_APP = { bili: 'B站', netease: '网易云', qq: 'QQ 音乐' };
 /* ==================== 多源登录面板 ====================
  * 侧栏那个账号胶囊点开后，三列并排：已登录显示头像+昵称，未登录显示二维码。
  * 三个源各扫各的，互不影响；原来的「按当前音源只给一个码」不再用。
@@ -2667,9 +2672,9 @@ const LOGIN_APP = { bili: '音源 C', netease: '音源 A', qq: '音源 B' };
  * 每个源的二维码各自轮询（hubPollers），面板关掉要全部清掉，
  * 否则关窗后还在后台打接口。 */
 const HUB_SOURCES = [
-  { key: 'bili', label: '音源 C', base: '/api', status: '/api/status' },
-  { key: 'netease', label: '音源 A', base: '/api/nc', status: '/api/nc/status' },
-  { key: 'qq', label: '音源 B', base: '/api/qq', status: '/api/qq/status' }
+  { key: 'bili', label: 'B站', base: '/api', status: '/api/status' },
+  { key: 'netease', label: '网易云', base: '/api/nc', status: '/api/nc/status' },
+  { key: 'qq', label: 'QQ 音乐', base: '/api/qq', status: '/api/qq/status' }
 ];
 let hubPollers = {};
 let hubProfiles = {};
@@ -2714,7 +2719,7 @@ async function renderLoginHub() {
   };
   hubProfiles = {
     bili: (b && b.profile && !hubExpired.bili) ? b.profile : null,
-    // 音源 A 登录后偶尔会短暂拿不到昵称资料（接口抖动），不能因此当成未登录去重拉二维码
+    // 网易云登录后偶尔会短暂拿不到昵称资料（接口抖动），不能因此当成未登录去重拉二维码
     netease: (n && n.logged && !hubExpired.netease) ? (n.profile || { name: '已登录用户' }) : null,
     qq: (q && q.logged && q.profile && !hubExpired.qq) ? q.profile : null
   };
@@ -2749,7 +2754,7 @@ async function renderLoginHub() {
           + '，请重新扫码登录</div>'
         : '')
       + '<div class="hub-qr" data-hubqr="' + s.key + '"><div class="qr-loading">正在获取二维码…</div></div>'
-      + '<div class="hub-status" data-hubst="' + s.key + '">' + (s.key === 'qq' ? '用手机端扫码，扫完点「确认登录」' : '用对应 App 扫一扫') + '</div>'
+      + '<div class="hub-status" data-hubst="' + s.key + '">' + (s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫') + '</div>'
       + '<div class="hub-alt" data-hubalt="' + s.key + '"></div>'
       + '<div class="hub-acts"><button class="btn tiny" data-hubrefresh="' + s.key + '">刷新二维码</button>'
       + '<button class="btn tiny" data-hubquickblogin="' + s.key + '">浏览器登录</button>'
@@ -2795,7 +2800,7 @@ async function startHubQr(key, force) {
     return;
   }
   box.innerHTML = '<img src="' + r.png + '" alt="' + esc(s.label) + ' 登录二维码">';
-  if (st) st.textContent = s.key === 'qq' ? '用手机端扫码，扫完点「确认登录」' : '用对应 App 扫一扫';
+  if (st) st.textContent = s.key === 'qq' ? '用手机 QQ 扫码，扫完点「确认登录」' : '用对应 App 扫一扫';
 
   const qrKeyVal = r.key;
   hubPollers[key] = setInterval(async () => {
@@ -2835,9 +2840,9 @@ async function startHubQr(key, force) {
 /* 扫码走不通时的兜底（三个源通用）：真实浏览器登录 / 粘贴 Cookie。
  * 真实浏览器窗口里正常登录不会被拦，登录完自动取回凭证（等价于参考项目 NeriPlayer 的 Cookie 登录思路，只是更省事）。 */
 const COOKIE_TIP = {
-  netease: '在浏览器打开该音源网页版并登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie',
-  qq: '在浏览器打开该音源网页版并登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie',
-  bili: '在浏览器打开该音源网页版并登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie'
+  netease: '在浏览器打开 music.163.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 MUSIC_U=）',
+  qq: '在浏览器打开 y.qq.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 qm_keyst= 或 qqmusic_key=）',
+  bili: '在浏览器打开 bilibili.com 登录后按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 SESSDATA= 和 DedeUserID=）'
 };
 function hubApiBase(key) { return key === 'qq' ? '/api/qq' : key === 'netease' ? '/api/nc' : '/api'; }
 function showHubFallback(key, show) {
@@ -2937,7 +2942,7 @@ async function openLogin(platform) {
   loginPlatform = platform || source;
   const isNC = loginPlatform === 'netease';
   const isQQ = loginPlatform === 'qq';
-  $('#loginTitle').textContent = '扫码登录' + (LOGIN_APP[loginPlatform] || '音源 C');
+  $('#loginTitle').textContent = '扫码登录' + (LOGIN_APP[loginPlatform] || 'B 站');
   $('#loginModal').classList.add('show');
   // 先拉一次真实登录态：已登录就不再给二维码，避免“明明登录了还在扫码”的困惑
   await syncLoginUI();
@@ -2947,7 +2952,7 @@ async function openLogin(platform) {
   if (expTip) {
     if (qqExpired) {
       const nm = (qqProfile && qqProfile.name) || '';
-      expTip.textContent = '音源 B 登录已过期' + (nm ? '（' + nm + '）' : '') + '，请重新扫码登录';
+      expTip.textContent = 'QQ 音乐登录已过期' + (nm ? '（' + nm + '）' : '') + '，请重新扫码登录';
       expTip.style.display = 'block';
     } else {
       expTip.style.display = 'none';
@@ -2966,7 +2971,7 @@ async function openLogin(platform) {
   if (qqExpired) {
     // refreshQR 写的是普通扫码提示；这里覆盖成过期提醒（之后轮询的 p.message 仍会正常刷新）
     const st = $('#qrStatus');
-    if (st) st.textContent = '音源 B 登录已过期，请重新扫码登录';
+    if (st) st.textContent = 'QQ 音乐登录已过期，请重新扫码登录';
   }
 }
 async function refreshQR() {
@@ -2988,7 +2993,7 @@ async function refreshQR() {
   if ($('#pasteCookie')) $('#pasteCookie').placeholder = COOKIE_TIP[loginPlatform] || COOKIE_TIP.netease;
   if ($('#pasteBox')) $('#pasteBox').style.display = 'none';
   $('#qrBox').innerHTML = '<div class="qr-loading">正在获取二维码…</div>';
-  $('#qrStatus').textContent = isQQ ? '用手机端扫码，扫完在手机上点「确认登录」' : '请使用对应 App 扫描二维码';
+  $('#qrStatus').textContent = isQQ ? '用手机 QQ 扫码，扫完在手机上点「确认登录」' : '请使用对应 App 扫描二维码';
   const base = isNC ? '/api/nc' : (isQQ ? '/api/qq' : '/api');
   const r = await api(base + '/qr/generate');
   if (!r.png) { $('#qrStatus').textContent = r.message || '二维码获取失败，请检查网络'; return; }
@@ -3020,7 +3025,7 @@ async function refreshQR() {
     } else if (p.status === 'risk') {
       // 8821：扫码被账号级风控拦截，继续轮询没有意义，直接引导到浏览器登录
       clearInterval(loginTimer); loginTimer = null;
-      $('#qrStatus').textContent = '音源 A 风控拦截了扫码登录（8821），请改用下方「浏览器登录」';
+      $('#qrStatus').textContent = '网易云风控拦截了扫码登录（8821），请改用下方「浏览器登录」';
       if (alt) alt.style.display = 'block';
     } else if (p.status === 'error') {
       // 扫码已确认但换凭证失败：停下轮询，直接把「粘贴 Cookie」摊开给用户，别让他卡在二维码上
@@ -3030,13 +3035,13 @@ async function refreshQR() {
     }
   }, 1400);
 }
-/* 音源 A 登录兜底：真实浏览器登录 / 粘贴 Cookie */
+/* 网易云登录兜底：真实浏览器登录 / 粘贴 Cookie */
 let altBusy = false;
 
 async function afterBiliLogin(name) {
   altBusy = false;
   try { await syncLoginUI(); } catch (e) {}
-  try { toast('登录成功：' + (name || '音源 C 用户')); } catch (e) {}
+  try { toast('登录成功：' + (name || 'B 站用户')); } catch (e) {}
   $('#qrStatus').textContent = '登录成功';
   try { if (view === 'bili-fav') await loadFolders(); } catch (e) {}
   setTimeout(() => $('#loginModal').classList.remove('show'), 700);
@@ -3044,7 +3049,7 @@ async function afterBiliLogin(name) {
 async function biliBrowserLogin() {
   altBusy = true;
   clearInterval(loginTimer); loginTimer = null;
-  $('#qrStatus').textContent = '已打开登录窗口，请在弹出的窗口里完成音源 C 登录（成功后会自动关闭）…';
+  $('#qrStatus').textContent = '已打开登录窗口，请在弹出的窗口里完成B 站登录（成功后会自动关闭）…';
   let r = null;
   try { r = await api('/api/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
   if (r && (r.ok || r.logged)) { await afterBiliLogin(r.profile && r.profile.name); return; }
@@ -3068,7 +3073,7 @@ async function biliPasteCookie() {
   $('#qrStatus').textContent = (r && r.message) || 'Cookie 无效';
 }
 
-/* 音源 B 兜底：直接粘贴浏览器 Cookie（扫码被风控或换凭证失败时用） */
+/* QQ 音乐兜底：直接粘贴浏览器 Cookie（扫码被风控或换凭证失败时用） */
 async function qqPasteCookie() {
   const raw = ($('#pasteCookie').value || '').trim();
   if (!raw) { $('#qrStatus').textContent = '请先粘贴 Cookie'; return; }
@@ -3080,7 +3085,7 @@ async function qqPasteCookie() {
   altBusy = false;
   if (r && r.ok) {
     await syncLoginUI();
-    toast('登录成功：' + ((r.profile && r.profile.name) || '音源 B 用户'));
+    toast('登录成功：' + ((r.profile && r.profile.name) || 'QQ 音乐用户'));
     $('#qrStatus').textContent = '登录成功，可读 ' + (r.playlists || 0) + ' 个歌单';
     setTimeout(() => $('#loginModal').classList.remove('show'), 700);
     if (view === 'qq-fav') loadQqFolders();
@@ -3091,7 +3096,7 @@ async function qqPasteCookie() {
 async function afterQqLogin(name) {
   altBusy = false;
   try { await syncLoginUI(); } catch (e) {}
-  try { toast('登录成功：' + (name || '音源 B 用户')); } catch (e) {}
+  try { toast('登录成功：' + (name || 'QQ 音乐用户')); } catch (e) {}
   $('#qrStatus').textContent = '登录成功';
   try { if (view === 'qq-fav') await loadQqFolders(); } catch (e) {}
   setTimeout(() => $('#loginModal').classList.remove('show'), 700);
@@ -3099,7 +3104,7 @@ async function afterQqLogin(name) {
 async function qqBrowserLogin() {
   altBusy = true;
   clearInterval(loginTimer); loginTimer = null;
-  $('#qrStatus').textContent = '已打开音源 B 登录窗口，请在弹出的窗口里完成登录（成功后会自动关闭）…';
+  $('#qrStatus').textContent = '已打开QQ 音乐登录窗口，请在弹出的窗口里完成登录（成功后会自动关闭）…';
   let r = null;
   try { r = await api('/api/qq/browser-login'); } catch (e) { r = { ok: false, message: '请求失败：' + e.message }; }
   if (r && (r.ok || r.logged)) { await afterQqLogin(r.profile && r.profile.name); return; }
@@ -3114,7 +3119,7 @@ async function qqBrowserLogin() {
 async function afterNcLogin(name) {
   altBusy = false;
   try { await syncLoginUI(); } catch (e) {}
-  try { toast('登录成功：' + (name || '音源 A 用户')); } catch (e) {}
+  try { toast('登录成功：' + (name || '网易云用户')); } catch (e) {}
   $('#qrStatus').textContent = '登录成功';
   try { if (view === 'nc-fav') await loadNcFolders(); } catch (e) {}
   try { if (view === 'discover') await loadDiscover(); } catch (e) {}
@@ -3174,10 +3179,10 @@ async function syncLoginUI() {
   $('#loginText').textContent = loginTxt;
   try {
     const logged = [];
-    if (biliProfile && biliProfile.name) logged.push('音源 C');
-    if (ncLogged) logged.push('音源 A');
-    if (qqLogged && qqExpired) logged.push('音源 B（登录已过期）');
-    else if (qqLogged) logged.push('音源 B');
+    if (biliProfile && biliProfile.name) logged.push('B 站');
+    if (ncLogged) logged.push('网易云');
+    if (qqLogged && qqExpired) logged.push('QQ 音乐（登录已过期）');
+    else if (qqLogged) logged.push('QQ 音乐');
     $('#btnLogin').title = logged.length
       ? ('已登录：' + logged.join(' / ') + '（点击管理）')
       : '点击登录各音源';
@@ -3189,7 +3194,7 @@ async function syncLoginUI() {
   const qqSet = $('#qqSettingLogin');
   if (qqSet) {
     if (qqExpired) qqSet.textContent = '已登录，但已过期，请重新登录';
-    else qqSet.textContent = qqLogged ? ('已登录：' + ((qqProfile && qqProfile.name) || '音源 B')) : '未登录 · 登录后可读取你的音源 B 歌单并播放';
+    else qqSet.textContent = qqLogged ? ('已登录：' + ((qqProfile && qqProfile.name) || 'QQ 音乐')) : '未登录 · 登录后可读取你的QQ 音乐歌单并播放';
   }
   const qqBtn = $('#qqSettingLoginBtn');
   if (qqBtn) {
@@ -3198,15 +3203,15 @@ async function syncLoginUI() {
   }
 }
 
-/* ---------- 音源 B 歌单 ---------- */
+/* ---------- QQ 音乐歌单 ---------- */
 async function loadQqFolders() {
   const grid = $('#qqFolderGrid');
   if (!grid) return;
-  grid.innerHTML = '<div class="loading">正在读取音源 B 歌单…</div>';
+  grid.innerHTML = '<div class="loading">正在读取QQ 音乐歌单…</div>';
   const r = await api('/api/qq/playlists');
   if (r.code !== 0) {
-    grid.innerHTML = '<div class="empty">' + esc(r.message || '请先扫码登录音源 B') +
-      '<br><button class="btn" id="qqFavLogin">扫码登录音源 B</button></div>';
+    grid.innerHTML = '<div class="empty">' + esc(r.message || '请先扫码登录QQ 音乐') +
+      '<br><button class="btn" id="qqFavLogin">扫码登录QQ 音乐</button></div>';
     const b = $('#qqFavLogin');
     if (b) b.onclick = () => openLogin('qq');
     $('#qqFavSub').textContent = '登录后读取你账号下的歌单';
@@ -3245,8 +3250,8 @@ async function loadQqFolders() {
   grid.innerHTML = html;
 }
 async function openQqPlaylist(id, fallback) {
-  const f = (window._qqFolders || []).find(x => String(x.id) === String(id)) || fallback || { id, name: '音源 B 歌单', cover: '', count: 0 };
-  pdState = { kind: 'qq', id: String(id), name: f.name, cover: f.cover, count: f.count || 0, creator: '音源 B', desc: '', play: null, list: [] };
+  const f = (window._qqFolders || []).find(x => String(x.id) === String(id)) || fallback || { id, name: 'QQ 音乐歌单', cover: '', count: 0 };
+  pdState = { kind: 'qq', id: String(id), name: f.name, cover: f.cover, count: f.count || 0, creator: 'QQ 音乐', desc: '', play: null, list: [] };
   go('pl-detail');
   renderPdHead();
   $('#pdList').innerHTML = '<div class="loading">正在加载歌曲…</div>';
@@ -3264,7 +3269,7 @@ async function openQqPlaylist(id, fallback) {
 async function loadNcFolders() {
   const grid = $('#ncFolderGrid');
   const r = await api('/api/nc/user-playlists');
-  if (r.code !== 0) { grid.innerHTML = '<div class="empty">' + esc(r.message || '请先登录音源 A') + '</div>'; return; }
+  if (r.code !== 0) { grid.innerHTML = '<div class="empty">' + esc(r.message || '请先登录网易云') + '</div>'; return; }
   window._ncFolders = r.list || [];
   $('#ncFavSub').textContent = r.list.length ? '点开歌单查看详情与全部歌曲' : '账号下没有歌单';
   grid.innerHTML = r.list.map(f =>
@@ -3273,7 +3278,7 @@ async function loadNcFolders() {
 async function loadFolders() {
   const grid = $('#folderGrid');
   const r = await api('/api/fav/folders');
-  if (r.code !== 0) { grid.innerHTML = '<div class="empty">' + esc(r.message || '请先扫码登录音源 C') + '</div>'; return; }
+  if (r.code !== 0) { grid.innerHTML = '<div class="empty">' + esc(r.message || '请先扫码登录B 站') + '</div>'; return; }
   window._biliFolders = r.list || [];
   $('#favSub').textContent = r.list.length ? '点开收藏夹查看详情与全部视频' : '账号下没有自建收藏夹';
   grid.innerHTML = r.list.map(f =>
@@ -3281,7 +3286,7 @@ async function loadFolders() {
 }
 
 /* ---------- 歌单详情（二级页面） ---------- */
-const PD_KIND = { nc: '音源 A 歌单', bili: '音源 C 收藏夹', local: '本机歌单', artist: '歌手', catalog: '曲库歌单' };
+const PD_KIND = { nc: '网易云歌单', bili: 'B 站收藏夹', local: '本机歌单', artist: '歌手', catalog: '曲库歌单' };
 function renderPdHead() {
   const s = pdState;
   const img = $('#pdCover');
@@ -3325,7 +3330,7 @@ async function openNcPlaylist(id, fallback) {
 }
 async function openBiliFav(id, fallback) {
   const f = (window._biliFolders || []).find(x => String(x.id) === String(id)) || fallback || { id, name: '收藏夹', cover: '', count: 0 };
-  pdState = { kind: 'bili', id: String(id), name: f.name, cover: f.cover, count: f.count || 0, creator: '音源 C 收藏夹', desc: '', play: null, list: [] };
+  pdState = { kind: 'bili', id: String(id), name: f.name, cover: f.cover, count: f.count || 0, creator: 'B 站收藏夹', desc: '', play: null, list: [] };
   go('pl-detail');
   renderPdHead();
   $('#pdList').innerHTML = '<div class="loading">正在加载歌曲…</div>';
@@ -3348,7 +3353,7 @@ function openLocalPlaylist(p) {
   renderPdHead();
   renderSimple($('#pdList'), pdState.list, '这个歌单还没有歌曲');
 }
-/* 曲库歌单 / 榜单详情：数据来自本地曲库（免登录快照），播放自动匹配音源 C 音源 */
+/* 曲库歌单 / 榜单详情：数据来自本地曲库（免登录快照），播放自动匹配B 站音源 */
 async function openCatalogPlaylist(id, fallback) {
   const f = fallback || {};
   pdState = {
@@ -3831,16 +3836,16 @@ function applyTheme() {
 /* ---------- 数据加载（双音源） ---------- */
 /* 发现页分区：每个音源用自己真正有内容的分区，而不是硬凑成同一套三栏 */
 const DISC_HEAD = {
-  // 聚合模式：QQ 为主，音源 A/音源 C 补充
+  // 聚合模式：QQ 为主，网易云/B 站补充
   mix: { titles: ['排行榜', '榜单歌曲'], note: '', more: false },
   bili: { titles: ['音乐排行榜', '最新音乐', '热门音乐'], note: '已过滤直播/解说等非音乐内容', more: true },
-  netease: { titles: ['音源 A 热歌', '音源 A 新歌榜', '音源 A 飙升榜'], note: '', more: false },
-  qq: { titles: ['音源 B 热歌榜', '音源 B 新歌榜', '音源 B 飙升榜'], note: '', more: false }
+  netease: { titles: ['网易云热歌', '网易云新歌榜', '网易云飙升榜'], note: '', more: false },
+  qq: { titles: ['QQ 音乐热歌榜', 'QQ 音乐新歌榜', 'QQ 音乐飙升榜'], note: '', more: false }
 };
 function applyDiscHead(src) {
   const cfg = DISC_HEAD[src] || DISC_HEAD.bili;
   // ⚠️ 这里原本是 heads.forEach((h, i) => ...) 按下标改名，
-  // 新增「今日推荐」后下标整体错位，会把今日推荐的标题覆盖成"音源 B 排行榜"，
+  // 新增「今日推荐」后下标整体错位，会把今日推荐的标题覆盖成"QQ 音乐排行榜"，
   // 而且 textContent= 会连 <span id="dailyRecDate"> 一起清掉（日期变成 undefined 的原因）。
   // 现在只处理「属于榜单/最新/热门」的那几栏，靠 .dr-actions 把自己排除掉。
   const heads = $$('#view-discover .section-head').filter(h => !h.querySelector('.dr-actions'));
@@ -3857,10 +3862,10 @@ function applyDiscHead(src) {
  * 发现音乐（多源聚合）
  *
  * 设计取舍：
- *   · 以音源 B 为主 —— 排行榜、最新音乐都用 QQ 的数据，占主要版面；
- *   · 音源 A / 音源 C 为辅 —— 各出一个"推荐区块"，补足曲库差异；
+ *   · 以QQ 音乐为主 —— 排行榜、最新音乐都用 QQ 的数据，占主要版面；
+ *   · 网易云 / B 站为辅 —— 各出一个"推荐区块"，补足曲库差异；
  *   · 自动剔除：某个源没登录 / 接口异常，就不渲染它的区块，不留空壳。
- *     判定：QQ 与音源 A 的热榜其实不需要登录，但未登录时曲目会大量"无版权"，
+ *     判定：QQ 与网易云的热榜其实不需要登录，但未登录时曲目会大量"无版权"，
  *     所以这里按"能取到数据才展示"来剔除，比硬看登录态更准。
  *   · 原来的单源模式仍然保留：侧栏切到某个源时，就只看那个源（老用户习惯不变）。
  * ══════════════════════════════════════════════════════════ */
@@ -3878,7 +3883,7 @@ async function fetchSafe(fn) {
 /* ============ 每日推荐：渲染与交互 ============ */
 let _dailyRecList = [];   // 当前渲染在页面上的推荐列表（供点击播放取列表）
 
-/* 每日推荐：渲染成音源 B 那种横向卡片。
+/* 每日推荐：渲染成QQ 音乐那种横向卡片。
  * 结构：第 1 张是「今日 30 首」大卡（左文右图 + 播放键），
  *       后面跟若干单曲卡（方形封面 + 歌名 + 歌手 + 推荐理由）。
  * 完整 30 首列表放在「查看全部」里，默认折叠 —— 首屏只给卡片，不铺一屏歌单。 */
@@ -3935,21 +3940,23 @@ function renderDailyRec(rec, loadingText) {
   const likedIds = new Set((library.favorites || []).map(x => x && x.id));
   const fresh = list.filter(x => x && !likedIds.has(x.id)).length;
   if (rec && rec.cold) {
-    desc.textContent = '多听几首，推荐会越来越准 · 今天先为你准备了 ' + list.length + ' 首，其中 ' + fresh + ' 首还没收藏';
-    if (hint) hint.textContent = '还没有足够的听歌画像，先从热门与多曲风里挑的';
+    desc.innerHTML = '多听几首，推荐会越来越准 · 今天先为你挑了 <b>' + list.length + ' 首</b>，其中 <b>' + fresh + ' 首</b>还没收藏';
+    if (hint) hint.textContent = '';
   } else {
-    const who = arts.slice(0, 3).join('、');
-    desc.textContent = (who ? '常听 ' + who + ' · ' : '')
-      + '今日 ' + list.length + ' 首，其中 ' + fresh + ' 首还没收藏';
-    if (hint) hint.textContent = arts.length ? '口味：' + arts.slice(0, 3).join(' / ') : '';
+    const who = arts.slice(0, 3).join(' / ');
+    desc.innerHTML = '按你的口味挑了 <b>' + list.length + ' 首</b>'
+      + (who ? ' · 常听 <b>' + esc(who) + '</b>' : '')
+      + ' · 其中 <b>' + fresh + ' 首</b>还没收藏';
+    if (hint) hint.textContent = '';
   }
 
-  // 右侧封面拼贴：取前 3 首有封面的歌
+  // 右侧封面拼贴：取前 3 首有封面的歌（卡片角标显示歌名，与参考版式一致）
   const covers = list.filter(s2 => s2 && s2.pic).slice(0, 3);
   if (covers.length) {
     art.classList.remove('is-empty');
     art.innerHTML = covers.map((s2, i) =>
-      '<div class="ha ha' + (i + 1) + '" style="background-image:url(\'' + drCover(s2) + '\')"></div>').join('');
+      '<div class="ha ha' + (i + 1) + '" style="background-image:url(\'' + drCover(s2) + '\')"><small>'
+      + esc(s2.title || s2.name || '') + '</small></div>').join('');
   } else {
     art.innerHTML = '';
     art.classList.add('is-empty');
@@ -4128,7 +4135,7 @@ async function loadDiscoverMix() {
   if (hRank) { const t = hRank.querySelector('h2'); if (t) t.textContent = '排行榜'; }
   const hList = $('#discTabs') && $('#discTabs').closest('.section-head');
   if (hList) { const t = hList.querySelector('h2'); if (t) t.textContent = '热门推荐'; }
-  if (note) { note.style.display = ''; note.textContent = '来自云端音源，按可用性自动挑选'; }
+  if (note) { note.style.display = ''; note.textContent = '来自网易云与 B站，按可用性自动挑选'; }
   setDiscTab(discTab);
 
   /* ── 主区块：QQ 排行榜 + QQ 最新 ── */
@@ -4143,11 +4150,11 @@ async function loadDiscoverMix() {
     window._rank = qqHotList;
     renderSongCards(rank, qqHotList);
   } else {
-    // QQ 榜单拿不到 → 退回音源 A 热歌，保证首屏不空
+    // QQ 榜单拿不到 → 退回网易云热歌，保证首屏不空
     const nc = await fetchSafe(() => api('/api/nc/recommend'));
     const ncList = (nc && nc.songs) || [];
     if (ncList.length) {
-      if (hRank) hRank.querySelector('h2').textContent = '音源 A 热歌榜';
+      if (hRank) hRank.querySelector('h2').textContent = '网易云热歌榜';
       window._rank = ncList;
       renderSongCards(rank, ncList);
     } else {
@@ -4166,7 +4173,7 @@ async function loadDiscoverMix() {
     renderSimple(nw, bl.slice(0, 20), (qqNew && qqNew.message) || '暂无新歌');
   }
 
-  /* ── 辅助区块：音源 A 热歌 + 音源 C 热门 交替混排 ── */
+  /* ── 辅助区块：网易云热歌 + B 站热门 交替混排 ── */
   const [ncUp, biliRec] = await Promise.all([
     fetchSafe(() => api('/api/nc/playlist?id=19723756')),
     fetchSafe(() => api('/api/recommend'))
@@ -4174,7 +4181,7 @@ async function loadDiscoverMix() {
   const ncUpList = (ncUp && ncUp.list) || [];
   const biliPop = (biliRec && biliRec.popular) || [];
 
-  // 交替混排：音源 A 2 首 → 音源 C 1 首，让两个源都露脸又不至于杂乱
+  // 交替混排：网易云 2 首 → B 站 1 首，让两个源都露脸又不至于杂乱
   const mixed = [];
   let i = 0, j = 0;
   while (i < ncUpList.length || j < biliPop.length) {
@@ -4194,7 +4201,7 @@ async function loadDiscover() {
   applyDiscHead(src);
   const rank = $('#rankGrid'), nw = $('#newList'), pop = $('#popularList');
   if (src === 'qq') {
-    rank.innerHTML = '<div class="loading">正在读取音源 B 榜单…</div>';
+    rank.innerHTML = '<div class="loading">正在读取QQ 音乐榜单…</div>';
     nw.innerHTML = '<div class="loading">加载中…</div>';
     pop.innerHTML = '<div class="loading">加载中…</div>';
     const [hot, nwR, upR] = await Promise.all([
@@ -4211,10 +4218,10 @@ async function loadDiscover() {
     return;
   }
   if (src === 'netease') {
-    rank.innerHTML = '<div class="loading">正在读取音源 A 榜单…</div>';
+    rank.innerHTML = '<div class="loading">正在读取网易云榜单…</div>';
     nw.innerHTML = '<div class="loading">加载中…</div>';
     pop.innerHTML = '<div class="loading">加载中…</div>';
-    // 音源 A 有榜单：新歌榜 3779629 / 飙升榜 19723756 / 热歌榜 3778678，都不需要登录
+    // 网易云有榜单：新歌榜 3779629 / 飙升榜 19723756 / 热歌榜 3778678，都不需要登录
     const [hot, nwR, upR] = await Promise.all([
       api('/api/nc/recommend'), api('/api/nc/playlist?id=3779629'), api('/api/nc/playlist?id=19723756')
     ]);
@@ -4239,19 +4246,19 @@ async function loadDiscover() {
   renderSimple(pop, window._popular, '暂无热门推荐');
 }
 /* 搜索结果类型：'song' 歌曲 / 'playlist' 歌单。
- * 歌单搜索只有音源 A 有公开接口（QQ 的公开搜索接口只返回歌曲，音源 C 根本没有歌单），
- * 所以在 QQ/音源 C 音源下切到歌单会给出明确提示，而不是静默失败。 */
+ * 歌单搜索只有网易云有公开接口（QQ 的公开搜索接口只返回歌曲，B 站根本没有歌单），
+ * 所以在 QQ/B 站音源下切到歌单会给出明确提示，而不是静默失败。 */
 let searchType = 'song';
 let searchPlResults = [];
-/* 歌单多源累积状态：曲库 / QQ / 音源 A 各自一列，翻页往对应列追加 */
+/* 歌单多源累积状态：曲库 / QQ / 网易云各自一列，翻页往对应列追加 */
 let plMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true } };
-/* 歌手多源累积状态：结构与歌单一致（曲库 + QQ + 音源 A） */
+/* 歌手多源累积状态：结构与歌单一致（曲库 + QQ + 网易云） */
 let arMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true }, err: { catalog: '', qq: '', nc: '' } };
 let searchArResults = [];
 /* 无限滚动状态：滑到底自动加载下一页，结果累加而不是替换 */
 let srchMore = false;      // 还有没有更多
 let srchBusy = false;      // 正在加载，防重复触发
-let srchTotal = 0;         // 服务端给出的总数（QQ/音源 A 有）
+let srchTotal = 0;         // 服务端给出的总数（QQ/网易云有）
 
 /* 搜索是否走聚合：默认开启，设置里可关闭 */
 function searchAggregate() {
@@ -4259,7 +4266,7 @@ function searchAggregate() {
   return v === undefined ? true : !!v;
 }
 
-/* 多源聚合搜索：曲库 + QQ + 音源 A + 音源 C 并排，支持"往下拉加载更多"（每列各自追加）。
+/* 多源聚合搜索：曲库 + QQ + 网易云 + B 站并排，支持"往下拉加载更多"（每列各自追加）。
  * 累积结构：mixState 里按源保存已加载的条目，翻页时往对应列追加，
  * 这样滚动加载不会把已经看到的结果冲掉。 */
 let mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, qq: true, nc: true, bili: true } };
@@ -4270,9 +4277,9 @@ let mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, q
 let mixFilter = 'all';
 const SEARCH_SRC_META = {
   catalog: { name: '本地曲库', short: '曲库' },
-  qq: { name: '音源 B', short: '音源 B' },
-  nc: { name: '音源 A', short: '音源 A' },
-  bili: { name: '音源 C', short: '音源 C' }
+  qq: { name: 'QQ 音乐', short: 'QQ 音乐' },
+  nc: { name: '网易云', short: '网易云' },
+  bili: { name: 'B 站', short: 'B 站' }
 };
 function searchRowHtml(s, gi, playingId) {
   const playing = playingId && playingId === s.id;
@@ -4300,7 +4307,7 @@ function renderMixColumns() {
   const totalN = order.reduce((n, k) => n + counts[k], 0);
   if (!totalN) return false;
 
-  // 打平：来源顺序固定（本地曲库 → 音源 B → 音源 A → 音源 C），索引 = 在数组中的位置
+  // 打平：来源顺序固定（本地曲库 → QQ 音乐 → 网易云 → B 站），索引 = 在数组中的位置
   const merged = [];
   const srcOf = [];
   order.forEach(k => {
@@ -4354,8 +4361,8 @@ async function doSearchMix(kw, isFirst, page) {
     srchMore = false; srchBusy = false; srchTotal = 0;
     mixFilter = 'all';
     mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, qq: true, nc: true, bili: true } };
-    $('#searchSub').textContent = '正在同时搜索本地曲库与云端音源…';
-    listEl.innerHTML = '<div class="loading">正在同时搜索本地曲库与云端音源…</div>';
+    $('#searchSub').textContent = '正在同时搜索 曲库 / QQ音乐 / 网易云 / B站…';
+    listEl.innerHTML = '<div class="loading">正在同时搜索 曲库 / QQ音乐 / 网易云 / B站…</div>';
   } else {
     updateLoadMore('#searchMore', (window._searchResults || []).length, '条');
   }
@@ -4394,8 +4401,8 @@ async function doSearchMix(kw, isFirst, page) {
 
   const total = (window._searchResults || []).length;
   $('#searchSub').textContent = '搜索「' + (searchKeyword || '') + '」· 共 ' + total + ' 首（本地曲库 '
-    + mixState.catalog.length + ' / 音源 B ' + mixState.qq.length + ' / 音源 A ' + mixState.nc.length
-    + ' / 音源 C ' + mixState.bili.length + '）';
+    + mixState.catalog.length + ' / QQ 音乐 ' + mixState.qq.length + ' / 网易云 ' + mixState.nc.length
+    + ' / B 站 ' + mixState.bili.length + '）';
   updateLoadMore('#searchMore', total, '条');
 }
 
@@ -4422,16 +4429,16 @@ async function doSearch(page = 1) {
     return doSearchMix(kw, isFirst, page);
   }
 
-  /* ---------- 歌单搜索（QQ + 音源 A 双源聚合） ----------
-   * 音源 C 没有歌单接口，所以这里固定只查这两家，不再依赖「当前音源」。
-   * 不再出现"请先切到音源 A"这类提示——聚合之后切源已经没有必要了。 */
+  /* ---------- 歌单搜索（QQ + 网易云双源聚合） ----------
+   * B 站没有歌单接口，所以这里固定只查这两家，不再依赖「当前音源」。
+   * 不再出现"请先切到网易云"这类提示——聚合之后切源已经没有必要了。 */
   if (searchType === 'playlist') {
     $('#searchList').style.display = 'none';
     $('#searchMore').style.display = 'none';
     $('#searchPlGrid').style.display = 'grid';
     $('#searchPager').style.display = 'none';
 
-    if (isFirst) $('#searchSub').textContent = '正在同时搜索本地曲库与云端歌单…';
+    if (isFirst) $('#searchSub').textContent = '正在同时搜索 曲库 / QQ音乐 / 网易云 歌单…';
 
     if (isFirst) plMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true } };
 
@@ -4451,7 +4458,7 @@ async function doSearch(page = 1) {
     srchMore = plMix.more.qq || plMix.more.nc;
 
     /* 记下两源各自的失败原因：QQ 歌单搜索上游已下线时会回 code=-2 + 明确 message，
-     * 要在副标题里说出来 —— 否则用户只看到音源 A 一列，以为 QQ 那边"搜不到"。 */
+     * 要在副标题里说出来 —— 否则用户只看到网易云一列，以为 QQ 那边"搜不到"。 */
     plMix.err = plMix.err || { qq: '', nc: '' };
     plMix.err.qq = (!qqList.length && qqR && qqR.code !== 0) ? (qqR.message || '') : '';
     plMix.err.nc = (!ncList.length && ncR && ncR.code !== 0) ? (ncR.message || '') : '';
@@ -4465,8 +4472,8 @@ async function doSearch(page = 1) {
       $('#searchSub').textContent = msg || '没有找到相关歌单';
     } else {
       let sub = '共 ' + searchPlResults.length + ' 个歌单 · 曲库 ' + plMix.catalog.length
-        + ' / 音源 B ' + plMix.qq.length + ' / 音源 A ' + plMix.nc.length + '（下滑加载更多）';
-      if (plMix.err.qq) sub += ' · 音源 B：' + plMix.err.qq.replace(/^音源\s*B\s*/, '');
+        + ' / QQ 音乐 ' + plMix.qq.length + ' / 网易云 ' + plMix.nc.length + '（下滑加载更多）';
+      if (plMix.err.qq) sub += ' · QQ 音乐：' + plMix.err.qq;
       $('#searchSub').textContent = sub;
     }
     renderSearchPlaylists();
@@ -4474,9 +4481,9 @@ async function doSearch(page = 1) {
     return;
   }
 
-  /* ---------- 歌手搜索（QQ + 音源 A 双源聚合） ----------
+  /* ---------- 歌手搜索（QQ + 网易云双源聚合） ----------
    * 与歌单同一套形态：两源各一列、卡片网格、触底加载。
-   * 音源 C 没有"歌手"这个维度，所以不参与（歌单同理）。 */
+   * B 站没有"歌手"这个维度，所以不参与（歌单同理）。 */
   if (searchType === 'artist') {
     $('#searchList').style.display = 'none';
     $('#searchMore').style.display = 'none';
@@ -4503,9 +4510,9 @@ async function doSearch(page = 1) {
     if (ncList.length) arMix.nc = arMix.nc.concat(ncList); else arMix.more.nc = false;
 
     // 记下失败原因：QQ 未登录/被限流时要在副标题里说清楚，而不是让用户以为"没这个人"
-    if (!qqList.length && qqR && qqR.code !== 0) arMix.err.qq = qqR.message || '音源 B 歌手搜索失败';
-    else if (!qqR) arMix.err.qq = '音源 B 歌手搜索请求失败';
-    if (!ncList.length && ncR && ncR.code !== 0) arMix.err.nc = ncR.message || '音源 A 歌手搜索失败';
+    if (!qqList.length && qqR && qqR.code !== 0) arMix.err.qq = qqR.message || 'QQ 音乐歌手搜索失败';
+    else if (!qqR) arMix.err.qq = 'QQ 音乐歌手搜索请求失败';
+    if (!ncList.length && ncR && ncR.code !== 0) arMix.err.nc = ncR.message || '网易云歌手搜索失败';
     /* 后端在"登录过期但回退到 smartbox"时会带 warning（有结果但要提醒）——
      * err 只在 0 条时用，warning 是"有结果时的提示"，两者分开。 */
     if (qqR && qqR.warning) arMix.warn = arMix.warn || { qq: '' };
@@ -4520,9 +4527,9 @@ async function doSearch(page = 1) {
         + (msg ? '<br><span class="sub">' + esc(msg) + '</span>' : '') + '</div>';
       $('#searchSub').textContent = msg || '没有找到相关歌手';
     } else {
-      let sub = '共 ' + searchArResults.length + ' 位歌手 · 曲库 ' + arMix.catalog.length + ' / 音源 B ' + arMix.qq.length + ' / 音源 A ' + arMix.nc.length + '（下滑加载更多）';
-      if (arMix.err.qq) sub += ' · 音源 B：' + arMix.err.qq.replace(/^音源\s*B\s*/, '');
-      if (arMix.warn && arMix.warn.qq) sub += ' · 音源 B：' + arMix.warn.qq.replace(/^音源\s*B\s*/, '');
+      let sub = '共 ' + searchArResults.length + ' 位歌手 · 曲库 ' + arMix.catalog.length + ' / QQ 音乐 ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
+      if (arMix.err.qq) sub += ' · QQ 音乐：' + arMix.err.qq;
+      if (arMix.warn && arMix.warn.qq) sub += ' · QQ 音乐：' + arMix.warn.qq;
       $('#searchSub').textContent = sub;
     }
     renderSearchArtists();
@@ -4534,7 +4541,7 @@ async function doSearch(page = 1) {
   $('#searchList').style.display = '';
   $('#searchPlGrid').style.display = 'none';
   setLoadMore('#searchPlMore', 'none');
-  if (isFirst) $('#searchSub').textContent = '正在搜索' + (SRC_NAME[source] || '音源 C') + '…';
+  if (isFirst) $('#searchSub').textContent = '正在搜索' + (SRC_NAME[source] || 'B 站') + '…';
   let r;
   if (source === 'netease') r = await api('/api/nc/search?keyword=' + kw + '&page=' + page);
   else if (source === 'qq') r = await api('/api/qq/search?keyword=' + kw + '&page=' + page);
@@ -4611,7 +4618,7 @@ async function tryLoadMoreSearch() {
   }, { passive: true });
 })();
 
-/* 渲染歌单搜索结果：QQ 与音源 A 各一列并排（音源 C 没有歌单接口）。
+/* 渲染歌单搜索结果：QQ 与网易云各一列并排（B 站没有歌单接口）。
  * 索引统一打到 searchPlResults（= qq.concat(nc)）上，点击/收藏逻辑保持原样。 */
 function renderSearchPlaylists() {
   const grid = $('#searchPlGrid');
@@ -4625,7 +4632,7 @@ function renderSearchPlaylists() {
     const from = p.source === 'catalog' ? 'catalog' : (p.source === 'qq' ? 'qq' : 'netease');
     const pid = String(p.plId || p.rawId || p.id || '');
     const saved = from !== 'catalog' && (library.playlists || []).some(x => String(x.srcPlId) === pid && x.importedFrom === from);
-    const srcLabel = from === 'catalog' ? '曲库' : (from === 'qq' ? '音源 B' : '音源 A');
+    const srcLabel = from === 'catalog' ? '曲库' : (from === 'qq' ? 'QQ 音乐' : '网易云');
     return '<div class="pl-card" data-spl="' + idx + '">'
       + '<div class="pl-cover">'
       + (p.cover ? '<img src="' + esc(pic(p.cover)) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : '')
@@ -4651,12 +4658,12 @@ function renderSearchPlaylists() {
   if (plMix.qq.length) {
     const startI = idx;
     const cards = plMix.qq.map(p => cardHtml(p, idx++)).join('');
-    cols.push({ key: 'qq', name: '音源 B', n: plMix.qq.length, html: cards, startI });
+    cols.push({ key: 'qq', name: 'QQ 音乐', n: plMix.qq.length, html: cards, startI });
   }
   if (plMix.nc.length) {
     const startI = idx;
     const cards = plMix.nc.map(p => cardHtml(p, idx++)).join('');
-    cols.push({ key: 'nc', name: '音源 A', n: plMix.nc.length, html: cards, startI });
+    cols.push({ key: 'nc', name: '网易云', n: plMix.nc.length, html: cards, startI });
   }
 
   // 单源时占满整行；多源时按列数并排（最多 3 列）
@@ -4718,7 +4725,7 @@ function renderSearchArtists() {
     if (a.songCount) bits.push(a.songCount + ' 首');
     if (a.albumCount) bits.push(a.albumCount + ' 张专辑');
     const sub = alias || bits.join(' · ');
-    /* 不叠来源角标：列头已经写了「音源 B / 音源 A」，圆形头像上压角标反而糊住脸。
+    /* 不叠来源角标：列头已经写了「QQ 音乐 / 网易云」，圆形头像上压角标反而糊住脸。
      * 歌曲数/专辑数放到名字下面一行。 */
     return '<div class="pl-card ar-card" data-sar="' + idx + '" title="查看 ' + esc(a.name) + ' 的热门歌曲">'
       + '<div class="pl-cover">'
@@ -4738,11 +4745,11 @@ function renderSearchArtists() {
   }
   if (arMix.qq.length) {
     const cards = arMix.qq.map(a => cardHtml(a, idx++)).join('');
-    cols.push({ key: 'qq', name: '音源 B', n: arMix.qq.length, html: cards });
+    cols.push({ key: 'qq', name: 'QQ 音乐', n: arMix.qq.length, html: cards });
   }
   if (arMix.nc.length) {
     const cards = arMix.nc.map(a => cardHtml(a, idx++)).join('');
-    cols.push({ key: 'nc', name: '音源 A', n: arMix.nc.length, html: cards });
+    cols.push({ key: 'nc', name: '网易云', n: arMix.nc.length, html: cards });
   }
 
   grid.className = 'sr-grid sr-grid-' + Math.min(3, cols.length);
@@ -4776,7 +4783,7 @@ function renderSearchArtists() {
  * 只把 kind 换掉，让标题栏显示「歌手」。 */
 async function openArtist(src, id, fallback) {
   const f = fallback || {};
-  const srcName = src === 'catalog' ? '本地曲库' : (src === 'qq' ? '音源 B' : '音源 A');
+  const srcName = src === 'catalog' ? '本地曲库' : (src === 'qq' ? 'QQ 音乐' : '网易云');
   pdState = {
     kind: 'artist', id: String(id), name: f.name || '歌手', cover: f.cover || '',
     count: f.songCount || 0, creator: srcName, desc: '', play: null, list: []
@@ -4798,7 +4805,7 @@ async function openArtist(src, id, fallback) {
   renderSimple($('#pdList'), pdState.list, r.message || '这个歌手暂时没有可播放的歌曲');
 }
 
-/* 收藏 / 取消收藏搜索出来的歌单（按来源归到「音源 A 歌单」或「音源 B 歌单」分类） */
+/* 收藏 / 取消收藏搜索出来的歌单（按来源归到「网易云歌单」或「QQ 音乐歌单」分类） */
 async function toggleSaveSearchPlaylist(p) {
   if (!p || p.source === 'catalog') return;   // 曲库歌单本身就是本地快照，无需收藏
   const from = p.source === 'qq' ? 'qq' : 'netease';
@@ -4811,7 +4818,7 @@ async function toggleSaveSearchPlaylist(p) {
     toast('已取消收藏「' + name + '」');
     return;
   }
-  // 收藏 = 拉取完整曲目存到本地，之后能直接播（放不了的自动换音源 C 源）
+  // 收藏 = 拉取完整曲目存到本地，之后能直接播（放不了的自动换B 站源）
   toast('正在收藏「' + String(p.name || '').slice(0, 12) + '」…');
   try {
     const ep = from === 'qq'
@@ -4840,7 +4847,7 @@ async function toggleSaveSearchPlaylist(p) {
     toast('收藏失败：' + e.message);
   }
 }
-const SRC_NAME = { bili: '音源 C', netease: '音源 A', qq: '音源 B' };
+const SRC_NAME = { bili: 'B站', netease: '网易云', qq: 'QQ音乐' };
 function switchSource(v) {
   if (source === v) return;
   source = v;
@@ -4904,7 +4911,7 @@ function renderSuggest(kw, local, online, loading) {
         '<span class="sg-tag">' + esc(m.tag) + '</span><span class="sg-play">▶</span></div>';
     }).join('');
   }
-  h += '<div class="sg-head"><span>在线音乐</span><span class="sg-tag gray">' + (SRC_NAME[source] || '音源 C') + '</span></div>';
+  h += '<div class="sg-head"><span>在线音乐</span><span class="sg-tag gray">' + (SRC_NAME[source] || 'B 站') + '</span></div>';
   if (loading) {
     h += '<div class="sg-empty">正在联想…</div>';
   } else if (online && online.length) {
@@ -4943,8 +4950,8 @@ async function openSuggest() {
   const seq = ++sgSeq;
   panel.innerHTML = renderSuggest(kw, local, null, true);
   panel.classList.add('show');
-  // 联想必须跟着音源走：之前 QQ 源也去问音源 C 的 /api/suggest，
-  // 弹出的是音源 C 歌曲，点进去播放的是 bvid，和 QQ 搜索结果对不上。
+  // 联想必须跟着音源走：之前 QQ 源也去问B 站的 /api/suggest，
+  // 弹出的是B 站歌曲，点进去播放的是 bvid，和 QQ 搜索结果对不上。
   const sgUrl = source === 'netease' ? '/api/nc/suggest'
     : (source === 'qq' ? '/api/qq/search' : '/api/suggest');
   const r = await api(sgUrl + '?keyword=' + encodeURIComponent(kw));
@@ -5149,6 +5156,8 @@ function clearSearchBox() {
 
 function bind() {
   $$('.nav-item').forEach(b => b.onclick = () => go(b.dataset.view));
+  // 云端歌单页内分类标签（QQ 音乐歌单 / 网易云歌单）：同一入口下切换，不新增历史记录
+  $$('.cloud-tabs .cloud-tab').forEach(b => b.onclick = () => go(b.dataset.cloud, false));
   // 发现页「榜单歌曲」分段标签
   $$('#discTabs .disc-tab').forEach(b => b.onclick = () => setDiscTab(b.dataset.tab));
   // 设置页左侧分组导航：点击滚动到对应卡片
@@ -5171,7 +5180,7 @@ function bind() {
   $('#settingTheme').onclick = $('#btnTheme').onclick;
   bindHotkeys();   // 全局快捷键录制 / 开关 / 恢复默认
 
-  // 输入即联想（不再自动搜索，回车或点条目才搜索，与音源 B 一致）
+  // 输入即联想（不再自动搜索，回车或点条目才搜索，与QQ 音乐一致）
   $('#searchInput').addEventListener('input', e => {
     searchKeyword = e.target.value.trim();
     // 打字阶段**不跳转页面**：只弹联想。真正切到搜索页由回车（runSearch）触发，
@@ -5310,7 +5319,7 @@ function bind() {
       if (searchType === v) return;
       searchType = v;
       $$('#searchTabs .st-tab').forEach(x => x.classList.toggle('on', x.dataset.st === v));
-      // 歌单已是 QQ + 音源 A 双源聚合，不再需要"仅支持某音源"的提示
+      // 歌单已是 QQ + 网易云双源聚合，不再需要"仅支持某音源"的提示
       const hint = $('#stHint');
       if (hint) hint.textContent = '';
       if (searchKeyword) doSearch(1);
@@ -5390,7 +5399,7 @@ function bind() {
   };
   $('#mvBack').onclick = () => back();
   $('#mvFallback').onclick = () => {
-    // 兜底：按音源 C 视频重新解析一次（有些歌的 cid 变了，重取即可）
+    // 兜底：按B 站视频重新解析一次（有些歌的 cid 变了，重取即可）
     const s = mvState.song;
     if (!s) return;
     $('#mvEmpty').style.display = 'none';
@@ -5482,7 +5491,7 @@ function bind() {
   // 「随便听听」按钮已在改版中并入今日推荐大卡（hero 位置被卡片占据），
   // 这里保留逻辑但加存在性判断，避免空引用报错；同时暴露成全局函数供大卡调用。
   const heroPlayHandler = async () => {
-    // 走设置里选定的音源（默认多源混合随机），不再固定只取音源 C
+    // 走设置里选定的音源（默认多源混合随机），不再固定只取B 站
     toast('正在挑选音乐…');
     const batch = await fetchRadioBatch();
     let list = batch.list.slice();
@@ -5539,7 +5548,7 @@ function bind() {
     saveLibrary();
     renderPlaylists();
   };
-  // 一键导入音源 A / 音源 B 歌单
+  // 一键导入网易云 / QQ 音乐歌单
   if ($('#btnImportNc')) $('#btnImportNc').onclick = () => openImport('nc');
   if ($('#btnImportQq')) $('#btnImportQq').onclick = () => openImport('qq');
   if ($('#importClose')) $('#importClose').onclick = () => $('#importModal').classList.remove('show');
@@ -5579,18 +5588,18 @@ function bind() {
     if (e.target === $('#loginHub')) { hubStopAll(); $('#loginHub').classList.remove('show'); }
   };
   $('#settingLoginBtn').onclick = async () => {
-    if ((await api('/api/status')).logged) { await api('/api/logout'); syncLoginUI(); toast('已退出音源 C 登录'); }
+    if ((await api('/api/status')).logged) { await api('/api/logout'); syncLoginUI(); toast('已退出B 站登录'); }
     else openLogin('bili');
   };
   $('#ncSettingLoginBtn').onclick = async () => {
-    if ((await api('/api/nc/status')).logged) { await api('/api/nc/logout'); syncLoginUI(); toast('已退出音源 A 登录'); }
+    if ((await api('/api/nc/status')).logged) { await api('/api/nc/logout'); syncLoginUI(); toast('已退出网易云登录'); }
     else openLogin('netease');
   };
   if ($('#qqSettingLoginBtn')) $('#qqSettingLoginBtn').onclick = async () => {
     const st = await api('/api/qq/status');
     /* 本地有 cookie 但已过期（expired）→ 按钮显示的是「重新登录」，点了应该走登录，
      * 不该走"退出登录"分支（不然用户点了等于白点）。 */
-    if (st && st.logged && !st.expired) { await api('/api/qq/logout'); syncLoginUI(); toast('已退出音源 B 登录'); if (view === 'qq-fav') loadQqFolders(); }
+    if (st && st.logged && !st.expired) { await api('/api/qq/logout'); syncLoginUI(); toast('已退出QQ 音乐登录'); if (view === 'qq-fav') loadQqFolders(); }
     else openLogin('qq');
   };
   $$('#sourceSeg button').forEach(b => b.onclick = () => switchSource(b.dataset.v));
@@ -5629,7 +5638,7 @@ function bind() {
         const names = picked.map(k => (RADIO_SOURCES[k] || {}).name).filter(Boolean);
         const sub = $('#radioSrcSub');
         if (sub) sub.textContent = picked.length === 3
-          ? '多源全选；推荐会在三个平台之间轮流取歌'
+          ? '三源全选；推荐会在三个平台之间轮流取歌'
           : ('只用「' + names.join(' / ') + '」取歌');
         toast('推荐音源：' + names.join(' / '));
       };
@@ -5644,7 +5653,7 @@ function bind() {
       setDesktopLyric(!desktopLyricOn);
     };
 
-    // 底部播放栏的「词」按钮（和音源 B 一致，随手开关）
+    // 底部播放栏的「词」按钮（和QQ 音乐一致，随手开关）
     const barBtn = $('#btnDesktopLyric');
     if (barBtn) {
       barBtn.onclick = () => {

@@ -163,7 +163,7 @@ foreach ($dt in ($desktops | Select-Object -Unique)) {
     $sc = $wsh.CreateShortcut($lnk)
     $sc.TargetPath = Join-Path $env:WINDIR 'explorer.exe'
     $sc.Arguments = 'shell:AppsFolder\' + $aumid
-    $sc.Description = '橙汁音乐 · 多音源桌面音乐播放器'
+    $sc.Description = '橙汁音乐 · B站 / 网易云 / QQ音乐 三音源播放器'
     if ($icoPath) { $sc.IconLocation = $icoPath + ',0' }
     $sc.WindowStyle = 1
     $sc.Save()

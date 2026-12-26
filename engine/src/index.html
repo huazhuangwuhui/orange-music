@@ -58,8 +58,7 @@
       <div class="nav-group">
         <div class="nav-title">发现</div>
         <button class="nav-item active" data-view="discover"><span class="ni"><svg class="ico"><use href="#i-compass"/></svg></span>发现音乐</button>
-        <button class="nav-item" data-view="nc-fav"><span class="ni"><svg class="ico"><use href="#i-listmusic"/></svg></span>云端歌单 A</button>
-        <button class="nav-item" data-view="qq-fav"><span class="ni"><svg class="ico"><use href="#i-music"/></svg></span>云端歌单 B</button>
+        <button class="nav-item" data-view="cloud"><span class="ni"><svg class="ico"><use href="#i-listmusic"/></svg></span>云端歌单</button>
       </div>
       <div class="nav-group">
         <div class="nav-title">我的音乐</div>
@@ -78,7 +77,7 @@
       <div class="side-acts">
         <button class="login-btn" id="btnLogin"><span class="avatar-mini"><svg class="ico"><use href="#i-user"/></svg></span><span id="loginText">登录</span></button>
       </div>
-      <div class="side-tip">多源聚合 · 数据仅保存在本机<br><span id="sideVersion">v…</span></div>
+      <div class="side-tip">三源聚合 · 数据仅保存在本机<br><span id="sideVersion">v…</span></div>
     </div>
   </aside>
 
@@ -113,11 +112,10 @@
             <h1 class="dr-hero-title">Hi，来一杯橙汁 <em>今日为你推荐</em></h1>
             <p class="dr-hero-desc" id="dailyHeroDesc">正在按你的口味生成…</p>
             <div class="dr-hero-acts">
-              <button class="primary-btn dr-hero-play" id="dailyHeroPlay" type="button">播放全部</button>
+              <button class="primary-btn dr-hero-play" id="dailyHeroPlay" type="button"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>播放全部</button>
               <button class="btn dr-hero-refresh" id="dailyRecShuffle" type="button">换一批</button>
               <button class="more-btn dr-hero-all" id="dailyRecAll" type="button">查看全部 ›</button>
             </div>
-            <div class="dr-hint" id="dailyRecHint"></div>
           </div>
           <div class="dr-hero-art" id="dailyHeroArt" aria-hidden="true"></div>
         </section>
@@ -152,7 +150,7 @@
 
       <!-- 搜索结果 -->
       <div class="view" id="view-search" style="display:none">
-        <div class="page-head"><h2 id="searchTitle">搜索音乐</h2><div class="sub" id="searchSub">在上方输入关键词，搜索本地曲库与云端音源</div></div>
+        <div class="page-head"><h2 id="searchTitle">搜索音乐</h2><div class="sub" id="searchSub">在上方输入关键词，搜索本地曲库与网易云 / QQ 音乐 / B 站</div></div>
         <!-- 搜索类型切换：歌曲 / 歌单 / 歌手；歌单与歌手只查云端音源（视频源没有这俩概念） -->
         <div class="search-tabs" id="searchTabs">
           <button class="st-tab on" data-st="song">歌曲</button>
@@ -190,8 +188,8 @@
           </div>
           <div class="head-acts">
             <button class="btn primary" id="btnNewPlaylist"><svg class="ico"><use href="#i-plus"/></svg>新建歌单</button>
-            <button class="btn ghost" id="btnImportNc"><svg class="ico"><use href="#i-download"/></svg>导入音源 A</button>
-            <button class="btn ghost" id="btnImportQq"><svg class="ico"><use href="#i-download"/></svg>导入音源 B</button>
+            <button class="btn ghost" id="btnImportNc"><svg class="ico"><use href="#i-download"/></svg>导入网易云</button>
+            <button class="btn ghost" id="btnImportQq"><svg class="ico"><use href="#i-download"/></svg>导入 QQ 音乐</button>
             <button class="btn ghost" id="btnPlManage"><svg class="ico"><use href="#i-sliders"/></svg>管理</button>
           </div>
         </div>
@@ -206,21 +204,38 @@
         <div class="playlist-grid" id="playlistGrid"></div>
       </div>
 
-      <!-- 云端歌单 B -->
+      <!-- 云端歌单（QQ 音乐歌单 / 网易云歌单 两个分类共用一个入口，页内切换） -->
       <div class="view" id="view-qq-fav" style="display:none">
-        <div class="page-head"><h2>云端歌单 B</h2><div class="sub" id="qqFavSub">扫码登录后读取你账号下的歌单</div></div>
+        <div class="page-head cloud-head">
+          <div>
+            <h2>云端歌单</h2>
+            <div class="sub" id="qqFavSub">扫码登录后读取你账号下的歌单</div>
+          </div>
+          <div class="disc-tabs cloud-tabs" role="tablist" aria-label="云端歌单分类">
+            <button class="disc-tab cloud-tab on" data-cloud="qq-fav" role="tab" aria-selected="true" type="button">QQ 音乐歌单</button>
+            <button class="disc-tab cloud-tab" data-cloud="nc-fav" role="tab" aria-selected="false" type="button">网易云歌单</button>
+          </div>
+        </div>
         <div class="folder-grid" id="qqFolderGrid"></div>
       </div>
 
-      <!-- 音源 C 收藏夹 -->
+      <!-- 音源 C（B站）收藏夹 -->
       <div class="view" id="view-bili-fav" style="display:none">
-        <div class="page-head"><h2>音源 C 收藏夹</h2><div class="sub" id="favSub">登录后读取你的收藏夹</div></div>
+        <div class="page-head"><h2>B站收藏夹</h2><div class="sub" id="favSub">登录后读取你的 B 站收藏夹</div></div>
         <div class="folder-grid" id="folderGrid"></div>
       </div>
 
-      <!-- 云端歌单 A -->
       <div class="view" id="view-nc-fav" style="display:none">
-        <div class="page-head"><h2>云端歌单 A</h2><div class="sub" id="ncFavSub">登录后读取你的歌单</div></div>
+        <div class="page-head cloud-head">
+          <div>
+            <h2>云端歌单</h2>
+            <div class="sub" id="ncFavSub">登录后读取你的网易云歌单</div>
+          </div>
+          <div class="disc-tabs cloud-tabs" role="tablist" aria-label="云端歌单分类">
+            <button class="disc-tab cloud-tab" data-cloud="qq-fav" role="tab" aria-selected="false" type="button">QQ 音乐歌单</button>
+            <button class="disc-tab cloud-tab on" data-cloud="nc-fav" role="tab" aria-selected="true" type="button">网易云歌单</button>
+          </div>
+        </div>
         <div class="folder-grid" id="ncFolderGrid"></div>
       </div>
 
@@ -318,13 +333,13 @@
             <section class="settings-card" id="sec-play" data-sec="play">
               <h3 class="sc-title">播放与音质</h3>
               <div class="setting-row"><div><b>音质</b><div class="sub">登录后可获得更高码率音源</div></div>
-                <select id="settingQuality" aria-label="音质"><option value="80">标准</option><option value="64">流畅</option><option value="120">高清</option><option value="exhigh">极高</option><option value="lossless">无损</option></select>
+                <select id="settingQuality" aria-label="音质"><option value="80">标准</option><option value="64">流畅</option><option value="120">高清</option><option value="exhigh">网易云极高</option><option value="lossless">网易云无损</option></select>
               </div>
               <div class="setting-row"><div><b>推荐音源</b><div class="sub" id="radioSrcSub">可多选；今日推荐从勾选的音源取歌</div></div>
                 <div class="chk-group" id="radioSourceGroup">
-                  <label class="chk"><input type="checkbox" value="qq" checked><span>音源 B</span></label>
-                  <label class="chk"><input type="checkbox" value="nc" checked><span>音源 A</span></label>
-                  <label class="chk"><input type="checkbox" value="bili" checked><span>音源 C</span></label>
+                  <label class="chk"><input type="checkbox" value="qq" checked><span>QQ 音乐</span></label>
+                  <label class="chk"><input type="checkbox" value="nc" checked><span>网易云</span></label>
+                  <label class="chk"><input type="checkbox" value="bili" checked><span>B 站</span></label>
                 </div>
               </div>
             </section>
@@ -389,9 +404,9 @@
 
             <section class="settings-card" id="sec-account" data-sec="account">
               <h3 class="sc-title">账号与音源</h3>
-              <div class="setting-row"><div><b>音源 C 登录</b><div class="sub" id="settingLogin">未登录</div></div><button class="btn" id="settingLoginBtn">扫码登录</button></div>
-              <div class="setting-row"><div><b>音源 A 登录</b><div class="sub" id="ncSettingLogin">未登录</div></div><button class="btn" id="ncSettingLoginBtn">扫码登录</button></div>
-              <div class="setting-row"><div><b>音源 B 登录</b><div class="sub" id="qqSettingLogin">未登录 · 登录后可读取该音源的歌单并播放</div></div><button class="btn" id="qqSettingLoginBtn">扫码登录</button></div>
+              <div class="setting-row"><div><b>B 站登录</b><div class="sub" id="settingLogin">未登录</div></div><button class="btn" id="settingLoginBtn">扫码登录</button></div>
+              <div class="setting-row"><div><b>网易云登录</b><div class="sub" id="ncSettingLogin">未登录</div></div><button class="btn" id="ncSettingLoginBtn">扫码登录</button></div>
+              <div class="setting-row"><div><b>QQ 音乐登录</b><div class="sub" id="qqSettingLogin">未登录 · 登录后可读取你的 QQ 音乐歌单并播放</div></div><button class="btn" id="qqSettingLoginBtn">扫码登录</button></div>
             </section>
 
             <section class="settings-card" id="sec-about" data-sec="about">
