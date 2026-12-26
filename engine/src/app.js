@@ -1059,16 +1059,14 @@ async function playViaBiliFallback(song) {
       audio.src = pr.src;
       audio.currentTime = 0;
       $('#qualityTag').textContent = fmtQuality(pr.quality) + '·B 站';
-      wantPlay = true;
       resolvingPlay = false;
-      // 有用户手势才真正出声；没有（例如兜底/换源是被解析或自动续播触发的）先待播
-      if (gestureFresh()) startPlay(song); else armPendingPlay(song);
+      if (wantPlay) { startPlay(song); } else { armPendingPlay(song, true); }
       updatePlayerUI();
       // 歌词改用这首B 站视频的（原平台歌词可能对不上，B 站这边按标题重新匹配）
       loadLyrics(c.bvid || c.id, cid, c.title, c.author, false, (c.durationSec || 0) * 1000, false);
       renderCurrentViews();
       refreshCommentCount(song);   // 评论/评论数跟着换到的这条B 站视频走
-      if (gestureFresh()) toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
+      toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
       return true;
     }
   } catch (e) { }
@@ -1084,7 +1082,15 @@ let armedAt = 0;
 function withGesture(fn) {
   armedGesture = true;
   armedAt = Date.now();
-  return fn();
+  let r;
+  try { r = fn(); }
+  finally {
+    // 同步部分跑完就落下：之后 await 回来时不再是"用户手势进行中"，
+    // 解析慢 / 窗口切回来 / 后台恢复这些情况都不会被误判成"刚点过"
+    const t = setTimeout(() => { armedGesture = false; }, 0);
+    if (t && t.unref) t.unref();
+  }
+  return r;
 }
 function gestureFresh() { return armedGesture && (Date.now() - armedAt < 15000); }
 
@@ -1111,11 +1117,17 @@ function startPlay(song) {
   }).catch(err => {
     // AbortError：播放过程中又被换掉 src，属正常打断，不要误报成"被浏览器拦了"
     if (err && err.name === 'AbortError') return;
-    // 不管有没有用户手势：能把一首歌解析到地址却没放出声音（策略/焦点/系统音量等），
-    // 都转成「待播」——保留已解析地址，用户再点一次播放就能秒起，不再靠一句让人迷惑的报错
+    /* 就是这一下点「播放全部/点歌」被浏览器策略拦住：
+     * 不是让用户"再点一次"，而是**立刻用同一次点击的手势窗口重试**（保留已解析地址，不重新解析）。
+     * 重试成功就正常出声；仍不行才转「待播」并留提示，状态机不乱。 */
+    const p2 = audio.play();
+    if (p2 && p2.then) {
+      return p2.then(() => {
+        if (pendingPlay && (!wantId || pendingPlay.id === wantId)) pendingPlay = null;
+        const bp = $('#btnPlay'); if (bp) bp.title = '';
+      }).catch(() => { armPendingPlay(song, true); });
+    }
     armPendingPlay(song, true);
-    // 只有确实是在用户刚点过之后仍被拦，才额外给一句说明（区别于程序自动触发的待播）
-    if (gestureFresh()) toast('浏览器阻止了自动播放，请再点一次播放');
   });
 }
 
@@ -1151,6 +1163,7 @@ async function playSong(song, list, index) {
   settleTrack(false);
   pendingPlay = null;   // 换歌了，旧歌的待播标记作废
   resolvingPlay = true; // 解析期间播放键先保持"播放"，解析完再切成"播放中"或"待播"
+  wantPlay = true;      // 解析期间用户若按了暂停，togglePlay 的解析中分支会置 false，解析完就只准备不播
   current = song;
   const cmBadge = $('#cmCount');
   if (cmBadge) { cmBadge.textContent = ''; cmBadge.title = ''; }   // 切歌先清掉上一首的评论数，等新歌查完再填
@@ -1198,22 +1211,24 @@ async function playSong(song, list, index) {
   if (!res || res.code !== 0) {
     // ⭐ 音源放不出来（没版权/没会员/已下架）→ 自动去B 站找同名歌曲替代
     resolvingPlay = false;
+    // 原平台放不出来（没登录/没版权/没会员）→ 先提示原因，再自动去 B 站找替代
     toast((res && res.message) || '音源解析失败，正在从 B 站找替代源…');
     loadLyrics(song.id, cid, song.title, song.author, isNC, song.durationMs, isQQ);
     refreshCommentCount(song);
     probeMv(song);
     renderDrawer(); renderCurrentViews();
     const ok = await playViaBiliFallback(song);
+    // 换源成功时，playViaBiliFallback 自己会 toast「已切换 B 站音源…」并起播；
+    // 这里不要再盖一句"需要登录"让人以为失败——只有确实没换到才提示。
     if (!ok) toast('B 站也没找到可用音源：' + String(song.title || '').slice(0, 20));
     return;
   }
   audio.src = res.src;
   audio.currentTime = 0;
   $('#qualityTag').textContent = fmtQuality(res.quality);
-  wantPlay = true;
   resolvingPlay = false;
-  // 必须是在用户手势里发起的播放才直接放；没有手势的先待播，等用户再点播放
-  if (gestureFresh()) startPlay(song); else armPendingPlay(song);
+  // 用户在解析期间按过「暂停」（wantPlay=false，togglePlay 的解析中分支会置 false）→ 只准备好不一出声
+  if (wantPlay) { startPlay(song); } else { armPendingPlay(song, true); }
   updatePlayerUI();
   loadLyrics(song.id, cid, song.title, song.author, isNC, song.durationMs, isQQ);
   refreshCommentCount(song);
@@ -1376,8 +1391,7 @@ function togglePlay() {
       pendingPlay = null;          // 先清掉，让 startPlay 的"成功/失败"判断干净
       startPlay(current || { id: pid });
       const bp = $('#btnPlay'); if (bp && bp.title === '点这里开始播放') bp.title = '';
-      // 若这次起播被拦（例如全局快捷键/媒体键不算页面手势），startPlay 内部会重新置回待播并提示；
-      // 这里不再额外报错，避免"点了没反应"又没有任何提示。
+      // 起播被拦时 startPlay 会先自动重试一次，再不行才转待播；这里不再额外报错。
       return;
     }
     pendingPlay = null;   // 待播那首已经不是当前歌了，清掉
@@ -1390,6 +1404,11 @@ function togglePlay() {
     if (queue.length) withGesture(() => playSong(queue[qIndex >= 0 ? qIndex : 0], queue, qIndex >= 0 ? qIndex : 0));
     else if (current && current.id) withGesture(() => playSong(current, [current], 0));
     else toast('先在发现页或搜索页选一首歌');
+    return;
+  }
+  if (resolvingPlay) {
+    // 正在解析中：按键表示"这次要出声"，记下意图，解析完自动起播
+    wantPlay = true;
     return;
   }
   if (audio.paused) { wantPlay = true; audio.play().catch(() => {}); }
