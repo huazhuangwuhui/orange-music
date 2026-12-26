@@ -29,6 +29,8 @@ namespace OrangeJuiceMusic.Engine.Sources
         private CatalogData _data = new();
         private readonly Dictionary<string, string> _trackByKey = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _artistByKey = new(StringComparer.Ordinal);
+        /// <summary>正在联网补全曲目的歌手 ID（防止并发重复请求）</summary>
+        private readonly HashSet<string> _expanding = new(StringComparer.Ordinal);
         private Task<JsonObject> _syncTask;
 
         private static readonly JsonSerializerOptions JsonOpts = new()
@@ -39,6 +41,12 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private const long SyncIntervalMs = 6 * 3600 * 1000L;
         private const long PlaylistIntervalMs = 12 * 3600 * 1000L;
+        /// <summary>同步时选出的常听种子歌手数量（每位歌手热身 100 首）</summary>
+        private const int SeedArtistCount = 20;
+        /// <summary>每位歌手最多保存的曲目数（iTunes lookup 一次最多可取 200 首）</summary>
+        private const int ArtistTrackCap = 200;
+        /// <summary>整个曲库的软上限：防止无限增长（只限制新增，已有曲目仍可更新）</summary>
+        private const int MaxTracks = 50000;
 
         public CatalogService()
         {
@@ -138,6 +146,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 if (!_trackByKey.TryGetValue(key, out var id) || !_data.Tracks.ContainsKey(id))
                 {
+                    if (_data.Tracks.Count >= MaxTracks) return null;   // 曲库达到软上限后不再新增
                     id = CatalogKeys.TrackId(title, artist);
                     // 极端情况下 hash 撞了但 key 不同：追加以保证不覆盖
                     if (_data.Tracks.ContainsKey(id) && _data.Tracks[id].Key != key)
@@ -316,6 +325,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 stale = _data.LastSync == 0
                         || _data.Tracks.Count < 20
                         || _data.Playlists.Count < 2
+                        || _data.Version < CatalogData.CurrentVersion
                         || NowMs() - _data.LastSync > SyncIntervalMs;
             }
             if (stale) { _ = SyncAsync(false); }
@@ -346,7 +356,11 @@ namespace OrangeJuiceMusic.Engine.Sources
 
                 BuildFreshPlaylist();
 
-                lock (_lock) _data.LastSync = NowMs();
+                lock (_lock)
+                {
+                    _data.LastSync = NowMs();
+                    _data.Version = CatalogData.CurrentVersion;
+                }
                 Save();
                 return StatusJson(true);
             }
@@ -372,7 +386,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ==================== 种子歌手 ==================== */
 
-        private static List<string> LoadSeedArtists(int max = 10)
+        private static List<string> LoadSeedArtists(int max = SeedArtistCount)
         {
             var lib = ReadLibraryNode();
             if (lib == null) return new List<string>();
@@ -448,6 +462,31 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ==================== 歌手同步 ==================== */
 
+        /// <summary>
+        /// 从 iTunes 歌手搜索结果里挑出真正的本尊：
+        /// 完全同名优先、带曲风分类的优先（过滤爱好者空壳）、首字相同优先。
+        /// </summary>
+        private static JsonNode PickItunesArtist(string name, JsonArray arr)
+        {
+            if (arr == null || arr.Count == 0) return null;
+            var seedNorm = CatalogKeys.Loose(name);
+            JsonNode best = null;
+            int bestScore = int.MinValue;
+            foreach (var a in arr)
+            {
+                var an = J.Str(a, "artistName");
+                if (an.Length == 0) continue;
+                int sc = 0;
+                if (CatalogKeys.SameName(name, an)) sc += 80;
+                if (CatalogKeys.Loose(an) == seedNorm) sc += 40;
+                if (J.Str(a, "primaryGenreName").Length > 0) sc += 25;
+                if (seedNorm.Length > 0 && CatalogKeys.Loose(an).Length > 0
+                    && CatalogKeys.Loose(an)[0] == seedNorm[0]) sc += 3;
+                if (sc > bestScore) { bestScore = sc; best = a; }
+            }
+            return best ?? arr[0];
+        }
+
         private async Task<CatalogArtist> SyncArtistAsync(string name, bool enrichMb, string lastFmKey, bool syncSimilar)
         {
             name = (name ?? "").Trim();
@@ -456,37 +495,18 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             JsonNode best = null;
             var arr = await CatalogProviders.SearchArtistsAsync(name, 5);
-            if (arr.Count > 0)
-            {
-                /* iTunes 歌手搜索里混着大量爱好者上传的同名歌手的空壳（没有 primaryGenreName，
-                 * 热歌往往只有一两首），简繁差异（周杰伦/周杰倫）又会让严格同名比较失效。
-                 * 这里做综合打分：完全同名优先、带曲风分类的优先、首字相同的优先。 */
-                var seedNorm = CatalogKeys.Loose(name);
-                int bestScore = int.MinValue;
-                foreach (var a in arr)
-                {
-                    var an = J.Str(a, "artistName");
-                    if (an.Length == 0) continue;
-                    int sc = 0;
-                    if (CatalogKeys.SameName(name, an)) sc += 80;
-                    if (CatalogKeys.Loose(an) == seedNorm) sc += 40;
-                    if (J.Str(a, "primaryGenreName").Length > 0) sc += 25;
-                    if (seedNorm.Length > 0 && CatalogKeys.Loose(an).Length > 0
-                        && CatalogKeys.Loose(an)[0] == seedNorm[0]) sc += 3;
-                    if (sc > bestScore) { bestScore = sc; best = a; }
-                }
-                best ??= arr[0];
-            }
+            if (arr.Count > 0) best = PickItunesArtist(name, arr);
 
             string itunesId = best != null ? J.Str(best, "artistId") : "";
             var trackIds = new List<string>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
 
+            /* 每位歌手存 100 首热歌（lookup 一次最多可取 200，这里取前 100 兼顾同步耗时） */
             JsonArray songs = null;
             if (itunesId.Length > 0)
-                songs = await CatalogProviders.LookupArtistSongsAsync(itunesId, 50);
+                songs = await CatalogProviders.LookupArtistSongsAsync(itunesId, 100);
             if (songs == null || songs.Count == 0)
-                songs = await CatalogProviders.SearchSongsAsync(name, 30);
+                songs = await CatalogProviders.SearchSongsAsync(name, 100);
 
             foreach (var s in songs)
             {
@@ -498,7 +518,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                     ApplyItunesFields(t, s, "itunes");
                     t.ArtistId = artist.Id;
                 });
-                if (tr != null && seen.Add(tr.Id) && trackIds.Count < 40) trackIds.Add(tr.Id);
+                if (tr != null && seen.Add(tr.Id) && trackIds.Count < 100) trackIds.Add(tr.Id);
             }
 
             string artwork = "";
@@ -592,41 +612,147 @@ namespace OrangeJuiceMusic.Engine.Sources
             lock (_lock)
             {
                 if (!_data.Artists.TryGetValue(artistId, out a)) return null;
-                need = a.TrackIds.Count == 0 || NowMs() - a.TopSyncedAt > 7 * 24 * 3600 * 1000L;
+                need = a.TrackIds.Count == 0
+                    || a.TrackIds.Count < ArtistTrackCap && NowMs() - a.TopSyncedAt > 24 * 3600 * 1000L
+                    || NowMs() - a.TopSyncedAt > 7 * 24 * 3600 * 1000L;
             }
             if (!need) return a;
 
-            // 有 iTunes ID 时直接按 ID 取热歌（最准）；否则重新走同步
-            if (!string.IsNullOrEmpty(a.ItunesId))
+            await ExpandArtistSongsAsync(artistId, force: true);
+            lock (_lock)
             {
-                var songs = await CatalogProviders.LookupArtistSongsAsync(a.ItunesId, 50);
+                if (_data.Artists.TryGetValue(artistId, out var fresh)) return fresh;
+            }
+            return a;
+        }
+
+        /// <summary>
+        /// 联网把某位歌手的全部曲目补进曲库（iTunes lookup 一次最多 200 首），
+        /// 并更新歌手的 TrackIds / 封面 / 曲风。7 天内不重复拉取（force 可强制刷新）。
+        /// 返回 true 表示这次真的联网拿到了数据。
+        /// </summary>
+        private async Task<bool> ExpandArtistSongsAsync(string artistId, bool force = false)
+        {
+            string name, itunesId;
+            long fullAt;
+            lock (_lock)
+            {
+                if (!_data.Artists.TryGetValue(artistId, out var a0)) return false;
+                if (!force && a0.FullSyncedAt > 0 && NowMs() - a0.FullSyncedAt < 7 * 24 * 3600 * 1000L) return false;
+                if (_expanding.Contains(artistId)) return false;   // 同一歌手不并发重复联网
+                _expanding.Add(artistId);
+                name = a0.Name;
+                itunesId = a0.ItunesId ?? "";
+                fullAt = a0.FullSyncedAt;
+            }
+            if (name.Length == 0)
+            {
+                lock (_lock) _expanding.Remove(artistId);
+                return false;
+            }
+            try
+            {
+                // 还没有 iTunes 歌手 ID：先按名字查一次（同一套打分选本尊）
+                if (itunesId.Length == 0)
+                {
+                    var artistArr = await CatalogProviders.SearchArtistsAsync(name, 5);
+                    var best = PickItunesArtist(name, artistArr);
+                    if (best != null)
+                    {
+                        itunesId = J.Str(best, "artistId");
+                        lock (_lock)
+                        {
+                            if (_data.Artists.TryGetValue(artistId, out var a1))
+                            {
+                                if (itunesId.Length > 0) a1.ItunesId = itunesId;
+                                var g = CatalogKeys.ToSimp(J.Str(best, "primaryGenreName"));
+                                if (g.Length > 0 && a1.Genre.Length == 0) a1.Genre = g;
+                            }
+                        }
+                    }
+                }
+
+                JsonArray lookup = null;
+                if (itunesId.Length > 0)
+                    lookup = await CatalogProviders.LookupArtistSongsAsync(itunesId, ArtistTrackCap);
+
+                var merged = new JsonArray();
+                if (lookup != null)
+                    foreach (var s in lookup) merged.Add(s.DeepClone());
+
+                // lookup 数量太少（或没有歌手 ID）再用歌曲搜索按歌手名补一轮，只收歌手名对得上的
+                if (merged.Count < 20)
+                {
+                    var extra = await CatalogProviders.SearchSongsAsync(name, ArtistTrackCap);
+                    var nameLoose = CatalogKeys.Loose(name);
+                    if (extra != null)
+                    {
+                        foreach (var s in extra)
+                        {
+                            if (J.Str(s, "trackName").Length == 0) continue;
+                            var an = CatalogKeys.Loose(J.Str(s, "artistName"));
+                            if (an.Length == 0) continue;
+                            if (an.Contains(nameLoose, StringComparison.Ordinal) || nameLoose.Contains(an, StringComparison.Ordinal))
+                                merged.Add(s.DeepClone());
+                        }
+                    }
+                }
+
                 var ids = new List<string>();
                 var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var s in songs)
+                foreach (var s in merged)
                 {
                     var title = J.Str(s, "trackName");
                     var an = J.Str(s, "artistName");
                     if (title.Length == 0 || an.Length == 0) continue;
-                    var tr = UpsertTrack(title, an, t => { ApplyItunesFields(t, s, "itunes"); t.ArtistId = artistId; });
-                    if (tr != null && seen.Add(tr.Id) && ids.Count < 40) ids.Add(tr.Id);
+                    var tr = UpsertTrack(title, an, t =>
+                    {
+                        ApplyItunesFields(t, s, "itunes");
+                        t.ArtistId = artistId;
+                    });
+                    if (tr != null && seen.Add(tr.Id) && ids.Count < ArtistTrackCap) ids.Add(tr.Id);
                 }
+
                 lock (_lock)
                 {
-                    if (_data.Artists.TryGetValue(artistId, out a))
+                    if (_data.Artists.TryGetValue(artistId, out var a))
                     {
-                        if (ids.Count > 0) a.TrackIds = ids;
-                        if (string.IsNullOrEmpty(a.Artwork))
-                            foreach (var id in ids)
-                                if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { a.Artwork = t.Artwork; break; }
+                        if (ids.Count > 0)
+                        {
+                            a.TrackIds = ids;
+                            if (string.IsNullOrEmpty(a.Artwork))
+                                foreach (var id in ids)
+                                    if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { a.Artwork = t.Artwork; break; }
+                            if (string.IsNullOrEmpty(a.Genre))
+                                foreach (var id in ids)
+                                    if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Genre)) { a.Genre = t.Genre; break; }
+                        }
+                        a.FullSyncedAt = NowMs();
                         a.TopSyncedAt = NowMs();
                         a.UpdatedAt = NowMs();
                     }
                 }
-                Save();
-                return a;
+                if (ids.Count > 0)
+                {
+                    Save();
+                    return true;
+                }
+                // 一条都没拿到时不要标记 FullSyncedAt，下次还能重试
+                lock (_lock)
+                {
+                    if (_data.Artists.TryGetValue(artistId, out var a2)) a2.FullSyncedAt = fullAt;
+                }
+                return false;
             }
-
-            return await SyncArtistAsync(a.Name, enrichMb: false, lastFmKey: null, syncSimilar: false);
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "catalog", "补全歌手曲目失败：" + ex.Message);
+                return false;
+            }
+            finally
+            {
+                lock (_lock) _expanding.Remove(artistId);
+            }
         }
 
         /* ==================== 歌单 / 榜单快照 ==================== */
@@ -849,31 +975,90 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private async Task<JsonObject> SearchSongsAsync(string keyword, string kwLoose, int page, int n)
         {
-            var localIds = new List<(string id, int score)>();
-            lock (_lock)
+            List<string> MatchLocal()
             {
-                foreach (var t in _data.Tracks.Values)
+                var localIds = new List<(string id, int score)>();
+                lock (_lock)
                 {
-                    if (kwLoose.Length == 0) { localIds.Add((t.Id, 0)); continue; }
-                    var nt = CatalogKeys.Loose(t.Title);
-                    var na = CatalogKeys.Loose(t.Artist);
-                    var nal = CatalogKeys.Loose(t.Album);
-                    int sc = -1;
-                    if (nt == kwLoose) sc = 100;
-                    else if (nt.StartsWith(kwLoose, StringComparison.Ordinal)) sc = 80;
-                    else if (nt.Contains(kwLoose, StringComparison.Ordinal)) sc = 60;
-                    else if (na.Contains(kwLoose, StringComparison.Ordinal)) sc = 45;
-                    else if (nal.Contains(kwLoose, StringComparison.Ordinal)) sc = 30;
-                    if (sc >= 0) localIds.Add((t.Id, sc));
+                    foreach (var t in _data.Tracks.Values)
+                    {
+                        if (kwLoose.Length == 0) { localIds.Add((t.Id, 0)); continue; }
+                        var nt = CatalogKeys.Loose(t.Title);
+                        var na = CatalogKeys.Loose(t.Artist);
+                        var nal = CatalogKeys.Loose(t.Album);
+                        int sc = -1;
+                        if (nt == kwLoose) sc = 100;
+                        else if (nt.StartsWith(kwLoose, StringComparison.Ordinal)) sc = 80;
+                        else if (na == kwLoose) sc = 75;
+                        else if (na.StartsWith(kwLoose, StringComparison.Ordinal)) sc = 65;
+                        else if (nt.Contains(kwLoose, StringComparison.Ordinal)) sc = 60;
+                        else if (na.Contains(kwLoose, StringComparison.Ordinal)) sc = 50;
+                        else if (nal.Contains(kwLoose, StringComparison.Ordinal)) sc = 30;
+                        if (sc >= 0) localIds.Add((t.Id, sc));
+                    }
                 }
+                return localIds.OrderByDescending(x => x.score).Select(x => x.id).ToList();
             }
-            var local = localIds.OrderByDescending(x => x.score).Select(x => x.id).ToList();
 
-            /* 本地命中少时联网补搜（iTunes 免登录，速度快） */
+            var local = MatchLocal();
+
+            /* 关键词命中歌手（完全同名 / 名字包含）→ 联网把该歌手全部曲目补进库（最多 200 首），
+             * 这样搜「周杰伦」「许嵩」这类歌手名能出来上百首，而不只是曲库热身时存的几十首。 */
+            if (kwLoose.Length > 0)
+            {
+                var hitArtists = new List<(string id, bool exact)>();
+                lock (_lock)
+                {
+                    foreach (var a in _data.Artists.Values)
+                    {
+                        var an = CatalogKeys.Loose(a.Name);
+                        if (an.Length == 0) continue;
+                        if (an == kwLoose) hitArtists.Add((a.Id, true));
+                        else if (an.StartsWith(kwLoose, StringComparison.Ordinal)
+                                 || (kwLoose.Length >= 2 && an.Contains(kwLoose, StringComparison.Ordinal)))
+                            hitArtists.Add((a.Id, false));
+                    }
+                }
+
+                /* 曲库里还没有这位歌手（例如搜「薛之谦」）→ 联网确认同名歌手后建档再补全 */
+                if (hitArtists.Count == 0 && local.Count < 8)
+                {
+                    var arrA = await CatalogProviders.SearchArtistsAsync(keyword, 5);
+                    var bestA = PickItunesArtist(keyword, arrA);
+                    var bn = bestA != null ? J.Str(bestA, "artistName") : "";
+                    var bnorm = CatalogKeys.Loose(bn);
+                    if (bnorm.Length >= 2 && (bnorm == kwLoose || bnorm.Contains(kwLoose, StringComparison.Ordinal)
+                                              || kwLoose.Contains(bnorm, StringComparison.Ordinal)))
+                    {
+                        var na = UpsertArtist(bn);
+                        lock (_lock)
+                        {
+                            if (_data.Artists.TryGetValue(na.Id, out var a))
+                            {
+                                var itid = J.Str(bestA, "artistId");
+                                if (itid.Length > 0 && a.ItunesId.Length == 0) a.ItunesId = itid;
+                                var g = CatalogKeys.ToSimp(J.Str(bestA, "primaryGenreName"));
+                                if (g.Length > 0 && a.Genre.Length == 0) a.Genre = g;
+                            }
+                        }
+                        hitArtists.Add((na.Id, true));
+                    }
+                }
+
+                bool expanded = false;
+                foreach (var (aid, _) in hitArtists.OrderByDescending(x => x.exact).Take(2))
+                {
+                    if (await ExpandArtistSongsAsync(aid)) expanded = true;
+                }
+                if (expanded) local = MatchLocal();
+            }
+
+            /* 本地命中少时联网补搜（iTunes 免登录，速度快；主要服务「搜歌名」场景） */
             if (kwLoose.Length > 0 && local.Count < 8)
             {
-                var arr = await CatalogProviders.SearchSongsAsync(keyword, 25);
+                var arr = await CatalogProviders.SearchSongsAsync(keyword, 100);
                 bool added = false;
+                int target = Math.Min(200, Math.Max(60, n * 3));
                 foreach (var s in arr)
                 {
                     var title = J.Str(s, "trackName");
@@ -889,7 +1074,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                     var tr = UpsertTrack(title, artist, t => ApplyItunesFields(t, s, "itunes"));
                     lock (_lock) { if (_data.Tracks.Count > before) added = true; }
                     if (tr != null && !local.Contains(tr.Id)) local.Add(tr.Id);
-                    if (local.Count >= n + 10) break;
+                    if (local.Count >= target) break;
                 }
                 if (added) Save();
             }
@@ -1023,7 +1208,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             var list = new JsonArray();
             lock (_lock)
             {
-                foreach (var tid in (a.TrackIds ?? new List<string>()).Take(30))
+                foreach (var tid in (a.TrackIds ?? new List<string>()).Take(ArtistTrackCap))
                     if (_data.Tracks.TryGetValue(tid, out var t)) list.Add(MapTrackSong(t));
             }
             return new JsonObject
@@ -1049,7 +1234,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 name = artist.Name;
                 cover = artist.Artwork ?? "";
                 desc = string.Join(" · ", new[] { artist.Genre }.Concat(artist.Tags ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x)));
-                foreach (var tid in (artist.TrackIds ?? new List<string>()).Take(30))
+                foreach (var tid in (artist.TrackIds ?? new List<string>()).Take(ArtistTrackCap))
                     if (_data.Tracks.TryGetValue(tid, out var t)) list.Add(MapTrackSong(t));
             }
             return new JsonObject

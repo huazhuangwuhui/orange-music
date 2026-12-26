@@ -51,6 +51,8 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>热门曲目（按平台热度顺序）</summary>
         public List<string> TrackIds { get; set; } = new();
         public long TopSyncedAt { get; set; }
+        /// <summary>最近一次「全量曲目」补齐时间（搜索命中歌手 / 打开歌手页时联网拉过最多 200 首）</summary>
+        public long FullSyncedAt { get; set; }
         public long UpdatedAt { get; set; }
     }
 
@@ -69,7 +71,9 @@ namespace OrangeJuiceMusic.Engine.Sources
 
     internal sealed class CatalogData
     {
-        public int Version { get; set; } = 2;
+        /// <summary>数据结构版本：2=每歌手 40 首；3=20 位种子歌手 × 100 首 + 按需补全 200 首（升级后触发一次扩容同步）</summary>
+        public const int CurrentVersion = 3;
+        public int Version { get; set; } = CurrentVersion;
         public long UpdatedAt { get; set; }
         /// <summary>最近一次完整同步时间（毫秒时间戳）</summary>
         public long LastSync { get; set; }
