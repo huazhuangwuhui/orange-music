@@ -467,6 +467,18 @@ namespace OrangeJuiceMusic.Engine
                 return first.Contains("我想牵着你的手") && !first.Contains("沉沦与遐想");
             });
 
+            await Check("换源：带影视剧注释的歌名（广寒光(影视剧《明月曾照江东寒》插曲)）能找到正片", async () =>
+            {
+                var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("广寒光(影视剧《明月曾照江东寒》插曲)")
+                        + "&artist=" + Uri.EscapeDataString("徐良 & 郭静") + "&duration=273&want=3";
+                var node = await GetJson(http, q);
+                var list = node?["list"] as JsonArray;
+                if (list == null || list.Count == 0) return false;
+                var first = list[0]?["title"]?.ToString() ?? "";
+                Console.WriteLine("    首选: " + first);
+                return first.Contains("广寒光") && !first.Contains("广寒宫");
+            });
+
             await Check("换源：虚构歌名宁可不换，不误配", async () =>
             {
                 var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("这歌名根本不存在zzz")

@@ -898,29 +898,84 @@ function _isSubseq(needle, hay) {
   for (const c of hay) if (c === needle[i] && ++i === needle.length) return true;
   return false;
 }
+function _cleanTitle(title) {
+  let t = String(title || '').trim();
+  if (!t) return '';
+  t = t.replace(/[（(【\[][^（()）【】\[\]]*[)）】\]]/g, '');
+  t = t.replace(/\s*(插曲|主题曲|片头曲|片尾曲|推广曲|宣传曲|概念曲|背景音乐|BGM|配乐|原声)\s*$/i, '');
+  t = t.replace(/\s+/g, ' ').trim();
+  return t.length >= 2 ? t : String(title || '').trim();
+}
+/* 与引擎 SourceB 的 TitleTier/IsNear 同口径：
+ *   书名号后紧跟「插曲/主题曲/…」的是作品名（不算歌名，也不能用来否决）；
+ *   其余书名号里出现「别的歌名」→ 直接否决（避免歌词含搜索词的另一首歌）。 */
+function _titleTier(keys, norm) {
+  if (!norm) return 0;
+  let best = 0;
+  for (const k of keys) {
+    if (!k) continue;
+    if (k === norm) return 3;
+    // 与后端一致：整条标题包含短歌名只在歌名够长(≥5)时才算完整命中；
+    // 短歌名（如「广寒光」）靠下面的「顺序包含 + 多出字数受控」走近似档
+    if (norm.length >= 5 && k.includes(norm)) return 3;
+    const extra = Math.abs(k.length - norm.length);
+    if (norm.length < 5 && k.length > norm.length) {
+      // 短歌名 + 很长的标题：歌名片段出现在标题里且附近没有「别的《歌名》」佐证之外的内容
+      // （视频站正片标题常把整段简介塞进标题；此时 2 的额外字数上限对短歌名过严）
+      if (k.includes(norm)) best = Math.max(best, 2);
+    }
+    const maxExtra = Math.max(1, Math.ceil(Math.min(k.length, norm.length) / 4));
+    if (k.length >= norm.length && norm.length >= 3 && _isSubseq(norm, k) && extra <= maxExtra) best = Math.max(best, 2);
+    if (k.length >= 4 && _editDist(k, norm, norm.length >= 7 ? 2 : 1) <= (norm.length >= 7 ? 2 : 1)) best = Math.max(best, 1);
+  }
+  return best;
+}
+function _editDist(a, b, cap) {
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  if (Math.abs(a.length - b.length) > cap) return cap + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j), cur = new Array(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    cur[0] = i; let rowMin = cur[0];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > cap) return cap + 1;
+    [prev, cur] = [cur, prev];
+  }
+  return prev[b.length];
+}
+function _isNear(b, norm) { return _titleTier([b], norm) >= 2; }
+function _isNearLike(b, norm) { return _titleTier([b], norm) >= 1; }
 function biliTitleMatches(videoTitle, songTitle) {
-  const vt = _normSong(videoTitle), st = _normSong(songTitle);
+  const raw = String(videoTitle || '');
+  const vt = _normSong(raw), st = _normSong(songTitle);
   if (!vt || !st) return false;
-  // 标题里写了《别的歌名》→ 这是另一首歌（搜索词只是它的一句歌词），一律不认
-  const books = (String(videoTitle).match(/《([^》]{1,50})》/g) || []).map(x => _normSong(x.slice(1, -1))).filter(Boolean);
-  const near = (x, y) => {
-    if (x === y) return true;
-    const extra = Math.abs(x.length - y.length);
-    const maxExtra = Math.max(1, Math.ceil(Math.min(x.length, y.length) / 4));
-    if (Math.min(x.length, y.length) >= 3) {
-      const short = x.length <= y.length ? x : y, long = x.length > y.length ? x : y;
-      if (_isSubseq(short, long) && extra <= maxExtra) return true;
+  const sc = _normSong(_cleanTitle(songTitle));
+  const targets = [st, ...(sc && sc !== st ? [sc] : [])];
+  const all = [...raw.matchAll(/《([^》]{1,50})》/g)];
+  const other = [], work = [];
+  for (const m of all) {
+    const after = raw.slice(m.index + m[0].length);
+    if (/^\s*(插曲|主题曲|片头曲|片尾曲|推广曲|宣传曲|概念曲|背景音乐|BGM|配乐|原声)/i.test(after)) work.push(_normSong(m[1]));
+    else other.push(_normSong(m[1]));
+  }
+  const ann = (b) => {
+    for (const m of raw.matchAll(/[（(【\[][^（()）【】\[\]]*[)）】\]]/g)) {
+      if (_normSong(m[0]).includes(b) || _normSong(m[0].replace(/[（()）【】\[\]]/g, '')).includes(b)) return true;
     }
     return false;
   };
-  if (books.some(b2 => !near(b2, st))) return false;
-  if (vt === st) return true;
-  if (st.length >= 5 && vt.includes(st)) return true;
-  if (books.some(b2 => near(b2, st))) return true;
-  const extra = Math.abs(vt.length - st.length);
-  const maxExtra = Math.max(1, Math.ceil(Math.min(vt.length, st.length) / 4));
-  if (st.length >= 3 && vt.length > st.length && _isSubseq(st, vt) && extra <= maxExtra) return true;
-  if (st.length >= 3 && st.length > vt.length && _isSubseq(vt, st) && extra <= maxExtra) return true;
+  // 标题里写了《别的歌名》→ 这是另一首歌（搜索词只是它的歌词），一律不认
+  if (other.some(b => b.length >= 2 && !targets.some(t => _isNear(b, t)) && !ann(b))) return false;
+  const keys = [vt, ...other];
+  for (const w of work) if (targets.some(t => _isNearLike(w, t))) keys.push(w);
+  // 每个钥匙单独比、合在一起也比；命中任一歌名口径即算对得上
+  for (const tg of targets) {
+    if (_titleTier(keys, tg) > 0) return true;
+    for (const k of keys) if (k && _titleTier([k], tg) > 0) return true;
+  }
   return false;
 }
 

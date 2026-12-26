@@ -1159,6 +1159,9 @@ namespace OrangeJuiceMusic.Engine.Sources
                 if (k.Length == 0) continue;
                 if (k == norm) return 3;
                 if (norm.Length >= 5 && k.Contains(norm)) return 3;
+                // 短歌名（<5 字）对整条长标题：只要完整出现在标题里，就认为近似命中
+                // （视频站正片标题常把整段简介塞进标题，对短歌名再用「多出的字数」限制会误杀）
+                if (norm.Length < 5 && k.Length > norm.Length && k.Contains(norm)) best = Math.Max(best, 2);
 
                 int extra = Math.Abs(k.Length - norm.Length);
                 int maxExtra = Math.Max(1, (Math.Min(k.Length, norm.Length) + 3) / 4);
@@ -1171,6 +1174,20 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
             }
             return best;
+        }
+
+        /* 去掉歌名里的括号注释：曲库/平台常把「广寒光(影视剧《明月曾照江东寒》插曲)」这种整串当歌名，
+         * 但视频站只认歌名本身。中英文括号都处理，嵌套的《》随括号一起去掉。
+         * 只去注释，不动歌名本身。 */
+        private static string CleanTitle(string title)
+        {
+            var t = (title ?? "").Trim();
+            if (t.Length == 0) return "";
+            t = Regex.Replace(t, @"[（(【\[][^（()）【】\[\]]*[)）】\]]", "");
+            // 括号去掉后可能剩下「XX 插曲 / XX 主题曲 / XX 片尾曲」这种「作品名 + 用途」尾巴，一并去掉
+            t = Regex.Replace(t, @"\s*(插曲|主题曲|片头曲|片尾曲|推广曲|宣传曲|概念曲|背景音乐|BGM|配乐|原声)\s*$", "", RegexOptions.IgnoreCase);
+            t = Regex.Replace(t, @"\s+", " ").Trim();
+            return t.Length >= 2 ? t : (title ?? "").Trim();
         }
 
         // 歌手是否出现：归一化全文包含，或按分隔符拆开后任一段完整出现（≥2 字）
@@ -1209,29 +1226,69 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (sec > 0 && (sec < 40 || sec > 720)) return (-999, "duration");
 
             var nTitle = NormText(title);
+            var nClean = NormText(CleanTitle(title));
             if (nTitle.Length == 0) return (-999, "no-title");
             var nt = NormText(t);
             var nd = NormText(J.Str(v, "desc"));
             var nHay = nt + nd;
 
-            // 标题里《》里的内容 + 整个标题作为两个钥匙
-            var books = Regex.Matches(t, "《([^》]{1,50})》").Select(m => NormText(m.Groups[1].Value)).ToList();
+            /* 《书名号》的角色判定（放在最前，后面的匹配全部依赖它）：
+             *   1) 书名号后紧跟「插曲/主题曲/片头曲/片尾曲/推广曲/宣传曲/概念曲/BGM/原声」→ 这是**作品名**
+             *      （影视剧/动画/游戏），不是歌名。例：「广寒光《明月曾照江东寒》插曲-徐良&郭静」里
+             *      《明月曾照江东寒》是剧名，歌名是外面那个「广寒光」。
+             *   2) 其余书名号才是「歌名」候选。
+             *   3) 出现「别的歌名」（既不是搜索词、也不是它的去注释版、也不在括号注释里）→ 一票否决，
+             *      避免把「歌词里含搜索词的另一首歌」当原曲（旧 bug：我想牵你的手 → 《沉沦与遐想》）。 */
+            var booksAll = Regex.Matches(t, "《([^》]{1,50})》").ToList();
+            var workBooks = new HashSet<int>();
+            for (int bi = 0; bi < booksAll.Count; bi++)
+            {
+                var after = t.Substring(Math.Min(t.Length, booksAll[bi].Index + booksAll[bi].Length));
+                if (Regex.IsMatch(after, @"^\s*(插曲|主题曲|片头曲|片尾曲|推广曲|宣传曲|概念曲|背景音乐|BGM|配乐|原声)", RegexOptions.IgnoreCase))
+                    workBooks.Add(bi);
+            }
+            var otherBooks = new List<string>();
+            var workBookNames = new List<string>();
+            for (int bi = 0; bi < booksAll.Count; bi++)
+            {
+                var nb = NormText(booksAll[bi].Groups[1].Value);
+                if (nb.Length == 0) continue;
+                if (workBooks.Contains(bi)) workBookNames.Add(nb); else otherBooks.Add(nb);
+            }
+            bool IsAnnotation(string b, string rawTitle)
+            {
+                foreach (Match m in Regex.Matches(rawTitle ?? "", @"[（(【\[][^（()）【】\[\]]*[)）】\]]"))
+                {
+                    if (NormText(m.Value).Contains(b)) return true;
+                    if (NormText(Regex.Replace(m.Value, @"[（()）【】\[\]]", "")).Contains(b)) return true;
+                }
+                return false;
+            }
+            if (otherBooks.Any(b => b.Length >= 2 && !IsNear(b, nTitle) && !IsNear(b, nClean) && !IsAnnotation(b, t)))
+                return (-999, "title-miss");
+
+            /* 匹配钥匙：
+             *   · 标题本身
+             *   · 歌名型书名号（otherBooks）
+             *   · 作品名型书名号（workBookNames）**只有当它接近搜索词时才用**——这样
+             *     「于朦胧《明月曾照江东寒》插曲」这种把剧名当歌名的投稿，搜「明月曾照江东寒」时仍能命中；
+             *     而搜「广寒光」时它不会被拿来当歌名（因为不 near）。 */
             var keys = new List<string> { nt };
-            keys.AddRange(books.Where(x => x.Length > 0));
+            keys.AddRange(otherBooks);
+            foreach (var wb in workBookNames) if (IsNear(wb, nTitle) || (nClean.Length > 0 && IsNear(wb, nClean))) keys.Add(wb);
 
             var tier = TitleTier(keys, nTitle);
+            if (nClean.Length > 0 && nClean != nTitle) tier = Math.Max(tier, TitleTier(keys, nClean));
             if (tier == 0)
             {
                 // 标题本身对不上，再看简介里有没有完整歌名（有些投稿把歌名写在简介里）
                 var dkeys = new List<string> { nd };
-                dkeys.AddRange(books.Where(x => x.Length > 0));
-                tier = TitleTier(dkeys, nTitle);
+                dkeys.AddRange(otherBooks);
+                tier = Math.Max(TitleTier(dkeys, nTitle), nClean.Length > 0 ? TitleTier(dkeys, nClean) : 0);
             }
-            // 标题里带了别的《歌名》：除非那个《歌名》就是搜索词，否则说明这是另一首歌（含搜索词的歌词），不认
-            var foreignBook = books.Any(b => b.Length >= 2 && !IsNear(b, nTitle));
-            if (foreignBook) return (-999, "title-miss");
             if (tier == 0) return (-999, "title-miss");
-            bool inTitle = tier >= 2 && (nt.Contains(nTitle) || books.Any(b => b == nTitle || (nTitle.Length >= 4 && b.Contains(nTitle))));
+            var allBooks = otherBooks.Concat(workBookNames).ToList();
+            bool inTitle = tier >= 2 && (nt.Contains(nTitle) || allBooks.Any(b => b == nTitle || (nTitle.Length >= 4 && b.Contains(nTitle))));
 
             double score = 0;
             // 歌名：精确 70 / 近似 44（近似只允许进候选，最终是否采用由阈值决定）
@@ -1272,10 +1329,39 @@ namespace OrangeJuiceMusic.Engine.Sources
             var clean = (title ?? "").Trim();
             if (clean.Length == 0) return new JsonObject { ["code"] = -1, ["message"] = "缺少歌名", ["list"] = new JsonArray() };
 
+            var shortTitle = CleanTitle(clean);          // 去括号注释后的歌名（视频站通常只认这个）
             var a = (artist ?? "").Trim();
+
+            /* 多路查询（去重）：
+             *   1. 短歌名 + 主歌手     —— 最像人手输入，命中率最高
+             *   2. 短歌名             —— 短歌名本身可搜（如「广寒光」）
+             *   3. 完整歌名 + 歌手     —— 带「影视剧《…》插曲」这种注释时，直接搜往往搜不到
+             *   4. 完整歌名           —— 兜底
+             * 以前只有后两种：像「广寒光(影视剧《明月曾照江东寒》插曲)」这种歌名，B 站搜索结果里
+             * 那条「广寒光《明月曾照江东寒》插曲」根本排不进前 30，于是换源直接判没找到。 */
             var queries = new List<string>();
-            if (a.Length >= 2) queries.Add(clean + " " + a);   // 歌名 + 歌手（最优先）
-            queries.Add(clean);                                 // 只搜歌名（兜底）
+            void AddQuery(string q)
+            {
+                q = (q ?? "").Trim();
+                if (q.Length == 0) return;
+                if (!queries.Contains(q, StringComparer.Ordinal)) queries.Add(q);
+            }
+            var mainArtist = a;
+            foreach (var part in Regex.Split(a, "[/、,，&]+"))
+                if (part.Trim().Length >= 2) { mainArtist = part.Trim(); break; }
+
+            if (shortTitle.Length >= 2 && shortTitle != clean)
+            {
+                if (a.Length >= 2) AddQuery(shortTitle + " " + a);
+                if (mainArtist.Length >= 2 && mainArtist != a) AddQuery(shortTitle + " " + mainArtist);
+                AddQuery(shortTitle);
+            }
+            else if (a.Length >= 2)
+            {
+                AddQuery(shortTitle + " " + a);
+            }
+            if (a.Length >= 2) AddQuery(clean + " " + a);
+            AddQuery(clean);
 
             var tasks = queries.Select(q => SearchAsync(q, 1, 30, "totalrank")).ToArray();
             await Task.WhenAll(tasks);
@@ -1293,13 +1379,21 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
             }
 
-            if (pool.Count == 0) return new JsonObject { ["code"] = 0, ["list"] = new JsonArray(), ["total"] = 0 };
+            if (pool.Count == 0) return new JsonObject { ["code"] = 0, ["list"] = new JsonArray(), ["total"] = 0, ["query"] = string.Join(" / ", queries) };
 
+            /* 用「完整歌名」和「去注释短歌名」各评一次：短歌名命中的正片（如「广寒光」）
+             * 即使标题里没带剧名注释，也要能被认出来；完整歌名命中则照旧更精确。 */
             var scored = new List<(JsonObject v, int score)>();
             foreach (var v in pool)
             {
-                var (score, _) = FallbackScore(v, clean, a, durSec);
-                if (score > 0) scored.Add((v, score));
+                var (s1, _) = FallbackScore(v, clean, a, durSec);
+                var best = s1;
+                if (shortTitle.Length >= 2 && shortTitle != clean)
+                {
+                    var (s2, _) = FallbackScore(v, shortTitle, a, durSec);
+                    if (s2 > best) best = s2;
+                }
+                if (best > 0) scored.Add((v, best));
             }
             scored.Sort((x, y) => y.score.CompareTo(x.score));
 
