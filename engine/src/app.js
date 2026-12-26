@@ -881,16 +881,84 @@ function sourceLabel(src) {
  * 这里只负责：请求候选 → 逐个试能否拿到音源 → 成功就换过去。
  * 换源结果会记在 song 上（_altBvid），同一首重复播放就不用再搜一次。
  */
+/* 判断一条 B 站视频标题是否「对得上」曲库歌名（与引擎 SourceB 的 TitleTier 同口径）：
+ *   归一化后完全相同 / 标题包含完整歌名 / 顺序包含且多出字数受控（缺字、错字）。
+ * 用于核对旧版换源缓存是否还被新算法认可——比如旧缓存把《我想牵你的手》换到了
+ * 《沉沦与遐想》（标题里只有一句歌词），这里会判为对不上并重新搜。 */
+function _normSong(s) {
+  return String(s || '').toLowerCase()
+    .replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/\u3000/g, ' ')
+    .replace(/\s+/g, '')
+    .replace(/[【】\[\]（）()《》"'、,，.。!！?？~～\-—–_/\\|:：;；*#@&+≈·•…]/g, '');
+}
+function _isSubseq(needle, hay) {
+  if (!needle || !hay) return false;
+  let i = 0;
+  for (const c of hay) if (c === needle[i] && ++i === needle.length) return true;
+  return false;
+}
+function biliTitleMatches(videoTitle, songTitle) {
+  const vt = _normSong(videoTitle), st = _normSong(songTitle);
+  if (!vt || !st) return false;
+  // 标题里写了《别的歌名》→ 这是另一首歌（搜索词只是它的一句歌词），一律不认
+  const books = (String(videoTitle).match(/《([^》]{1,50})》/g) || []).map(x => _normSong(x.slice(1, -1))).filter(Boolean);
+  const near = (x, y) => {
+    if (x === y) return true;
+    const extra = Math.abs(x.length - y.length);
+    const maxExtra = Math.max(1, Math.ceil(Math.min(x.length, y.length) / 4));
+    if (Math.min(x.length, y.length) >= 3) {
+      const short = x.length <= y.length ? x : y, long = x.length > y.length ? x : y;
+      if (_isSubseq(short, long) && extra <= maxExtra) return true;
+    }
+    return false;
+  };
+  if (books.some(b2 => !near(b2, st))) return false;
+  if (vt === st) return true;
+  if (st.length >= 5 && vt.includes(st)) return true;
+  if (books.some(b2 => near(b2, st))) return true;
+  const extra = Math.abs(vt.length - st.length);
+  const maxExtra = Math.max(1, Math.ceil(Math.min(vt.length, st.length) / 4));
+  if (st.length >= 3 && vt.length > st.length && _isSubseq(st, vt) && extra <= maxExtra) return true;
+  if (st.length >= 3 && st.length > vt.length && _isSubseq(vt, st) && extra <= maxExtra) return true;
+  return false;
+}
+
 async function playViaBiliFallback(song) {
   if (!song || !song.id) return false;
   // 本来就是B 站源的不用换（B 站自己放不出来说明视频本身有问题）
   if (songSource(song) === 'bili') return false;
 
   try {
-    // 缓存：同一首换过源就直接复用，省一次搜索
+    // 缓存：同一首换过源就直接复用，省一次搜索。
+    // ⚠️ 但缓存是「上一次换源时」算的：旧版算法可能把它换到了错误的歌（例如《我想牵你的手》
+    //    曾被换到《沉沦与遐想》）。换源算法升级后，复用的缓存在这里先核对一次：
+    //    取回视频标题，只有标题里仍能对上歌名（精确/近似）才沿用，否则作废并重新搜。
     let candidates = [];
     if (song._altBvid && song._altCid) {
-      candidates = [{ id: song._altBvid, bvid: song._altBvid, cid: song._altCid, title: song.title, author: song.author }];
+      let okCache = false;
+      try {
+        const info = await api('/api/video?bvid=' + encodeURIComponent(song._altBvid));
+        const realTitle = (info && info.title) || '';
+        if (realTitle && biliTitleMatches(realTitle, song.title)) {
+          okCache = true;
+          song._altTitle = realTitle;
+          candidates = [{ id: song._altBvid, bvid: song._altBvid, cid: song._altCid, title: realTitle, author: song.author, cid: song._altCid }];
+        } else {
+          // 旧缓存对不上 → 作废，重新走 /api/fallback
+          delete song._altBvid; delete song._altCid; delete song._altTitle; delete song._altScore;
+        }
+      } catch (e) { okCache = false; }
+      if (!okCache) {
+        const dur = Number(song.durationSec)
+          || (song.durationMs ? Math.round(song.durationMs / 1000) : 0)
+          || (song.duration ? parseDurToSec(song.duration) : 0);
+        const r = await api('/api/fallback?title=' + encodeURIComponent(song.title || '')
+          + '&artist=' + encodeURIComponent(song.author || '')
+          + '&duration=' + (dur || 0)
+          + '&want=3');
+        candidates = (r && r.list) || [];
+      }
     } else {
       const dur = Number(song.durationSec)
         || (song.durationMs ? Math.round(song.durationMs / 1000) : 0)
