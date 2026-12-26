@@ -454,6 +454,29 @@ namespace OrangeJuiceMusic.Engine
                 return false;
             });
 
+            await Check("换源：缺字歌名不误配到另一首（我想牵你的手 → 许嵩《我想牵着你的手》）", async () =>
+            {
+                var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("我想牵你的手")
+                        + "&artist=" + Uri.EscapeDataString("许嵩") + "&duration=153&want=3";
+                var node = await GetJson(http, q);
+                var list = node?["list"] as JsonArray;
+                if (list == null || list.Count == 0) return false;
+                var first = list[0]?["title"]?.ToString() ?? "";
+                Console.WriteLine("    首选: " + first);
+                // 必须命中原曲（标题里出现「我想牵着你的手」），不能是歌词里带这句的《沉沦与遐想》
+                return first.Contains("我想牵着你的手") && !first.Contains("沉沦与遐想");
+            });
+
+            await Check("换源：虚构歌名宁可不换，不误配", async () =>
+            {
+                var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("这歌名根本不存在zzz")
+                        + "&artist=" + Uri.EscapeDataString("某某") + "&duration=200&want=3";
+                var node = await GetJson(http, q);
+                var list = node?["list"] as JsonArray;
+                Console.WriteLine("    命中 " + (list?.Count ?? 0) + " 条（应为 0）");
+                return list != null && list.Count == 0;
+            });
+
             await Check("视频扫码：返回二维码图", async () =>
             {
                 var node = await GetJson(http, baseUrl + "api/qr/generate");

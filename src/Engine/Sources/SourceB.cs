@@ -52,9 +52,6 @@ namespace OrangeJuiceMusic.Engine.Sources
             "(鼓谱|谱子|曲谱|简谱|吉他谱|钢琴谱|教学|教程|指法|乐理|和弦|扒带|伴奏制作|remix教学|剪辑教程|调音|混音教程|翻跳|舞蹈|挑战|盘点|排行|榜单|TOP\\s*\\d|十大|合集|合辑|串烧|一小时|1小时|小时循环|纯享|切片|片段合集|鬼畜|搞笑|解说|reaction|直播|录播|回放|相声|有声书|广播剧|播客|电台|助眠|白噪音|素材|无水印|可商用|背景视频)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private static readonly Regex FallbackGood = new(
-            "(无损|Hi-?Res|HIFI|高音质|音质|纯音频|动态歌词|歌词版|完整版|原曲|单曲|官方|MV|4K|1080P)",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private readonly CloudHttp _http;
         private readonly CzEngine _engine;
@@ -1086,52 +1083,186 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 换源：按歌名在视频站找替代音源 ================= */
 
+        /* B 站搜索的「keywords」字段会把原曲名拆成标签，简介/标题都可能被截断，故多路互补使用。
+         * 评判原则（2026-12 重写）：宁缺毋滥。标题或《》里的歌名必须与搜索词近乎一致，
+         * 只靠歌手、时长、热度加分绝不能顶替「歌名对不上」——以前「我想牵你的手」缺一个「着」
+         * 被当成子串命中，换到的是《沉沦与遐想》（标题里恰好有「我想牵你的手」这句歌词）。 */
+
+        /* 正向：原曲/官方/高音质/录音棚/MV 等「像正片」的信号；负向：翻唱/伴奏/教学/改编。
+         * 只作小幅调整，不参与「歌名是否命中」的判定。 */
+        private static readonly Regex FallbackGood = new(
+            "(原曲|原唱|官方|无损|Hi-?Res|HIFI|高音质|音质|纯音频|动态歌词|歌词版|完整版|录音棚|MV|4K|1080P)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex FallbackBad = new(
+            "(翻唱|改编|remix|混音|降调|升调|变速|0\\.8x|0\\.9x|钢琴版|钢琴曲|吉他版|吉他弹唱|指弹|伴奏|纯音乐|消音|清唱|教学|教程|鼓谱|曲谱|乐谱|简谱|吉他谱|钢琴谱|指法|和弦|扒带|切片|片段|试听|铃声|前奏|高潮|加速版|慢放|慢摇|男声版|女声版)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static string NormText(string s)
         {
             var t = (s ?? "").ToLowerInvariant();
-            t = Regex.Replace(t, @"[\s\u3000]+", "");
-            return Regex.Replace(t, "[【】\\[\\]（）()《》\"'、,，.。!！?？~～\\-—_/\\\\|:：;；*#@&+]", "");
+            // 全角转半角（数字/字母/括号），并去掉空白与标点
+            var sb = new System.Text.StringBuilder(t.Length);
+            foreach (var ch in t)
+                sb.Append(ch >= '\uFF01' && ch <= '\uFF5E' ? (char)(ch - 0xFEE0) : ch == '\u3000' ? ' ' : ch);
+            t = sb.ToString();
+            t = Regex.Replace(t, @"[\s]+", "");
+            return Regex.Replace(t, "[【】\\[\\]（）()《》\"'、,，.。!！?？~～\\-—–_/\\\\|:：;；*#@&+≈·•…]", "");
+        }
+
+        /* 判两串是否「近似同曲」：长度为 L 的短串能按顺序匹配长串中的全部字符，
+         * 且长串最多多出 max(1, 4/L) 个字符（L≤4 时最多多 1 个，L≥8 时最多多 25%）。
+         * 用来认「少字/多字/错字」的原曲，如「我想牵你的手」↔「我想牵着你的手」。 */
+        private static bool IsSubsequence(string needle, string hay)
+        {
+            if (string.IsNullOrEmpty(needle) || string.IsNullOrEmpty(hay)) return false;
+            int i = 0;
+            foreach (var c in hay) { if (c == needle[i] && ++i == needle.Length) return true; }
+            return false;
+        }
+
+        private static int EditDistance(string a, string b, int cap)
+        {
+            if (a.Length == 0) return b.Length;
+            if (b.Length == 0) return a.Length;
+            if (Math.Abs(a.Length - b.Length) > cap) return cap + 1;
+            var prev = new int[b.Length + 1];
+            var cur = new int[b.Length + 1];
+            for (int j = 0; j <= b.Length; j++) prev[j] = j;
+            for (int i = 1; i <= a.Length; i++)
+            {
+                cur[0] = i;
+                int rowMin = cur[0];
+                for (int j = 1; j <= b.Length; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                    if (cur[j] < rowMin) rowMin = cur[j];
+                }
+                if (rowMin > cap) return cap + 1;
+                (prev, cur) = (cur, prev);
+            }
+            return prev[b.Length];
+        }
+
+        /* 歌名匹配档位（0 认 / 1 可疑 / 2 命中 / 3 精确）：
+         *   3 归一化后完全相同，或标题/《》里就是完整歌名
+         *   2 标题/《》完整包含歌名（长歌名），或顺序包含且多字 ≤1（缺字/空耳）
+         *   1 编辑距离小但顺序不保证（只可能是转写误差，不进候选）
+         *   0 不认。特别注意：搜索词若只是「某首歌里的一句歌词」——例如「我想牵你的手」是
+         *     《沉沦与遐想》的歌词——视频标题里最显眼的是《沉沦与遐想》，真正的歌名不是搜索词，
+         *     这里必须判 0，而不是拿它去顶替原曲。 */
+        private static int TitleTier(List<string> keys, string norm)
+        {
+            int best = 0;
+            foreach (var k in keys)
+            {
+                if (k.Length == 0) continue;
+                if (k == norm) return 3;
+                if (norm.Length >= 5 && k.Contains(norm)) return 3;
+
+                int extra = Math.Abs(k.Length - norm.Length);
+                int maxExtra = Math.Max(1, (Math.Min(k.Length, norm.Length) + 3) / 4);
+                if (norm.Length >= 3 && k.Length > norm.Length && IsSubsequence(norm, k) && extra <= maxExtra) best = Math.Max(best, 2);
+                else if (norm.Length >= 3 && norm.Length > k.Length && IsSubsequence(k, norm) && extra <= maxExtra) best = Math.Max(best, 2);
+                else if (norm.Length >= 4)
+                {
+                    int cap = norm.Length >= 7 ? 2 : 1;
+                    if (EditDistance(k, norm, cap) <= cap) best = Math.Max(best, 1);
+                }
+            }
+            return best;
+        }
+
+        // 歌手是否出现：归一化全文包含，或按分隔符拆开后任一段完整出现（≥2 字）
+        private static bool ArtistHit(string hayNorm, string artistLower, string nArtist)
+        {
+            if (string.IsNullOrEmpty(artistLower) || artistLower.Length < 2) return false;
+            if (!string.IsNullOrEmpty(nArtist) && hayNorm.Contains(nArtist)) return true;
+            foreach (var part in Regex.Split(artistLower, "[/、,，&\\s]+"))
+                if (part.Length >= 2) { var p = NormText(part); if (p.Length >= 2 && hayNorm.Contains(p)) return true; }
+            return false;
+        }
+
+        // b 与 nTitle 是否「差不多是同一首歌名」（精确/近似），用来判断标题里的《》是不是别的歌
+        private static bool IsNear(string b, string nTitle)
+        {
+            if (string.IsNullOrEmpty(b) || string.IsNullOrEmpty(nTitle)) return false;
+            if (b == nTitle) return true;
+            int extra = Math.Abs(b.Length - nTitle.Length);
+            int maxExtra = Math.Max(1, (Math.Min(b.Length, nTitle.Length) + 3) / 4);
+            if (nTitle.Length >= 3 && b.Length > nTitle.Length && IsSubsequence(nTitle, b) && extra <= maxExtra) return true;
+            if (nTitle.Length >= 3 && nTitle.Length > b.Length && IsSubsequence(b, nTitle) && extra <= maxExtra) return true;
+            if (nTitle.Length >= 4 && EditDistance(b, nTitle, 1) <= 1) return true;
+            return false;
         }
 
         private static (int score, string why) FallbackScore(JsonNode v, string title, string artist, double durSec)
         {
             var t = J.Str(v, "title");
+            var tLower = t.ToLowerInvariant();
+            var descLower = J.Str(v, "desc").ToLowerInvariant();
+            var hayLower = tLower + " " + descLower;
             if (t.Length == 0) return (-999, "no-title");
             if (FallbackBlock.IsMatch(t)) return (-999, "blocked");
 
             var sec = J.Dbl(v, "durationSec");
             if (sec > 0 && (sec < 40 || sec > 720)) return (-999, "duration");
 
-            var nt = NormText(t);
             var nTitle = NormText(title);
-            var nArtist = NormText(artist);
+            if (nTitle.Length == 0) return (-999, "no-title");
+            var nt = NormText(t);
+            var nd = NormText(J.Str(v, "desc"));
+            var nHay = nt + nd;
+
+            // 标题里《》里的内容 + 整个标题作为两个钥匙
+            var books = Regex.Matches(t, "《([^》]{1,50})》").Select(m => NormText(m.Groups[1].Value)).ToList();
+            var keys = new List<string> { nt };
+            keys.AddRange(books.Where(x => x.Length > 0));
+
+            var tier = TitleTier(keys, nTitle);
+            if (tier == 0)
+            {
+                // 标题本身对不上，再看简介里有没有完整歌名（有些投稿把歌名写在简介里）
+                var dkeys = new List<string> { nd };
+                dkeys.AddRange(books.Where(x => x.Length > 0));
+                tier = TitleTier(dkeys, nTitle);
+            }
+            // 标题里带了别的《歌名》：除非那个《歌名》就是搜索词，否则说明这是另一首歌（含搜索词的歌词），不认
+            var foreignBook = books.Any(b => b.Length >= 2 && !IsNear(b, nTitle));
+            if (foreignBook) return (-999, "title-miss");
+            if (tier == 0) return (-999, "title-miss");
+            bool inTitle = tier >= 2 && (nt.Contains(nTitle) || books.Any(b => b == nTitle || (nTitle.Length >= 4 && b.Contains(nTitle))));
+
             double score = 0;
+            // 歌名：精确 70 / 近似 44（近似只允许进候选，最终是否采用由阈值决定）
+            score += tier >= 3 ? 70 : (tier == 2 ? 44 : 36);
 
-            var books = Regex.Matches(t, "《([^》]{1,50})》")
-                .Select(m => NormText(m.Groups[1].Value)).ToList();
-            var bookExact = nTitle.Length > 0 && books.Any(b => b == nTitle);
-            var bookContains = nTitle.Length > 0 && books.Any(b => b.Contains(nTitle) || nTitle.Contains(b));
+            // 翻唱/伴奏/教学类一律压到候选末尾（仍可被采用，但绝排在有正片时）
+            if (FallbackBad.IsMatch(t)) score -= 55;
 
-            if (bookExact) score += 70;
-            else if (bookContains) score += 55;
-            else if (nTitle.Length > 0 && nt.Contains(nTitle)) score += 40;
-            else return (-999, "title-miss");
+            // 歌手出现（标题或简介）加分；标题里就带歌手再加一点
+            var nArtist = NormText(artist);
+            var aLower = (artist ?? "").Trim().ToLowerInvariant();
+            bool artistInTitle = ArtistHit(nt, aLower, nArtist);
+            bool artistAnywhere = artistInTitle || ArtistHit(nHay, aLower, nArtist);
+            if (artistInTitle) score += 34;
+            else if (artistAnywhere) score += 22;
 
-            if (nArtist.Length >= 2 && nt.Contains(nArtist)) score += 30;
-
+            // 时长：越接近原曲越可信（原曲时长优先，差值过大重罚）
             if (sec > 0 && durSec > 0)
             {
                 var diff = Math.Abs(sec - durSec);
-                if (diff <= 3) score += 40;
-                else if (diff <= 8) score += 28;
-                else if (diff <= 15) score += 16;
-                else if (diff <= 30) score += 6;
-                else if (diff > 60) score -= 25;
+                if (diff <= 2) score += 42;
+                else if (diff <= 5) score += 32;
+                else if (diff <= 10) score += 20;
+                else if (diff <= 20) score += 8;
+                else if (diff <= 35) score -= 6;
+                else if (diff > 60) score -= 35;
             }
-            else if (sec >= 90 && sec <= 420) score += 10;
+            else if (sec >= 90 && sec <= 420) score += 8;
 
             if (FallbackGood.IsMatch(t)) score += 12;
-            score += Math.Min(20, Math.Log10(J.Num(v, "play") + 1) * 3);
+            score += Math.Min(18, Math.Log10(J.Num(v, "play") + 1) * 2.6);
 
             return ((int)score, "ok");
         }
@@ -1141,10 +1272,10 @@ namespace OrangeJuiceMusic.Engine.Sources
             var clean = (title ?? "").Trim();
             if (clean.Length == 0) return new JsonObject { ["code"] = -1, ["message"] = "缺少歌名", ["list"] = new JsonArray() };
 
-            var queries = new List<string>();
             var a = (artist ?? "").Trim();
-            if (a.Length >= 2) queries.Add(clean + " " + a);
-            queries.Add(clean);
+            var queries = new List<string>();
+            if (a.Length >= 2) queries.Add(clean + " " + a);   // 歌名 + 歌手（最优先）
+            queries.Add(clean);                                 // 只搜歌名（兜底）
 
             var tasks = queries.Select(q => SearchAsync(q, 1, 30, "totalrank")).ToArray();
             await Task.WhenAll(tasks);
@@ -1172,8 +1303,14 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
             scored.Sort((x, y) => y.score.CompareTo(x.score));
 
+            /* 采用门槛：歌名没查到的（title-miss）已在上面扣掉；小于这个分的说明只是「沾了点边」，
+             * 宁可不换也不要换到一首完全不相干的歌（换错比没声更严重）。 */
+            const int AcceptMin = 58;
+            var accepted = scored.Where(x => x.score >= AcceptMin).ToList();
+            if (accepted.Count == 0) return new JsonObject { ["code"] = 0, ["list"] = new JsonArray(), ["total"] = 0, ["query"] = string.Join(" / ", queries) };
+
             var list = new JsonArray();
-            foreach (var s in scored.Take(want <= 0 ? 3 : want))
+            foreach (var s in accepted.Take(want <= 0 ? 3 : want))
             {
                 var o = s.v.DeepClone() as JsonObject;
                 if (o == null) continue;
@@ -1186,7 +1323,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 ["code"] = 0,
                 ["list"] = list,
-                ["total"] = scored.Count,
+                ["total"] = accepted.Count,
                 ["query"] = string.Join(" / ", queries)
             };
         }
