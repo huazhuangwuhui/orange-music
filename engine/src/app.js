@@ -79,6 +79,12 @@ let lyricExclude = [];
 /* 用户是否希望"有声音在放"。开 MV 时音频被暂停但意图未变，从 MV 返回时据此恢复播放；
  * 用户主动点暂停才置 false。必须声明在文件顶部：stopVideo 里会读它。 */
 let wantPlay = false;
+/* 「待播」：已经解析好地址、但没自动出声的一首（见 armPendingPlay）。
+ * 浏览器的自动播放策略会拦掉非用户手势触发的 play()，这时不能失效——用户再点一次
+ * 播放/切歌键，从头走正常播放流程。 */
+let pendingPlay = null;
+/* 正在解析音源（playSong 的 await 期间）：播放键先保持"播放"图标，别在还没出声时显示成"暂停中" */
+let resolvingPlay = false;
 /* 标记「这次切歌来自 MV 页的上一首/下一首，需要跟着跳到新歌的 MV」。
  * 必须声明在 playSong 之前读取它，否则会 TDZ 报错。
  * 单独用变量而不是直接看 view==='mv'，是为了让歌单点歌不触发自动进 MV。 */
@@ -931,16 +937,63 @@ async function playViaBiliFallback(song) {
       audio.currentTime = 0;
       $('#qualityTag').textContent = fmtQuality(pr.quality) + '·B 站';
       wantPlay = true;
-      audio.play().catch(() => toast('浏览器阻止了自动播放，请再点一次播放'));
+      resolvingPlay = false;
+      // 有用户手势才真正出声；没有（例如兜底/换源是被解析或自动续播触发的）先待播
+      if (gestureFresh()) startPlay(song); else armPendingPlay(song);
+      updatePlayerUI();
       // 歌词改用这首B 站视频的（原平台歌词可能对不上，B 站这边按标题重新匹配）
       loadLyrics(c.bvid || c.id, cid, c.title, c.author, false, (c.durationSec || 0) * 1000, false);
       renderCurrentViews();
       refreshCommentCount(song);   // 评论/评论数跟着换到的这条B 站视频走
-      toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
+      if (gestureFresh()) toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
       return true;
     }
   } catch (e) { }
   return false;
+}
+
+/* 「这次播放由用户手势发起」标记：点击委托/播放键在调用 playSong 前打开 armedGesture，
+ * 异步解析返回、真正调 audio.play() 时据此判断能不能直接出声（最多保活 15 秒）。
+ * 浏览器自动播放策略只认同步的用户手势，Promise 回调里再 play() 会被拦；
+ * 所以要记住意图，而不是等 catch 里猜。 */
+let armedGesture = false;
+let armedAt = 0;
+function withGesture(fn) {
+  armedGesture = true;
+  armedAt = Date.now();
+  return fn();
+}
+function gestureFresh() { return armedGesture && (Date.now() - armedAt < 15000); }
+
+/* 待播：音源已经解析好，但不立刻出声（浏览器不让无手势自动播放时，不让用户以为卡住）。
+ * 保留已解析的地址（audio.src），这样用户再点一次播放时能秒起，不用重新解析/重新搜。 */
+function armPendingPlay(song, silent) {
+  audio.pause();
+  wantPlay = false;
+  resolvingPlay = false;
+  pendingPlay = { id: song.id };
+  if (typeof updatePlayerUI === 'function') updatePlayerUI();
+  if (!silent) toast('已准备好：' + String(song.title || '').slice(0, 20) + '，点播放开始');
+}
+
+/* 真正起播：成功则清掉待播标记；被自动播放策略拦掉就转为待播（用户再点一次即可）。 */
+function startPlay(song) {
+  const wantId = song && song.id;
+  resolvingPlay = false;
+  const p = audio.play();
+  if (!p || !p.then) { pendingPlay = null; return; }
+  return p.then(() => {
+    if (pendingPlay && (!wantId || pendingPlay.id === wantId)) pendingPlay = null;
+    const bp = $('#btnPlay'); if (bp) bp.title = '';
+  }).catch(err => {
+    // AbortError：播放过程中又被换掉 src，属正常打断，不要误报成"被浏览器拦了"
+    if (err && err.name === 'AbortError') return;
+    // 不管有没有用户手势：能把一首歌解析到地址却没放出声音（策略/焦点/系统音量等），
+    // 都转成「待播」——保留已解析地址，用户再点一次播放就能秒起，不再靠一句让人迷惑的报错
+    armPendingPlay(song, true);
+    // 只有确实是在用户刚点过之后仍被拦，才额外给一句说明（区别于程序自动触发的待播）
+    if (gestureFresh()) toast('浏览器阻止了自动播放，请再点一次播放');
+  });
 }
 
 /* "03:26" → 206 */
@@ -973,6 +1026,8 @@ async function playSong(song, list, index) {
   else if (qIndex < 0 || !queue[qIndex] || queue[qIndex].id !== song.id) { queue = [song]; qIndex = 0; }
   // 切歌前先把上一首的播放结果结算掉，否则"听到一半切掉"这条信号会丢
   settleTrack(false);
+  pendingPlay = null;   // 换歌了，旧歌的待播标记作废
+  resolvingPlay = true; // 解析期间播放键先保持"播放"，解析完再切成"播放中"或"待播"
   current = song;
   const cmBadge = $('#cmCount');
   if (cmBadge) { cmBadge.textContent = ''; cmBadge.title = ''; }   // 切歌先清掉上一首的评论数，等新歌查完再填
@@ -995,6 +1050,7 @@ async function playSong(song, list, index) {
     probeMv(song);
     renderDrawer(); renderCurrentViews();
     const ok = await playViaBiliFallback(song);
+    resolvingPlay = false;
     if (!ok) toast('B 站没找到可用音源：' + String(song.title || '').slice(0, 20));
     return;
   }
@@ -1008,6 +1064,7 @@ async function playSong(song, list, index) {
     const info = await api('/api/video?bvid=' + encodeURIComponent(song.id));
     cid = song.cid || (info && info.cid);
     if (!cid) {
+      resolvingPlay = false;
       toast('无法获取视频信息：' + ((info && info.message) || '未知错误'));
       loadLyrics(song.id, 0, song.title, song.author, isNC, song.durationMs, isQQ);
       renderDrawer(); renderCurrentViews();
@@ -1017,6 +1074,7 @@ async function playSong(song, list, index) {
   }
   if (!res || res.code !== 0) {
     // ⭐ 音源放不出来（没版权/没会员/已下架）→ 自动去B 站找同名歌曲替代
+    resolvingPlay = false;
     toast((res && res.message) || '音源解析失败，正在从 B 站找替代源…');
     loadLyrics(song.id, cid, song.title, song.author, isNC, song.durationMs, isQQ);
     refreshCommentCount(song);
@@ -1030,7 +1088,10 @@ async function playSong(song, list, index) {
   audio.currentTime = 0;
   $('#qualityTag').textContent = fmtQuality(res.quality);
   wantPlay = true;
-  audio.play().catch(() => toast('浏览器阻止了自动播放，请再点一次播放'));
+  resolvingPlay = false;
+  // 必须是在用户手势里发起的播放才直接放；没有手势的先待播，等用户再点播放
+  if (gestureFresh()) startPlay(song); else armPendingPlay(song);
+  updatePlayerUI();
   loadLyrics(song.id, cid, song.title, song.author, isNC, song.durationMs, isQQ);
   refreshCommentCount(song);
   const mvPromise = probeMv(song);
@@ -1064,6 +1125,16 @@ function updatePlayerUI() {
   $('#pCover').style.backgroundImage = s && s.pic ? 'url("' + pic(s.pic) + '")' : '';
   $('#lyricTitle').textContent = s ? s.title : '—';
   $('#lyricArtist').textContent = s ? s.author : '—';
+  // 待播态：播放键显示为可点的"播放"，并给个提示（别让用户以为是暂停/卡住）
+  try {
+    const bp = $('#btnPlay');
+    if (bp) {
+      const isPending = !!(pendingPlay && s && pendingPlay.id === s.id);
+      if (isPending) { setIco('#btnPlay', 'play', 'fill'); bp.title = '点这里开始播放'; }
+      else if (resolvingPlay) { setIco('#btnPlay', 'play', 'fill'); bp.title = '正在解析音源…'; }
+      else bp.title = '';
+    }
+  } catch (e) {}
   $('#lyricBg').style.backgroundImage = s && s.pic ? 'url("' + pic(s.pic) + '")' : '';
   $('#lyricCover').style.backgroundImage = s && s.pic ? 'url("' + pic(s.pic) + '")' : '';
   const lm = $('#lyricMeta');
@@ -1115,6 +1186,14 @@ function mvActive() {
   return !!(v && !v.paused && !v.ended);
 }
 function activeMedia() { return mvActive() ? $('#mvVideo') : audio; }
+/* 播放态/待播态切换后重刷播放键图标与提示（待播时显示"播放"并提示点这里） */
+function refreshPlayBtn() {
+  const bp = $('#btnPlay'); if (!bp) return;
+  if (mvActive() || mvBusy()) return;
+  if (activePlaying()) { setIco('#btnPlay', 'pause', 'fill'); bp.title = ''; return; }
+  setIco('#btnPlay', 'play', 'fill');
+  bp.title = (pendingPlay && current && pendingPlay.id === current.id) ? '点这里开始播放' : (resolvingPlay ? '正在解析音源…' : '');
+}
 function activePlaying() {
   const m = activeMedia();
   return !!(m && !m.paused && !m.ended);
@@ -1150,8 +1229,20 @@ function togglePlay() {
   if (!audio.src && presetSong) {
     const p = presetSong, pool = presetPool.slice(), i = Math.max(0, pool.findIndex(x => x.id === p.id));
     presetSong = null;
-    playSong(p, pool.length ? pool : [p], i);
+    withGesture(() => playSong(p, pool.length ? pool : [p], i));
     return;
+  }
+  // 「待播」那首（已解析好、等用户再点一次）：用已解析好的地址直接起播，秒出声
+  if (pendingPlay && audio.src) {
+    const pid = pendingPlay.id;
+    if (!current || current.id === pid) {
+      wantPlay = true;
+      pendingPlay = null;          // 先清掉，让 startPlay 的"成功/失败"判断干净
+      startPlay(current || { id: pid });
+      const bp = $('#btnPlay'); if (bp && bp.title === '点这里开始播放') bp.title = '';
+      return;
+    }
+    pendingPlay = null;   // 待播那首已经不是当前歌了，清掉
   }
   if (!audio.src) { if (queue.length) playSong(queue[qIndex >= 0 ? qIndex : 0], queue, qIndex >= 0 ? qIndex : 0); else toast('先在发现页或搜索页选一首歌'); return; }
   if (audio.paused) { wantPlay = true; audio.play().catch(() => {}); }
@@ -1212,6 +1303,7 @@ async function extendQueueByRadio() {
     queue = queue.concat(add);
     renderDrawer();
     toast('自动续播：从「随便听听」补了 ' + add.length + ' 首（' + batch.from + '）');
+    armedGesture = false;
     playSong(queue[at], queue, at);
     return true;
   } catch (e) {
@@ -1342,6 +1434,9 @@ audio.addEventListener('timeupdate', () => {
  * 所以要把它也算进"MV 占用中"。 */
 function mvBusy() { return !!(mvState && mvState.opening); }
 audio.addEventListener('play', () => {
+  pendingPlay = null;
+  resolvingPlay = false;
+  const bp0 = $('#btnPlay'); if (bp0) bp0.title = '';
   if (!mvActive() && !mvBusy()) setIco('#btnPlay', 'pause', 'fill');
   pushMediaState(true);
   // 开始播放后采样响度（延迟一点，等开头静音过去）
@@ -1349,7 +1444,14 @@ audio.addEventListener('play', () => {
     setTimeout(() => { analyzeLoudness(current).catch(() => {}); }, 1200);
   }
 });
-audio.addEventListener('pause', () => { if (!mvActive() && !mvBusy()) setIco('#btnPlay', 'play', 'fill'); pushMediaState(true); });
+audio.addEventListener('pause', () => {
+  if (!mvActive() && !mvBusy()) {
+    setIco('#btnPlay', 'play', 'fill');
+    const bp = $('#btnPlay');
+    if (bp) bp.title = (pendingPlay && current && pendingPlay.id === current.id) ? '点这里开始播放' : '';
+  }
+  pushMediaState(true);
+});
 audio.addEventListener('ended', () => { settleTrack(true); next(false); });
 /* MV 的视频事件：进度同步到底部播放条，播完按音频同一套逻辑切下一首 */
 (function bindMvVideo() {
@@ -1466,6 +1568,8 @@ window.__trayOpenSettings = function () {
 /* ---------- 系统媒体键（SMTC）：外壳 ↔ 网页 ----------
  * 外壳收到键盘媒体键/耳机线控后调用 window.__mediaKey(action)，转发到现有播放控制。 */
 window.__mediaKey = function (action) {
+  // 媒体键/线控/托盘不算页面内用户手势：被拦时统一走"待播提示"，不误报
+  armedGesture = false;
   try {
     if (action === 'toggle') {
       // 全局快捷键 / 托盘「播放 / 暂停」：真切换（正在放就暂停，暂停中了就继续）
@@ -4473,7 +4577,7 @@ async function doSearch(page = 1) {
     } else {
       let sub = '共 ' + searchPlResults.length + ' 个歌单 · 曲库 ' + plMix.catalog.length
         + ' / QQ 音乐 ' + plMix.qq.length + ' / 网易云 ' + plMix.nc.length + '（下滑加载更多）';
-      if (plMix.err.qq) sub += ' · QQ 音乐：' + plMix.err.qq;
+      if (plMix.err.qq) sub += ' · QQ 音乐：' + String(plMix.err.qq).replace(/^音源\s*[A-C]\s*/, '');
       $('#searchSub').textContent = sub;
     }
     renderSearchPlaylists();
@@ -4528,8 +4632,8 @@ async function doSearch(page = 1) {
       $('#searchSub').textContent = msg || '没有找到相关歌手';
     } else {
       let sub = '共 ' + searchArResults.length + ' 位歌手 · 曲库 ' + arMix.catalog.length + ' / QQ 音乐 ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
-      if (arMix.err.qq) sub += ' · QQ 音乐：' + arMix.err.qq;
-      if (arMix.warn && arMix.warn.qq) sub += ' · QQ 音乐：' + arMix.warn.qq;
+      if (arMix.err.qq) sub += ' · QQ 音乐：' + String(arMix.err.qq).replace(/^音源\s*[A-C]\s*/, '');
+      if (arMix.warn && arMix.warn.qq) sub += ' · QQ 音乐：' + String(arMix.warn.qq).replace(/^音源\s*[A-C]\s*/, '');
       $('#searchSub').textContent = sub;
     }
     renderSearchArtists();
@@ -5050,7 +5154,7 @@ async function ctxAction(act) {
   const ctx = ctxTarget;
   if (!ctx) return;
   const s = ctx.song;
-  if (act === 'play') { playSong(s, ctx.list, ctx.index); closeCtx(); return; }
+  if (act === 'play') { withGesture(() => playSong(s, ctx.list, ctx.index)); closeCtx(); return; }
   if (act === 'next') {
     if (!queue.length) { queue = [s]; qIndex = 0; renderDrawer(); toast('已放入播放队列'); }
     else {
@@ -5169,7 +5273,7 @@ function bind() {
   });
   $('#btnBack').onclick = back; $('#btnForward').onclick = forward;
   $('#pdBack').onclick = back;
-  $('#pdPlayAll').onclick = () => { const l = pdState.list; if (l.length) playSong(l[0], l, 0); else toast('这个歌单还没有歌曲'); };
+  $('#pdPlayAll').onclick = () => { const l = pdState.list; if (l.length) withGesture(() => playSong(l[0], l, 0)); else toast('这个歌单还没有歌曲'); };
   $('#pdShuffle').onclick = () => {
     const l = pdState.list;
     if (!l.length) { toast('这个歌单还没有歌曲'); return; }
@@ -5236,7 +5340,7 @@ function bind() {
     const row = e.target.closest('[data-sgsong]');
     if (row) {
       const s = sgSongs.get(row.dataset.sgsong);
-      if (s) { addSearchHistory(sgKw); closeSuggest(); $('#searchInput').blur(); playInsert(s); }
+      if (s) { addSearchHistory(sgKw); closeSuggest(); $('#searchInput').blur(); withGesture(() => playInsert(s)); }
     }
   });
   // 清空按钮：用 document 级事件委托 + 捕获阶段。
@@ -5330,7 +5434,7 @@ function bind() {
     const like = e.target.closest('[data-like]');
     if (like) { e.stopPropagation(); const id = like.dataset.like; const s = (getList(like.closest('.song-row') ? like.closest('.song-row').dataset.list : '') || []).find(x => x.id === id) || current; toggleLike(s); return; }
     const card = e.target.closest('.song-card');
-    if (card) { const list = getList(card.dataset.list); playSong(list[Number(card.dataset.i)], list, Number(card.dataset.i)); return; }
+    if (card) { const list = getList(card.dataset.list); withGesture(() => playSong(list[Number(card.dataset.i)], list, Number(card.dataset.i))); return; }
     const row = e.target.closest('.song-row');
     if (row) {
       const list = getList(row.dataset.list);
@@ -5338,8 +5442,8 @@ function bind() {
       const song = list[idx];
       if (!song) return;
       // 搜索结果里的单曲用插播：放完回到原来在听的歌单
-      if (row.dataset.list === 'searchList' && queue.length) { playInsert(song); return; }
-      playSong(song, list, idx); return;
+      if (row.dataset.list === 'searchList' && queue.length) { withGesture(() => playInsert(song)); return; }
+      withGesture(() => playSong(song, list, idx)); return;
     }
     const folder = e.target.closest('.folder-card');
     if (folder) {
@@ -5364,11 +5468,15 @@ function bind() {
       const p = plById(pl.dataset.id); if (p) openLocalPlaylist(p); return;
     }
     const lyricLine = e.target.closest('.lyric-line');
-    if (lyricLine) { const l = lyricLines[Number(lyricLine.dataset.i)]; if (l && audio.src) { audio.currentTime = l.t; audio.play().catch(() => {}); } }
+    if (lyricLine) { const l = lyricLines[Number(lyricLine.dataset.i)]; if (l && audio.src) { audio.currentTime = l.t; withGesture(() => audio.play().catch(() => {})); } }
   });
 
-  $('#btnPlay').onclick = togglePlay;
-  $('#btnPrev').onclick = prev; $('#btnNext').onclick = () => next(true);
+  $('#btnPlay').onclick = () => withGesture(togglePlay);
+  $('#btnPrev').onclick = () => withGesture(prev);
+  $('#btnNext').onclick = () => withGesture(() => next(true));
+  // 任何一次真实点击/按键都刷新"最近一次用户手势"时间戳（媒体键/自动流程不经过这里）
+  ['pointerdown', 'keydown', 'touchstart'].forEach(ev =>
+    document.addEventListener(ev, () => { armedAt = Date.now(); }, true));
   $('#btnMode').onclick = cycleMode;
   $('#btnLike').onclick = () => toggleLike(current);
   $('#btnComment').onclick = () => openComments(current);
@@ -5486,7 +5594,7 @@ function bind() {
     const del = e.target.closest('[data-del]');
     if (del) { e.stopPropagation(); queue.splice(Number(del.dataset.del), 1); if (qIndex >= queue.length) qIndex = queue.length - 1; renderDrawer(); return; }
     const row = e.target.closest('.drawer-row');
-    if (row) playSong(queue[Number(row.dataset.i)], queue, Number(row.dataset.i));
+    if (row) withGesture(() => playSong(queue[Number(row.dataset.i)], queue, Number(row.dataset.i)));
   });
   // 「随便听听」按钮已在改版中并入今日推荐大卡（hero 位置被卡片占据），
   // 这里保留逻辑但加存在性判断，避免空引用报错；同时暴露成全局函数供大卡调用。
@@ -5503,7 +5611,7 @@ function bind() {
     // 从列表里随机起点，避免每次都从第一首开始
     const start = Math.floor(Math.random() * Math.min(list.length, 10));
     const rot = list.slice(start).concat(list.slice(0, start));
-    playSong(rot[0], rot, 0);
+    withGesture(() => playSong(rot[0], rot, 0));
     if ((window._popular || []).length < 5) {
       window._popular = list.slice(0, 20);
       renderSimple($('#popularList'), window._popular, '暂无热门音乐');
@@ -5929,7 +6037,7 @@ async function init() {
   const recPlayAll = () => {
     const list = window._dailyRecList || [];
     if (!list.length) { toast('还没有推荐歌曲'); return; }
-    playSong(list[0], list, 0);
+    withGesture(() => playSong(list[0], list, 0));
     toast('播放今日推荐 ' + list.length + ' 首');
   };
   const rdPlay = $('#dailyRecPlayAll');
