@@ -42,7 +42,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(18) };
         }
 
-        private static async Task<JsonNode> GetJsonAsync(string url, string ua)
+        private static async Task<JsonNode> GetJsonAsync(string url, string ua, string referer = null)
         {
             try
             {
@@ -50,6 +50,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 req.Headers.TryAddWithoutValidation("User-Agent", ua);
                 req.Headers.TryAddWithoutValidation("Accept", "application/json,text/json,*/*");
                 req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+                if (!string.IsNullOrEmpty(referer)) req.Headers.TryAddWithoutValidation("Referer", referer);
                 using var res = await Http.SendAsync(req);
                 if (!res.IsSuccessStatusCode) return null;
                 var text = await res.Content.ReadAsStringAsync();
@@ -107,6 +108,93 @@ namespace OrangeJuiceMusic.Engine.Sources
                 if (J.Str(it, "wrapperType") == "artist") continue;
                 if (J.Str(it, "trackName").Length == 0) continue;
                 outArr.Add(it.DeepClone());   // 原节点还挂在 results 上，必须深拷贝
+            }
+            return outArr;
+        }
+
+        /* ==================== 中文榜单 ==================== */
+
+        private static async Task<JsonNode> PostFormJsonAsync(string url, string form, string ua, string referer)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                req.Headers.TryAddWithoutValidation("User-Agent", ua);
+                req.Headers.TryAddWithoutValidation("Accept", "application/json,text/json,*/*");
+                if (!string.IsNullOrEmpty(referer)) req.Headers.TryAddWithoutValidation("Referer", referer);
+                req.Content = new StringContent(form, System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
+                using var res = await Http.SendAsync(req);
+                if (!res.IsSuccessStatusCode) return null;
+                var text = await res.Content.ReadAsStringAsync();
+                if (string.IsNullOrWhiteSpace(text)) return null;
+                try { return JsonNode.Parse(text); } catch { return null; }
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// 取中文主流音乐榜单的曲目（公开榜单页的免登录接口）。
+        /// 返回 track 数组：每项含 name / ar[].name / al.name / al.picUrl / dt(毫秒)。
+        /// 只取元数据，播放仍走公开音源匹配，不依赖任何账号。
+        /// 注意：有些榜单的 playlist.tracks 只给前 10 首，完整顺序在 playlist.trackIds 里，
+        /// 缺的部分用歌曲详情接口分批补齐。
+        /// </summary>
+        public static async Task<JsonArray> ChartTracksAsync(string chartId, int limit = 100)
+        {
+            var url = "https://music.163.com/api/v6/playlist/detail?id=" + Uri.EscapeDataString(chartId ?? "") + "&n=" + limit;
+            var j = await GetJsonAsync(url, BrowserUa, "https://music.163.com/");
+            var tracks = J.At(j, "playlist.tracks") as JsonArray;
+            var trackIds = J.At(j, "playlist.trackIds") as JsonArray;
+            var outArr = new JsonArray();
+            var seen = new HashSet<long>();
+
+            void AddTrack(JsonNode t)
+            {
+                if (t == null || J.Str(t, "name").Length == 0) return;
+                var id = J.Num(t, "id", 0);
+                if (id > 0 && !seen.Add(id)) return;
+                outArr.Add(t.DeepClone());   // 原节点还挂在别的 JSON 上，必须深拷贝
+            }
+
+            if (tracks != null)
+                foreach (var t in tracks)
+                {
+                    if (outArr.Count >= limit) break;
+                    AddTrack(t);
+                }
+
+            if (outArr.Count < limit && trackIds != null)
+            {
+                var missing = new List<long>();
+                foreach (var ti in trackIds)
+                {
+                    var id = J.Num(ti, "id", 0);
+                    if (id <= 0 || seen.Contains(id)) continue;
+                    missing.Add(id);
+                    if (missing.Count >= limit - outArr.Count) break;
+                }
+                for (int i = 0; i < missing.Count; i += 100)
+                {
+                    var batch = missing.GetRange(i, Math.Min(100, missing.Count - i));
+                    var idsJson = new System.Text.StringBuilder("[");
+                    for (int k = 0; k < batch.Count; k++)
+                    {
+                        if (k > 0) idsJson.Append(',');
+                        idsJson.Append("{\"id\":").Append(batch[k]).Append('}');
+                    }
+                    idsJson.Append(']');
+                    var form = "c=" + Uri.EscapeDataString(idsJson.ToString());
+                    var pj = await PostFormJsonAsync("https://music.163.com/api/v3/song/detail", form, BrowserUa, "https://music.163.com/");
+                    var songs = J.At(pj, "songs") as JsonArray;
+                    if (songs == null) continue;
+                    var byId = new Dictionary<long, JsonNode>();
+                    foreach (var s in songs) byId[J.Num(s, "id", 0)] = s;
+                    foreach (var want in batch)
+                    {
+                        if (outArr.Count >= limit) break;
+                        if (byId.TryGetValue(want, out var s)) AddTrack(s);
+                    }
+                }
             }
             return outArr;
         }

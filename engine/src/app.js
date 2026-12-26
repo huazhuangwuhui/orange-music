@@ -782,6 +782,29 @@ function renderSongCards(el, list) {
     '<div class="song-cover"><img src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"><span class="rank-badge">' + (i + 1) + '</span><span class="play-overlay">▶</span></div>' +
     '<div class="t">' + esc(s.title) + '</div><div class="a">' + esc(s.author) + '</div></div>').join('');
 }
+
+/* 发现页「排行榜」卡片：每张卡=一个中文榜单（封面 + 榜名 + 前三首预览），点击进歌单详情 */
+function renderChartCards(el, charts) {
+  if (!el) return;
+  if (!charts || !charts.length) { el.innerHTML = '<div class="empty">排行榜同步中，稍后重试</div>'; return; }
+  el.innerHTML = charts.map(c => {
+    const top = ((c.top || []).slice(0, 3)).map((t, i) =>
+      '<div class="chart-song"><em>' + (i + 1) + '</em><span class="ct">' + esc(t.title) + '</span><span class="ca">' + esc(t.author) + '</span></div>').join('');
+    return '<div class="chart-card" data-chart-id="' + esc(c.id) + '">'
+      + '<div class="chart-cover">'
+      + (c.cover ? '<img src="' + esc(pic(c.cover)) + '" alt="" loading="lazy" onerror="this.style.opacity=0">' : '')
+      + '<span class="chart-badge">榜</span></div>'
+      + '<div class="chart-body"><div class="chart-name">' + esc(c.name) + '</div>'
+      + '<div class="chart-sub">' + esc(c.desc || '每日更新') + ' · ' + (c.count || 0) + ' 首</div>'
+      + '<div class="chart-songs">' + top + '</div></div></div>';
+  }).join('');
+  el.querySelectorAll('.chart-card').forEach(card => {
+    card.onclick = () => {
+      const c = charts.find(x => x.id === card.dataset.chartId);
+      if (c) openCatalogPlaylist(c.id, c);
+    };
+  });
+}
 function renderCurrentViews() {
   if (view === 'favorite') renderSimple($('#favoriteList'), library.favorites, '还没有收藏的歌曲');
   if (view === 'history') renderSimple($('#historyList'), library.history, '还没有播放记录');
@@ -793,6 +816,7 @@ function renderCurrentViews() {
 }
 function getList(name) {
   if (name === 'rankGrid') return window._rank || [];
+  if (name === 'hotList') return window._hot || [];
   if (name === 'newList') return window._newlist || [];
   if (name === 'popularList') return window._popular || [];
   if (name === 'searchList') return window._searchResults || [];
@@ -3743,7 +3767,7 @@ function applyTheme() {
 /* 发现页分区：每个音源用自己真正有内容的分区，而不是硬凑成同一套三栏 */
 const DISC_HEAD = {
   // 聚合模式：QQ 为主，网易云/B站补充
-  mix: { titles: ['QQ 音乐排行榜', '最新音乐', '热门推荐'], note: '来自网易云与 B站，按可用性自动挑选', more: false },
+  mix: { titles: ['排行榜', '热歌榜', '新歌榜', '飙升榜'], note: '', more: false },
   bili: { titles: ['音乐排行榜', '最新音乐', '热门音乐'], note: '已过滤直播/解说等非音乐内容', more: true },
   netease: { titles: ['网易云热歌', '网易云新歌榜', '网易云飙升榜'], note: '', more: false },
   qq: { titles: ['QQ 音乐热歌榜', 'QQ 音乐新歌榜', 'QQ 音乐飙升榜'], note: '', more: false }
@@ -3976,7 +4000,7 @@ async function nextRecBatch() {
  * 之后仍为空才退回平台榜单，避免首屏直接显示「读取失败」。 */
 let _discCatTries = 0;
 async function loadDiscoverMix() {
-  const rank = $('#rankGrid'), nw = $('#newList'), pop = $('#popularList');
+  const rank = $('#rankGrid'), hot = $('#hotList'), nw = $('#newList'), pop = $('#popularList');
   if (!rank || !nw || !pop) return;
 
   /* 先把三个区块的标题改成聚合语义。
@@ -3999,30 +4023,31 @@ async function loadDiscoverMix() {
   const hRank = headOf('rankGrid'), hNew = headOf('newList'), hPop = headOf('popularList');
   const note = hPop && hPop.querySelector('.sub');
 
-  rank.innerHTML = '<div class="loading">正在读取曲库榜单…</div>';
+  rank.innerHTML = '<div class="loading">正在读取排行榜…</div>';
+  if (hot) hot.innerHTML = '<div class="loading">加载中…</div>';
   nw.innerHTML = '<div class="loading">加载中…</div>';
   pop.innerHTML = '<div class="loading">加载中…</div>';
 
-  /* ── 首选：本地曲库快照（免登录；QQ / 网易云凭据过期也不影响首屏） ── */
+  /* ── 首选：本地曲库里的中文榜单（免登录；平台凭据过期也不影响首屏） ── */
   try {
-    const [cnHot, fresh, gHot] = await Promise.all([
-      fetchSafe(() => api('/api/catalog/playlist?id=pl-cn-hot')),
-      fetchSafe(() => api('/api/catalog/playlist?id=pl-fresh')),
-      fetchSafe(() => api('/api/catalog/playlist?id=pl-global-hot'))
+    const [plsR, hotR, newR, riseR] = await Promise.all([
+      fetchSafe(() => api('/api/catalog/playlists')),
+      fetchSafe(() => api('/api/catalog/playlist?id=pl-hot')),
+      fetchSafe(() => api('/api/catalog/playlist?id=pl-new')),
+      fetchSafe(() => api('/api/catalog/playlist?id=pl-rising'))
     ]);
-    const cnList = (cnHot && cnHot.list) || [];
-    const freshList = (fresh && fresh.list) || [];
-    const gList = (gHot && gHot.list) || [];
-    if (cnList.length || freshList.length || gList.length) {
+    const charts = ((plsR && plsR.list) || []).filter(p => p.kind === 'chart');
+    const hotList = (hotR && hotR.list) || [];
+    const newList = (newR && newR.list) || [];
+    const riseList = (riseR && riseR.list) || [];
+    if (charts.length || hotList.length || newList.length || riseList.length) {
       _discCatTries = 0;
-      if (hRank) hRank.querySelector('h2').textContent = '华语热门榜';
-      if (hNew) hNew.querySelector('h2').textContent = '最新收录';
-      if (hPop) hPop.querySelector('h2').textContent = '全球热门榜';
-      if (note) { note.style.display = ''; note.textContent = '本地曲库快照 · 免登录 · 播放自动匹配公开音源'; }
-      window._rank = cnList; window._newlist = freshList; window._popular = gList;
-      if (cnList.length) renderSongCards(rank, cnList); else rank.innerHTML = '<div class="empty">榜单同步中，稍后重试</div>';
-      if (freshList.length) renderSimple(nw, freshList.slice(0, 20), '暂无新歌'); else nw.innerHTML = '<div class="empty">暂无新歌</div>';
-      if (gList.length) renderSimple(pop, gList.slice(0, 20), '暂无热门推荐'); else pop.innerHTML = '<div class="empty">暂无热门推荐</div>';
+      window._charts = charts;
+      window._hot = hotList; window._newlist = newList; window._popular = riseList;
+      renderChartCards(rank, charts);
+      if (hot) { if (hotList.length) renderSimple(hot, hotList.slice(0, 20), '暂无歌曲'); else hot.innerHTML = '<div class="empty">暂无歌曲</div>'; }
+      if (newList.length) renderSimple(nw, newList.slice(0, 20), '暂无新歌'); else nw.innerHTML = '<div class="empty">暂无新歌</div>';
+      if (riseList.length) renderSimple(pop, riseList.slice(0, 20), '暂无飙升歌曲'); else pop.innerHTML = '<div class="empty">暂无飙升歌曲</div>';
       return;
     }
   } catch (e) { /* 曲库还没同步好 → 走下面的平台兜底 */ }
@@ -4031,11 +4056,9 @@ async function loadDiscoverMix() {
   if (view === 'discover' && _discCatTries < 8) {
     _discCatTries++;
     const wait = '<div class="loading">本地曲库首次同步中（约 1 分钟），稍后自动刷新…</div>';
-    rank.innerHTML = wait; nw.innerHTML = ''; pop.innerHTML = '';
-    if (hRank) hRank.querySelector('h2').textContent = '本地曲库';
-    if (hNew) hNew.querySelector('h2').textContent = '';
-    if (hPop) hPop.querySelector('h2').textContent = '';
-    if (note) note.style.display = 'none';
+    rank.innerHTML = wait;
+    if (hot) hot.innerHTML = '';
+    nw.innerHTML = ''; pop.innerHTML = '';
     setTimeout(() => {
       if (view === 'discover' && discoverMode() === 'mix') loadDiscoverMix();
     }, 8000);
@@ -5375,7 +5398,15 @@ function bind() {
   const heroBtn = $('#heroPlay');
   if (heroBtn) heroBtn.onclick = heroPlayHandler;
   window.__radioPlay = heroPlayHandler;   // 供「今日推荐」大卡复用
-  $('#rankMore').onclick = () => { go('search'); $('#searchInput').value = '音乐'; searchKeyword = '音乐'; doSearch(1); };
+  /* 发现页「查看全部 ›」：打开对应中文榜单歌单（热歌/新歌/飙升等） */
+  $$('.more-btn[data-chart]').forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.chart;
+      const c = (window._charts || []).find(x => x.id === id);
+      openCatalogPlaylist(id, c || {});
+    };
+  });
+  if ($('#rankMore')) $('#rankMore').onclick = () => { go('search'); $('#searchInput').value = '音乐'; searchKeyword = '音乐'; doSearch(1); };
   /* 新建歌单：弹输入框让用户起名，建出来就是空歌单，归到「我的歌单」分类。
    * 不带 importedFrom 字段 = 本地歌单，分组时自然落到「我的歌单」。 */
   if ($('#btnNewPlaylist')) $('#btnNewPlaylist').onclick = async () => {

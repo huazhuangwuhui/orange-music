@@ -345,7 +345,9 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             try
             {
-                await EnsurePlaylistsAsync(force);
+                bool versionUpgrade;
+                lock (_lock) versionUpgrade = _data.Version < CatalogData.CurrentVersion;
+                await EnsurePlaylistsAsync(force || versionUpgrade);
 
                 var lastFmKey = ReadLastFmKey();
                 var seeds = LoadSeedArtists();
@@ -353,8 +355,6 @@ namespace OrangeJuiceMusic.Engine.Sources
                 {
                     await SyncArtistAsync(seeds[i], enrichMb: i < 4, lastFmKey: lastFmKey, syncSimilar: i < 2);
                 }
-
-                BuildFreshPlaylist();
 
                 lock (_lock)
                 {
@@ -794,61 +794,81 @@ namespace OrangeJuiceMusic.Engine.Sources
                 heat[id] = heat.TryGetValue(id, out var h) ? h + 1 : 1;
             }
 
-            /* ---- 榜单快照：Apple Music 中国区 / 美国区最多播放 ---- */
-            async Task BuildChartAsync(string region, string plId, string name, string desc, int limit, int enrichCount, int order)
+            /* ---- 排行榜快照：中文主流榜单（热歌/飙升/新歌/原创/金曲/说唱/电音/ACG）
+             *      数据来自公开榜单接口（免登录），只收歌名/歌手/专辑/封面/时长；
+             *      播放依旧走公开音源匹配，榜单更新时整批刷新。 ---- */
+            async Task BuildChartAsync(string chartId, string plId, string name, string desc,
+                int limit, int order, string fallbackGenre)
             {
-                var arr = await CatalogProviders.TopSongsAsync(region, limit);
+                var arr = await CatalogProviders.ChartTracksAsync(chartId, limit);
                 if (arr.Count == 0) return;
                 var ids = new List<string>();
                 var seen = new HashSet<string>(StringComparer.Ordinal);
+                string cover = "";
                 int rank = 0;
                 foreach (var it in arr)
                 {
                     var title = J.Str(it, "name");
-                    var artist = J.Str(it, "artistName");
+                    var ar = J.At(it, "ar") as JsonArray;
+                    var names = new List<string>();
+                    if (ar != null)
+                        foreach (var a in ar)
+                        {
+                            var nn = J.Str(a, "name");
+                            if (nn.Length > 0) names.Add(nn);
+                        }
+                    var artist = string.Join("/", names);
                     if (title.Length == 0 || artist.Length == 0) continue;
                     rank++;
                     int myRank = rank;
+                    var album = CatalogKeys.ToSimp(J.Str(it, "al.name"));
+                    var art = J.Str(it, "al.picUrl");
+                    if (art.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                        art = "https://" + art.Substring("http://".Length);
+                    var dur = J.Num(it, "dt", 0);
                     var tr = UpsertTrack(title, artist, t =>
                     {
-                        var art = CatalogProviders.ArtworkOf(it);
+                        if (album.Length > 0) t.Album = album;
                         if (art.Length > 0) t.Artwork = art;
-                        var rd = J.Str(it, "releaseDate");
-                        if (rd.Length >= 10) t.ReleaseDate = rd.Substring(0, 10);
-                        if (string.IsNullOrEmpty(t.Genre)) t.Genre = "";
-                        if (string.IsNullOrEmpty(t.Source)) t.Source = "apple-rss";
+                        if (dur > 0) t.DurationMs = dur;
+                        if (string.IsNullOrEmpty(t.Genre)) t.Genre = fallbackGenre;
+                        if (string.IsNullOrEmpty(t.Source)) t.Source = "chart";
                         if (t.ChartRank == 0 || myRank < t.ChartRank) t.ChartRank = myRank;
                     });
                     if (tr == null) continue;
-                    if (seen.Add(tr.Id)) { ids.Add(tr.Id); CountTrack(tr.Id); if (!ranks.ContainsKey(tr.Id)) ranks[tr.Id] = myRank; }
+                    if (seen.Add(tr.Id))
+                    {
+                        ids.Add(tr.Id);
+                        CountTrack(tr.Id);
+                        if (!ranks.TryGetValue(tr.Id, out var oldR) || myRank < oldR) ranks[tr.Id] = myRank;
+                        if (cover.Length == 0 && !string.IsNullOrEmpty(tr.Artwork)) cover = tr.Artwork;
+                    }
                     if (ids.Count >= limit) break;
                 }
                 if (ids.Count == 0) return;
 
-                /* 榜单 RSS 没有时长/专辑：前 N 首用 iTunes 搜索补全（严格匹配歌名，避免补错歌） */
-                for (int i = 0; i < Math.Min(enrichCount, ids.Count); i++)
-                {
-                    await EnrichTrackFromItunesAsync(ids[i]);
-                }
-
-                string cover = "";
-                lock (_lock)
-                    foreach (var id in ids)
-                        if (_data.Tracks.TryGetValue(id, out var t) && !string.IsNullOrEmpty(t.Artwork)) { cover = t.Artwork; break; }
-
                 built.Add(new CatalogPlaylist
                 {
                     Id = plId, Name = name, Desc = desc, Creator = "榜单快照（免登录）",
-                    Source = "apple-rss", Order = order, Cover = cover,
+                    Kind = "chart", Source = "chart", Order = order, Cover = cover,
                     TrackIds = ids, UpdatedAt = NowMs()
                 });
             }
 
-            await BuildChartAsync("cn", "pl-cn-hot", "华语热门榜", "公开榜单快照 · 华语地区最多播放 · 不依赖账号登录", 50, 16, 0);
-            await BuildChartAsync("us", "pl-global-hot", "全球热门榜", "公开榜单快照 · 欧美地区最多播放", 30, 10, 1);
+            /* 顺序即发现页排行榜卡片顺序：热歌 / 飙升 / 新歌 排最前（页面下方还有它们的歌曲列表）。
+             * 全部为中文主流榜单（公开榜单接口），电音/外语占比高的榜不放。 */
+            await BuildChartAsync("3778678", "pl-hot", "热歌榜", "中文流行热歌 · 每日更新", 100, 0, "华语流行");
+            await BuildChartAsync("19723756", "pl-rising", "飙升榜", "近期飙升最快的中文歌 · 每日更新", 100, 1, "华语流行");
+            await BuildChartAsync("3779629", "pl-new", "新歌榜", "最近发行的中文新歌 · 每日更新", 100, 2, "华语流行");
+            await BuildChartAsync("2884035", "pl-original", "原创榜", "华语原创音乐 · 每周更新", 100, 3, "独立原创");
+            await BuildChartAsync("13372522766", "pl-trend", "潮流风向榜", "正在流行的风向标 · 每周更新", 100, 4, "潮流音乐");
+            await BuildChartAsync("6723173524", "pl-web-hot", "网络热歌榜", "全网刷屏的中文热歌 · 每周更新", 100, 5, "华语流行");
+            await BuildChartAsync("5059642708", "pl-guofeng-chart", "国风榜", "国风与戏腔人气作品 · 每周更新", 50, 6, "国风");
+            await BuildChartAsync("991319590", "pl-rap", "中文说唱榜", "中文说唱人气作品 · 每周更新", 50, 7, "说唱");
+            await BuildChartAsync("71385702", "pl-acg", "ACG 榜", "动漫游戏音乐热门 · 每周更新", 50, 8, "ACG");
 
             /* ---- 曲风歌单：iTunes 搜索快照（中文词用繁体/英文，台湾区命中率最高） ---- */
-            int ord = 2;
+            int ord = 20;
             foreach (var th in Themes)
             {
                 var arr = await CatalogProviders.SearchSongsAsync(th.term, 25);
@@ -873,7 +893,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 built.Add(new CatalogPlaylist
                 {
                     Id = "pl-" + th.key, Name = th.name, Desc = th.desc, Creator = "曲库编辑",
-                    Source = "itunes", Order = ord++, Cover = cover,
+                    Kind = "theme", Source = "itunes", Order = ord++, Cover = cover,
                     TrackIds = ids, UpdatedAt = NowMs()
                 });
             }
@@ -888,75 +908,17 @@ namespace OrangeJuiceMusic.Engine.Sources
                     if (_data.Tracks.TryGetValue(kv.Key, out var t)) t.ChartRank = kv.Value;
 
                 foreach (var pl in built) _data.Playlists[pl.Id] = pl;
+
+                /* 下线的旧编辑歌单（海外榜 / 最新收录 / 旧华语榜）一并移除，只留现役榜单与曲风专题。
+                 * 用户自己保存的歌单在 library.json，不在这里。 */
+                var keep = new HashSet<string>(built.Select(b => b.Id), StringComparer.Ordinal);
+                foreach (var id in _data.Playlists.Keys
+                             .Where(k => k.StartsWith("pl-", StringComparison.Ordinal) && !keep.Contains(k)).ToList())
+                    _data.Playlists.Remove(id);
+
                 _data.PlaylistsAt = NowMs();
             }
             Save();
-        }
-
-        private async Task EnrichTrackFromItunesAsync(string trackId)
-        {
-            string title, artist;
-            lock (_lock)
-            {
-                if (!_data.Tracks.TryGetValue(trackId, out var t)) return;
-                if (t.DurationMs > 0 && !string.IsNullOrEmpty(t.Album)) return; // 已经补齐
-                title = t.Title; artist = t.Artist;
-            }
-            var query = (artist + " " + Regex.Replace(title, @"[（(【\[].*?[）)】\]]", "")).Trim();
-            if (query.Length == 0) return;
-            var arr = await CatalogProviders.SearchSongsAsync(query, 5);
-            var want = CatalogKeys.TitleNorm(title);
-            JsonNode pick = PickEnriched(arr, title, artist);
-            if (pick == null)
-            {
-                /* 台湾区搜索对简体查询不稳（「孙燕姿 我不难过」可能 0 结果），退一步只用歌手名搜 */
-                var arr2 = await CatalogProviders.SearchSongsAsync(artist, 10);
-                pick = PickEnriched(arr2, title, artist);
-            }
-            if (pick == null) return;
-            UpsertTrack(title, artist, t => ApplyItunesFields(t, pick, "itunes"));
-        }
-
-        private static JsonNode PickEnriched(JsonArray arr, string title, string artist)
-        {
-            if (arr == null || arr.Count == 0) return null;
-            var want = CatalogKeys.TitleNorm(title);
-            if (want.Length == 0) return null;
-            var qa = CatalogKeys.Loose(CatalogKeys.PrimaryArtist(artist));
-            foreach (var s in arr)
-            {
-                var nt = CatalogKeys.TitleNorm(J.Str(s, "trackName"));
-                if (nt.Length == 0) continue;
-                if (!(nt == want || (want.Length >= 2 && (nt.StartsWith(want, StringComparison.Ordinal) || want.StartsWith(nt, StringComparison.Ordinal))))) continue;
-                var an = J.Str(s, "artistName");
-                var na = CatalogKeys.Loose(CatalogKeys.PrimaryArtist(an));
-                if (qa.Length == 0 || na.Length == 0 || na == qa || na.Contains(qa, StringComparison.Ordinal) || qa.Contains(na, StringComparison.Ordinal))
-                    return s;
-            }
-            return null;
-        }
-
-        private void BuildFreshPlaylist()
-        {
-            List<CatalogTrack> all;
-            lock (_lock) all = _data.Tracks.Values.ToList();
-            var fresh = all.Where(t => !string.IsNullOrEmpty(t.ReleaseDate) && t.ReleaseDate.Length >= 10)
-                .OrderByDescending(t => t.ReleaseDate, StringComparer.Ordinal)
-                .Take(40).ToList();
-            if (fresh.Count < 10) return;
-            var pl = new CatalogPlaylist
-            {
-                Id = "pl-fresh",
-                Name = "最新收录",
-                Desc = "曲库中发行日期最新的歌曲",
-                Creator = "曲库编辑",
-                Source = "itunes",
-                Order = 1,
-                Cover = fresh.FirstOrDefault(t => !string.IsNullOrEmpty(t.Artwork))?.Artwork ?? "",
-                TrackIds = fresh.Select(t => t.Id).ToList(),
-                UpdatedAt = NowMs()
-            };
-            lock (_lock) _data.Playlists[pl.Id] = pl;
         }
 
         /* ==================== 搜索 ==================== */
@@ -1257,16 +1219,28 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 foreach (var p in _data.Playlists.Values.OrderBy(p => p.Order))
                 {
-                    list.Add(new JsonObject
+                    var o = new JsonObject
                     {
                         ["id"] = p.Id,
                         ["name"] = p.Name,
                         ["desc"] = p.Desc ?? "",
                         ["cover"] = p.Cover ?? "",
                         ["creator"] = p.Creator ?? "",
+                        ["kind"] = p.Kind ?? "",
                         ["count"] = p.TrackIds?.Count ?? 0,
+                        ["updatedAt"] = p.UpdatedAt,
                         ["source"] = "catalog"
-                    });
+                    };
+                    /* 排行榜卡片要直接显示前三首：随列表一并带上，省掉每个榜单独请求 */
+                    if (p.Kind == "chart")
+                    {
+                        var top = new JsonArray();
+                        foreach (var tid in (p.TrackIds ?? new List<string>()).Take(3))
+                            if (_data.Tracks.TryGetValue(tid, out var t))
+                                top.Add(new JsonObject { ["title"] = t.Title, ["author"] = t.Artist });
+                        o["top"] = top;
+                    }
+                    list.Add(o);
                 }
             }
             return new JsonObject { ["code"] = 0, ["list"] = list, ["source"] = "catalog" };
@@ -1308,6 +1282,22 @@ namespace OrangeJuiceMusic.Engine.Sources
             public double Score;
             public string Reason;
             public string ArtistKey;
+        }
+
+        /// <summary>标题/歌手里有汉字或假名才算中文/日文歌（纯粹用来把英文、韩文等外语残留挡在中文推荐之外）</summary>
+        private static bool HasAsianText(params string[] parts)
+        {
+            foreach (var s in parts)
+            {
+                if (string.IsNullOrEmpty(s)) continue;
+                foreach (var ch in s)
+                {
+                    if ((ch >= '\u4E00' && ch <= '\u9FFF')      // 汉字
+                        || (ch >= '\u3040' && ch <= '\u30FF'))  // 日文假名
+                        return true;
+                }
+            }
+            return false;
         }
 
         private async Task<JsonObject> RecommendAsync(int n, bool force)
@@ -1412,22 +1402,21 @@ namespace OrangeJuiceMusic.Engine.Sources
             lock (_lock)
             {
                 allTracks = _data.Tracks.Values.ToList();
-                foreach (var p in _data.Playlists.Values.Where(x => x.Id != "pl-fresh"))
+                foreach (var p in _data.Playlists.Values)
                 {
                     var ids = p.TrackIds ?? new List<string>();
+                    bool chart = p.Kind == "chart";
                     for (int i = 0; i < ids.Count; i++)
                     {
                         var id = ids[i];
                         if (!trackReason.TryGetValue(id, out var cur) || i < cur.rank)
                         {
-                            var rr = p.Source == "apple-rss" && p.Id == "pl-cn-hot" && i < 50
-                                ? ("华语热门榜 · 第 " + (i + 1) + " 位")
-                                : ("歌单「" + p.Name + "」");
-                            trackReason[id] = (rr, (cur.heat) + (p.Source == "apple-rss" ? 1.0 : 0.55) / (i + 4.0), i);
+                            var rr = chart ? (p.Name + " · 第 " + (i + 1) + " 位") : ("歌单「" + p.Name + "」");
+                            trackReason[id] = (rr, (cur.heat) + (chart ? 1.0 : 0.55) / (i + 4.0), i);
                         }
                         else
                         {
-                            trackReason[id] = (cur.reason, cur.heat + (p.Source == "apple-rss" ? 1.0 : 0.55) / (i + 4.0), cur.rank);
+                            trackReason[id] = (cur.reason, cur.heat + (chart ? 1.0 : 0.55) / (i + 4.0), cur.rank);
                         }
                     }
                 }
@@ -1447,6 +1436,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             foreach (var t in allTracks)
             {
                 if (t == null) continue;
+                if (!HasAsianText(t.Title, t.Artist)) continue;   // 中文用户：纯英文歌（旧海外榜残留）不进推荐
                 if (t.DurationMs > 0 && t.DurationMs < 45000) continue;   // 过滤片段/试听版
                 var nt = CatalogKeys.TitleNorm(t.Title);
                 var key = !string.IsNullOrEmpty(t.Key) ? t.Key : CatalogKeys.TrackKey(t.Title, t.Artist);

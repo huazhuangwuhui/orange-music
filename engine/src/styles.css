@@ -1579,3 +1579,27 @@ button .ico{pointer-events:none}
   .login-hub .hub-col .hub-status{order:1;flex:1 1 100%;text-align:center}
   .login-hub .hub-col .hub-acts{order:2}
 }
+
+/* ===== 发现页 · 中文排行榜卡片（热歌榜/飙升榜/新歌榜…） ===== */
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px;margin-bottom:26px}
+.chart-card{display:flex;gap:14px;padding:14px;border-radius:14px;background:var(--card);
+  border:1px solid transparent;cursor:pointer;transition:.2s;min-width:0}
+.chart-card:hover{border-color:var(--green);transform:translateY(-2px)}
+.chart-cover{position:relative;width:104px;height:104px;flex:0 0 104px;border-radius:12px;overflow:hidden;
+  background:linear-gradient(135deg,rgba(255,149,34,.3),rgba(255,149,34,.06))}
+.chart-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.chart-badge{position:absolute;left:7px;top:7px;padding:1px 7px;border-radius:5px;
+  background:linear-gradient(135deg,var(--green),var(--green-2));color:#fff;
+  font-size:11px;font-weight:700;letter-spacing:1px;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+.chart-body{flex:1;min-width:0;display:flex;flex-direction:column}
+.chart-name{font-size:16px;font-weight:700;color:var(--text);line-height:1.3}
+.chart-sub{font-size:11px;color:var(--sub);margin:3px 0 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chart-songs{display:flex;flex-direction:column;gap:4px}
+.chart-song{display:flex;align-items:baseline;gap:7px;font-size:12px;line-height:1.5;min-width:0}
+.chart-song em{font-style:normal;font-weight:700;color:var(--green);flex:0 0 12px}
+.chart-song .ct{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:58%}
+.chart-song .ca{color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+@media (max-width:700px){
+  .chart-grid{grid-template-columns:1fr}
+  .chart-cover{width:84px;height:84px;flex-basis:84px}
+}

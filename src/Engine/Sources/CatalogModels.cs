@@ -64,6 +64,8 @@ namespace OrangeJuiceMusic.Engine.Sources
         public string Cover { get; set; } = "";
         public string Creator { get; set; } = "";
         public string Source { get; set; } = "";
+        /// <summary>chart=排行榜（发现页置顶卡片）；theme=曲风专题歌单</summary>
+        public string Kind { get; set; } = "";
         public int Order { get; set; }
         public List<string> TrackIds { get; set; } = new();
         public long UpdatedAt { get; set; }
@@ -71,8 +73,8 @@ namespace OrangeJuiceMusic.Engine.Sources
 
     internal sealed class CatalogData
     {
-        /// <summary>数据结构版本：2=每歌手 40 首；3=20 位种子歌手 × 100 首 + 按需补全 200 首（升级后触发一次扩容同步）</summary>
-        public const int CurrentVersion = 3;
+        /// <summary>数据结构版本：3=20 位种子歌手 × 100 首；4=榜单换成中文主流榜单（热歌/飙升/新歌/原创等），移除海外榜与最新收录</summary>
+        public const int CurrentVersion = 4;
         public int Version { get; set; } = CurrentVersion;
         public long UpdatedAt { get; set; }
         /// <summary>最近一次完整同步时间（毫秒时间戳）</summary>
