@@ -54,12 +54,12 @@
       <div class="logo-mark"><img src="assets/logo.png" alt="橙汁音乐"></div>
       <div><div class="logo-name">橙汁音乐</div><div class="logo-sub">Orange Juice</div></div>
     </div>
-    <nav class="nav">
+    <nav class="nav" aria-label="主导航">
       <div class="nav-group">
         <div class="nav-title">发现</div>
         <button class="nav-item active" data-view="discover"><span class="ni"><svg class="ico"><use href="#i-compass"/></svg></span>发现音乐</button>
-        <button class="nav-item" data-view="nc-fav"><span class="ni"><svg class="ico"><use href="#i-listmusic"/></svg></span>网易云歌单</button>
-        <button class="nav-item" data-view="qq-fav"><span class="ni"><svg class="ico"><use href="#i-music"/></svg></span>QQ 音乐歌单</button>
+        <button class="nav-item" data-view="nc-fav"><span class="ni"><svg class="ico"><use href="#i-listmusic"/></svg></span>云端歌单 A</button>
+        <button class="nav-item" data-view="qq-fav"><span class="ni"><svg class="ico"><use href="#i-music"/></svg></span>云端歌单 B</button>
       </div>
       <div class="nav-group">
         <div class="nav-title">我的音乐</div>
@@ -78,7 +78,7 @@
       <div class="side-acts">
         <button class="login-btn" id="btnLogin"><span class="avatar-mini"><svg class="ico"><use href="#i-user"/></svg></span><span id="loginText">登录</span></button>
       </div>
-      <div class="side-tip">三源聚合 · 数据仅保存在本机<br><span id="sideVersion">v…</span></div>
+      <div class="side-tip">多源聚合 · 数据仅保存在本机<br><span id="sideVersion">v…</span></div>
     </div>
   </aside>
 
@@ -86,61 +86,48 @@
   <section class="main">
     <header class="topbar">
       <div class="top-left">
-        <button class="round-btn" id="btnBack" title="返回"><svg class="ico"><use href="#i-back"/></svg></button>
-        <button class="round-btn" id="btnForward" title="前进"><svg class="ico"><use href="#i-fwd"/></svg></button>
+        <button class="round-btn" id="btnBack" title="返回" aria-label="返回"><svg class="ico"><use href="#i-back"/></svg></button>
+        <button class="round-btn" id="btnForward" title="前进" aria-label="前进"><svg class="ico"><use href="#i-fwd"/></svg></button>
       </div>
       <div class="search-wrap">
         <span class="search-icon"><svg class="ico"><use href="#i-search"/></svg></span>
-        <input id="searchInput" type="text" placeholder="搜索歌曲、歌手" autocomplete="off">
+        <input id="searchInput" type="text" placeholder="搜索歌曲、歌手" autocomplete="off" aria-label="搜索歌曲、歌手">
         <div class="suggest-panel" id="suggestPanel"></div>
         <!-- 清空按钮放在最后：DOM 顺序靠后 + absolute + z-index，才能在命中测试里压过 input -->
-        <button class="search-clear" id="searchClear" title="清空" type="button"
+        <button class="search-clear" id="searchClear" title="清空" aria-label="清空搜索" type="button"
                 onmousedown="event.preventDefault();event.stopPropagation();window.__clearSearch&&window.__clearSearch();return false;"
                 onclick="event.preventDefault();event.stopPropagation();window.__clearSearch&&window.__clearSearch();return false;"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
       <div class="top-right">
-        <button class="round-btn" id="btnTheme" title="切换主题"><svg class="ico"><use href="#i-moon"/></svg></button>
+        <button class="round-btn" id="btnTheme" title="切换主题" aria-label="切换主题"><svg class="ico"><use href="#i-moon"/></svg></button>
       </div>
     </header>
 
     <div class="content" id="content">
       <!-- 发现音乐 -->
       <div class="view" id="view-discover">
-        <!-- 今日推荐：直接占用原「随便听听」hero 的位置，做成横向卡片（参照 QQ 音乐） -->
-        <div class="dr-head">
-          <h2 class="dr-title" id="drTitle">Hi，来一杯橙汁 <span class="dr-sub">今日为你推荐</span></h2>
-          <div class="dr-head-right">
-            <span class="dr-hint" id="dailyRecHint"></span>
-            <button class="more-btn" id="dailyRecAll">查看全部 ›</button>
-          </div>
-        </div>
-        <!-- 卡片横排：第 1 张是「今日 30 首」大卡，后面是单曲卡。
-             左右各一个翻页按钮（悬停浮出），不再用底部滚动条当进度的做法。 -->
-        <div class="dr-row-wrap" id="dailyRecWrap">
-          <div class="dr-row" id="dailyRecCards">
-            <div class="dr-card dr-card-main dr-skeleton">
-              <div class="dr-card-maintext">
-                <div class="dr-card-big">今日推荐</div>
-                <div class="dr-card-desc">正在按你的口味生成…</div>
-              </div>
-              <div class="dr-card-cover"></div>
+        <!-- 今日推荐 Hero：左文案（画像摘要 + 播放全部 / 换一批 / 查看全部），右封面拼贴 -->
+        <section class="dr-hero" id="dailyHero" aria-label="今日推荐">
+          <div class="dr-hero-text">
+            <div class="dr-hero-eyebrow"><span>FOR YOU</span><i></i><span id="dailyHeroDate"></span></div>
+            <h1 class="dr-hero-title">Hi，来一杯橙汁 <em>今日为你推荐</em></h1>
+            <p class="dr-hero-desc" id="dailyHeroDesc">正在按你的口味生成…</p>
+            <div class="dr-hero-acts">
+              <button class="primary-btn dr-hero-play" id="dailyHeroPlay" type="button">播放全部</button>
+              <button class="btn dr-hero-refresh" id="dailyRecShuffle" type="button">换一批</button>
+              <button class="more-btn dr-hero-all" id="dailyRecAll" type="button">查看全部 ›</button>
             </div>
+            <div class="dr-hint" id="dailyRecHint"></div>
           </div>
-          <button class="dr-nav dr-nav-prev" id="drNavPrev" type="button" title="上一页" aria-label="上一页">
-            <svg class="ico"><use href="#i-back"/></svg>
-          </button>
-          <button class="dr-nav dr-nav-next" id="drNavNext" type="button" title="下一页" aria-label="下一页">
-            <svg class="ico"><use href="#i-fwd"/></svg>
-          </button>
-        </div>
+          <div class="dr-hero-art" id="dailyHeroArt" aria-hidden="true"></div>
+        </section>
         <!-- 「查看全部」展开后的完整列表（默认隐藏） -->
         <div class="dr-full" id="dailyRecFull" style="display:none">
           <div class="section-head">
-            <h2>今日推荐 30 首 <span class="dr-date" id="dailyRecDate"></span></h2>
+            <h2>今日推荐 <span class="dr-date" id="dailyRecDate"></span></h2>
             <div class="dr-actions">
-              <button class="btn" id="dailyRecShuffle">换一批</button>
-              <button class="btn primary-btn-sm" id="dailyRecPlayAll">▶ 播放全部</button>
-              <button class="btn" id="dailyRecFold">收起</button>
+              <button class="btn" id="dailyRecPlayAll" type="button">播放全部</button>
+              <button class="btn" id="dailyRecFold" type="button">收起</button>
             </div>
           </div>
           <div class="song-list daily-rec" id="dailyRecList"></div>
@@ -148,18 +135,25 @@
 
         <div class="section-head"><h2>排行榜</h2><span class="sub" style="margin:0">每日更新 · 中文热门榜单</span></div>
         <div class="chart-grid" id="rankGrid"><div class="loading">正在加载排行榜…</div></div>
-        <div class="section-head"><h2>热歌榜</h2><button class="more-btn" data-chart="pl-hot">查看全部 ›</button></div>
-        <div class="song-list" id="hotList"><div class="loading">加载中…</div></div>
-        <div class="section-head"><h2>新歌榜</h2><button class="more-btn" data-chart="pl-new">查看全部 ›</button></div>
-        <div class="song-list" id="newList"><div class="loading">加载中…</div></div>
-        <div class="section-head"><h2>飙升榜</h2><button class="more-btn" data-chart="pl-rising">查看全部 ›</button></div>
-        <div class="song-list" id="popularList"><div class="loading">加载中…</div></div>
+
+        <div class="section-head disc-list-head">
+          <h2>榜单歌曲</h2>
+          <div class="disc-tabs" id="discTabs" role="tablist" aria-label="切换榜单">
+            <button class="disc-tab on" data-tab="hot" role="tab" aria-selected="true" type="button">热歌榜</button>
+            <button class="disc-tab" data-tab="new" role="tab" aria-selected="false" type="button">新歌榜</button>
+            <button class="disc-tab" data-tab="rising" role="tab" aria-selected="false" type="button">飙升榜</button>
+            <button class="more-btn disc-tab-more" data-chart="pl-hot" id="discTabMore" type="button">查看全部 ›</button>
+          </div>
+        </div>
+        <div class="song-list disc-pane" id="hotList" data-pane="hot"><div class="loading">加载中…</div></div>
+        <div class="song-list disc-pane" id="newList" data-pane="new" style="display:none"><div class="loading">加载中…</div></div>
+        <div class="song-list disc-pane" id="popularList" data-pane="rising" style="display:none"><div class="loading">加载中…</div></div>
       </div>
 
       <!-- 搜索结果 -->
       <div class="view" id="view-search" style="display:none">
-        <div class="page-head"><h2 id="searchTitle">搜索音乐</h2><div class="sub" id="searchSub">在上方输入关键词，搜索 B 站视频音源</div></div>
-        <!-- 搜索类型切换：歌曲 / 歌单 / 歌手；歌单与歌手只对网易云/QQ 生效（B站没有这俩概念） -->
+        <div class="page-head"><h2 id="searchTitle">搜索音乐</h2><div class="sub" id="searchSub">在上方输入关键词，搜索本地曲库与云端音源</div></div>
+        <!-- 搜索类型切换：歌曲 / 歌单 / 歌手；歌单与歌手只查云端音源（视频源没有这俩概念） -->
         <div class="search-tabs" id="searchTabs">
           <button class="st-tab on" data-st="song">歌曲</button>
           <button class="st-tab" data-st="playlist">歌单</button>
@@ -196,8 +190,8 @@
           </div>
           <div class="head-acts">
             <button class="btn primary" id="btnNewPlaylist"><svg class="ico"><use href="#i-plus"/></svg>新建歌单</button>
-            <button class="btn ghost" id="btnImportNc"><svg class="ico"><use href="#i-download"/></svg>导入网易云</button>
-            <button class="btn ghost" id="btnImportQq"><svg class="ico"><use href="#i-download"/></svg>导入 QQ 音乐</button>
+            <button class="btn ghost" id="btnImportNc"><svg class="ico"><use href="#i-download"/></svg>导入音源 A</button>
+            <button class="btn ghost" id="btnImportQq"><svg class="ico"><use href="#i-download"/></svg>导入音源 B</button>
             <button class="btn ghost" id="btnPlManage"><svg class="ico"><use href="#i-sliders"/></svg>管理</button>
           </div>
         </div>
@@ -212,21 +206,21 @@
         <div class="playlist-grid" id="playlistGrid"></div>
       </div>
 
-      <!-- QQ 音乐歌单 -->
+      <!-- 云端歌单 B -->
       <div class="view" id="view-qq-fav" style="display:none">
-        <div class="page-head"><h2>QQ 音乐歌单</h2><div class="sub" id="qqFavSub">扫码登录后读取你账号下的歌单</div></div>
+        <div class="page-head"><h2>云端歌单 B</h2><div class="sub" id="qqFavSub">扫码登录后读取你账号下的歌单</div></div>
         <div class="folder-grid" id="qqFolderGrid"></div>
       </div>
 
-      <!-- B站收藏 -->
+      <!-- 音源 C 收藏夹 -->
       <div class="view" id="view-bili-fav" style="display:none">
-        <div class="page-head"><h2>B站收藏夹</h2><div class="sub" id="favSub">登录后读取你的 B 站收藏夹</div></div>
+        <div class="page-head"><h2>音源 C 收藏夹</h2><div class="sub" id="favSub">登录后读取你的收藏夹</div></div>
         <div class="folder-grid" id="folderGrid"></div>
       </div>
 
-      <!-- 网易云歌单 -->
+      <!-- 云端歌单 A -->
       <div class="view" id="view-nc-fav" style="display:none">
-        <div class="page-head"><h2>网易云歌单</h2><div class="sub" id="ncFavSub">登录后读取你的网易云歌单</div></div>
+        <div class="page-head"><h2>云端歌单 A</h2><div class="sub" id="ncFavSub">登录后读取你的歌单</div></div>
         <div class="folder-grid" id="ncFolderGrid"></div>
       </div>
 
@@ -309,85 +303,112 @@
         </div>
       </div>
 
-      <!-- 设置 -->
+      <!-- 设置：左侧分组导航 + 右侧分组卡片（全部原有控件 id 保持不变） -->
       <div class="view" id="view-settings" style="display:none">
         <div class="page-head"><h2>偏好设置</h2><div class="sub">设置会自动保存在本机</div></div>
-        <div class="settings-box">
-          <div class="setting-row"><div><b>音质</b><div class="sub">登录后可获得更高码率音源</div></div>
-            <select id="settingQuality"><option value="80">标准</option><option value="64">流畅</option><option value="120">高清</option><option value="exhigh">网易云极高</option><option value="lossless">网易云无损</option></select>
+        <div class="settings-layout">
+          <nav class="settings-nav" id="settingsNav" aria-label="设置分区">
+            <button class="sn-item on" data-sec="play" type="button">播放与音质</button>
+            <button class="sn-item" data-sec="lyric" type="button">歌词与桌面</button>
+            <button class="sn-item" data-sec="hotkey" type="button">全局快捷键</button>
+            <button class="sn-item" data-sec="account" type="button">账号与音源</button>
+            <button class="sn-item" data-sec="about" type="button">关于与更新</button>
+          </nav>
+          <div class="settings-panes">
+            <section class="settings-card" id="sec-play" data-sec="play">
+              <h3 class="sc-title">播放与音质</h3>
+              <div class="setting-row"><div><b>音质</b><div class="sub">登录后可获得更高码率音源</div></div>
+                <select id="settingQuality" aria-label="音质"><option value="80">标准</option><option value="64">流畅</option><option value="120">高清</option><option value="exhigh">极高</option><option value="lossless">无损</option></select>
+              </div>
+              <div class="setting-row"><div><b>推荐音源</b><div class="sub" id="radioSrcSub">可多选；今日推荐从勾选的音源取歌</div></div>
+                <div class="chk-group" id="radioSourceGroup">
+                  <label class="chk"><input type="checkbox" value="qq" checked><span>音源 B</span></label>
+                  <label class="chk"><input type="checkbox" value="nc" checked><span>音源 A</span></label>
+                  <label class="chk"><input type="checkbox" value="bili" checked><span>音源 C</span></label>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-card" id="sec-lyric" data-sec="lyric">
+              <h3 class="sc-title">歌词与桌面</h3>
+              <div class="setting-row"><div><b>桌面歌词</b><div class="sub">在桌面上悬浮显示当前歌词，可拖动</div></div><button class="btn" id="settingDesktopLyric">开启</button></div>
+              <div class="setting-row"><div><b>歌词字号</b><div class="sub">桌面歌词的字号大小</div></div>
+                <div class="dl-ctl">
+                  <input type="range" id="dlFontSize" min="18" max="48" step="1" value="30" aria-label="歌词字号">
+                  <span class="dl-val" id="dlFontSizeVal">30</span>
+                </div>
+              </div>
+              <div class="setting-row"><div><b>歌词透明度</b><div class="sub">往左拖动更透明，方便看桌面</div></div>
+                <div class="dl-ctl">
+                  <input type="range" id="dlOpacity" min="30" max="100" step="5" value="100" aria-label="歌词透明度">
+                  <span class="dl-val" id="dlOpacityVal">100%</span>
+                </div>
+              </div>
+              <div class="setting-row"><div><b>歌词颜色</b><div class="sub">还没唱到的部分</div></div>
+                <div class="dl-ctl">
+                  <input type="color" id="dlTextColor" class="dl-color" value="#FFFFFF" aria-label="歌词颜色">
+                  <span class="dl-val" id="dlTextColorVal">#FFFFFF</span>
+                </div>
+              </div>
+              <div class="setting-row"><div><b>进度颜色</b><div class="sub">已经唱过的部分（逐字高亮）</div></div>
+                <div class="dl-ctl">
+                  <input type="color" id="dlLitColor" class="dl-color" value="#FFC13C" aria-label="进度颜色">
+                  <span class="dl-val" id="dlLitColorVal">#FFC13C</span>
+                </div>
+              </div>
+              <div class="setting-row"><div><b>显示行数</b><div class="sub">双行 = 当前句 + 下一句</div></div>
+                <select id="dlLines" aria-label="显示行数">
+                  <option value="2">双行（推荐）</option>
+                  <option value="1">单行</option>
+                </select>
+              </div>
+              <div class="setting-row"><div><b>锁定歌词</b><div class="sub">锁定后鼠标可穿透，不会挡住桌面操作</div></div>
+                <label class="switch"><input type="checkbox" id="dlLock"><span>锁定</span></label>
+              </div>
+              <div class="setting-row"><div><b>主题</b><div class="sub">深色 / 浅色</div></div><button class="btn" id="settingTheme">切换主题</button></div>
+            </section>
+
+            <section class="settings-card" id="sec-hotkey" data-sec="hotkey">
+              <h3 class="sc-title">全局快捷键</h3>
+              <div class="setting-row"><div><b>全局快捷键</b><div class="sub">软件开着时（包括最小化到托盘）按快捷键就能控制播放；点右侧按钮可重新录制，录制时按 Backspace 清除</div></div>
+                <div class="hk-head-acts">
+                  <button class="btn tiny" id="hkReset" type="button">恢复默认</button>
+                  <label class="switch"><input type="checkbox" id="hotkeyEnabled" checked><span>开启</span></label>
+                </div>
+              </div>
+              <div class="setting-row"><div><b>播放 / 暂停</b><div class="sub">切换当前歌曲的播放状态</div></div>
+                <button class="btn hk-btn" id="hkPlayPause" type="button" data-hk="playPause">未设置</button>
+              </div>
+              <div class="setting-row"><div><b>上一首</b><div class="sub">切到播放队列里的上一首歌</div></div>
+                <button class="btn hk-btn" id="hkPrev" type="button" data-hk="prev">未设置</button>
+              </div>
+              <div class="setting-row"><div><b>下一首</b><div class="sub">切到播放队列里的下一首歌</div></div>
+                <button class="btn hk-btn" id="hkNext" type="button" data-hk="next">未设置</button>
+              </div>
+            </section>
+
+            <section class="settings-card" id="sec-account" data-sec="account">
+              <h3 class="sc-title">账号与音源</h3>
+              <div class="setting-row"><div><b>音源 C 登录</b><div class="sub" id="settingLogin">未登录</div></div><button class="btn" id="settingLoginBtn">扫码登录</button></div>
+              <div class="setting-row"><div><b>音源 A 登录</b><div class="sub" id="ncSettingLogin">未登录</div></div><button class="btn" id="ncSettingLoginBtn">扫码登录</button></div>
+              <div class="setting-row"><div><b>音源 B 登录</b><div class="sub" id="qqSettingLogin">未登录 · 登录后可读取该音源的歌单并播放</div></div><button class="btn" id="qqSettingLoginBtn">扫码登录</button></div>
+            </section>
+
+            <section class="settings-card" id="sec-about" data-sec="about">
+              <h3 class="sc-title">关于与更新</h3>
+              <div class="setting-row"><div><b>关闭窗口时</b><div class="sub" id="closeActionSub">点右上角关闭时的默认行为</div></div>
+                <select id="closeAction" aria-label="关闭窗口时">
+                  <option value="ask">每次询问</option>
+                  <option value="tray">最小化到托盘</option>
+                  <option value="exit">直接退出</option>
+                </select>
+              </div>
+              <div class="setting-row"><div><b>版本与更新</b><div class="sub" id="versionInfo">当前版本 读取中…</div>
+                  <div class="sub" id="updateProgress" style="display:none;margin-top:6px"></div></div>
+                <div class="about-acts"><button class="btn" id="checkUpdateBtn" type="button">检查更新</button><button class="btn primary" id="updateNowBtn" type="button" style="display:none">更新</button></div>
+              </div>
+            </section>
           </div>
-          <div class="setting-row"><div><b>推荐音源</b><div class="sub" id="radioSrcSub">可多选；「今日推荐」与随便听听都从勾选的音源取歌</div></div>
-            <div class="chk-group" id="radioSourceGroup">
-              <label class="chk"><input type="checkbox" value="qq" checked><span>QQ 音乐</span></label>
-              <label class="chk"><input type="checkbox" value="nc" checked><span>网易云</span></label>
-              <label class="chk"><input type="checkbox" value="bili" checked><span>B 站</span></label>
-            </div>
-          </div>
-          <div class="setting-row"><div><b>桌面歌词</b><div class="sub">在桌面上悬浮显示当前歌词，可拖动</div></div><button class="btn" id="settingDesktopLyric">开启</button></div>
-          <div class="setting-row"><div><b>歌词字号</b><div class="sub">桌面歌词的字号大小</div></div>
-            <div class="dl-ctl">
-              <input type="range" id="dlFontSize" min="18" max="48" step="1" value="30">
-              <span class="dl-val" id="dlFontSizeVal">30</span>
-            </div>
-          </div>
-          <div class="setting-row"><div><b>歌词透明度</b><div class="sub">往左拖动更透明，方便看桌面</div></div>
-            <div class="dl-ctl">
-              <input type="range" id="dlOpacity" min="30" max="100" step="5" value="100">
-              <span class="dl-val" id="dlOpacityVal">100%</span>
-            </div>
-          </div>
-          <div class="setting-row"><div><b>歌词颜色</b><div class="sub">还没唱到的部分</div></div>
-            <div class="dl-ctl">
-              <input type="color" id="dlTextColor" class="dl-color" value="#FFFFFF">
-              <span class="dl-val" id="dlTextColorVal">#FFFFFF</span>
-            </div>
-          </div>
-          <div class="setting-row"><div><b>进度颜色</b><div class="sub">已经唱过的部分（逐字高亮）</div></div>
-            <div class="dl-ctl">
-              <input type="color" id="dlLitColor" class="dl-color" value="#FFC13C">
-              <span class="dl-val" id="dlLitColorVal">#FFC13C</span>
-            </div>
-          </div>
-          <div class="setting-row"><div><b>显示行数</b><div class="sub">双行 = 当前句 + 下一句</div></div>
-            <select id="dlLines">
-              <option value="2">双行（推荐）</option>
-              <option value="1">单行</option>
-            </select>
-          </div>
-          <div class="setting-row"><div><b>锁定歌词</b><div class="sub">锁定后鼠标可穿透，不会挡住桌面操作</div></div>
-            <label class="switch"><input type="checkbox" id="dlLock"><span>锁定</span></label>
-          </div>
-          <!-- 全局快捷键：点右侧按钮后直接按组合键即录制；Backspace 清除；存在 settings.hotkeys，外壳读取后 RegisterHotKey -->
-          <div class="setting-row"><div><b>全局快捷键</b><div class="sub">软件开着时（包括最小化到托盘）按快捷键就能控制播放；点右侧按钮可重新录制，录制时按 Backspace 清除</div></div>
-            <div class="hk-head-acts">
-              <button class="btn tiny" id="hkReset" type="button">恢复默认</button>
-              <label class="switch"><input type="checkbox" id="hotkeyEnabled" checked><span>开启</span></label>
-            </div>
-          </div>
-          <div class="setting-row"><div><b>播放 / 暂停</b><div class="sub">切换当前歌曲的播放状态</div></div>
-            <button class="btn hk-btn" id="hkPlayPause" type="button" data-hk="playPause">未设置</button>
-          </div>
-          <div class="setting-row"><div><b>上一首</b><div class="sub">切到播放队列里的上一首歌</div></div>
-            <button class="btn hk-btn" id="hkPrev" type="button" data-hk="prev">未设置</button>
-          </div>
-          <div class="setting-row"><div><b>下一首</b><div class="sub">切到播放队列里的下一首歌</div></div>
-            <button class="btn hk-btn" id="hkNext" type="button" data-hk="next">未设置</button>
-          </div>
-          <div class="setting-row"><div><b>主题</b><div class="sub">深色 / 浅色</div></div><button class="btn" id="settingTheme">切换主题</button></div>
-          <div class="setting-row"><div><b>B 站登录</b><div class="sub" id="settingLogin">未登录</div></div><button class="btn" id="settingLoginBtn">扫码登录</button></div>
-          <div class="setting-row"><div><b>网易云登录</b><div class="sub" id="ncSettingLogin">未登录</div></div><button class="btn" id="ncSettingLoginBtn">扫码登录</button></div>
-          <div class="setting-row"><div><b>QQ 音乐登录</b><div class="sub" id="qqSettingLogin">未登录 · 登录后可读取你的 QQ 音乐歌单并播放</div></div><button class="btn" id="qqSettingLoginBtn">扫码登录</button></div>
-          <div class="setting-row"><div><b>关闭窗口时</b><div class="sub" id="closeActionSub">点右上角关闭时的默认行为</div></div>
-            <select id="closeAction">
-              <option value="ask">每次询问</option>
-              <option value="tray">最小化到托盘</option>
-              <option value="exit">直接退出</option>
-            </select>
-          </div>
-          <div class="setting-row"><div><b>版本与更新</b><div class="sub" id="versionInfo">当前版本 读取中…</div>
-              <div class="sub" id="updateProgress" style="display:none;margin-top:6px"></div></div>
-            <button class="btn" id="checkUpdateBtn">检查更新</button>
-            <button class="btn primary" id="updateNowBtn" style="display:none;margin-left:8px">更新</button></div>
         </div>
       </div>
     </div>
@@ -422,7 +443,7 @@
 
   <!-- 播放列表抽屉 -->
   <div class="drawer" id="drawer">
-    <div class="drawer-head"><h3>播放队列 <span id="drawerCount"></span></h3><button class="round-btn" id="drawerClose">×</button></div>
+    <div class="drawer-head"><h3>播放队列 <span id="drawerCount"></span></h3><button class="round-btn" id="drawerClose" aria-label="关闭播放队列">×</button></div>
     <div class="drawer-body" id="drawerList"></div>
   </div>
 
@@ -431,43 +452,43 @@
        右＝音质 / 音效 / 桌面歌词 / 播放队列。 -->
   <footer class="player">
     <div class="p-song">
-      <div class="p-cover" id="pCover" title="点击查看歌词"><span class="p-cover-hint">词</span></div>
+      <div class="p-cover" id="pCover" title="点击查看歌词" role="button" tabindex="0" aria-label="打开歌词页"></div>
       <div class="p-meta"><div class="p-title" id="pTitle">还没有播放的歌曲</div><div class="p-artist" id="pArtist">选择音源开始收听</div></div>
       <div class="p-actions">
-        <button class="icon-btn like" id="btnLike" title="收藏"><svg class="ico"><use href="#i-heart"/></svg></button>
-        <button class="icon-btn has-badge" id="btnComment" title="查看评论"><svg class="ico"><use href="#i-comment"/></svg><i class="cnt-badge" id="cmCount"></i></button>
-        <button class="icon-btn" id="btnMv" title="看这首歌的 MV"><svg class="ico"><use href="#i-mv"/></svg><i class="mv-dot" id="mvDot"></i></button>
-        <button class="icon-btn" id="btnDownload" title="下载当前歌曲"><svg class="ico"><use href="#i-download"/></svg></button>
+        <button class="icon-btn like" id="btnLike" title="收藏" aria-label="收藏"><svg class="ico"><use href="#i-heart"/></svg></button>
+        <button class="icon-btn has-badge" id="btnComment" title="查看评论" aria-label="查看评论"><svg class="ico"><use href="#i-comment"/></svg><i class="cnt-badge" id="cmCount"></i></button>
+        <button class="icon-btn" id="btnMv" title="看这首歌的 MV" aria-label="看这首歌的 MV"><svg class="ico"><use href="#i-mv"/></svg><i class="mv-dot" id="mvDot"></i></button>
+        <button class="icon-btn" id="btnDownload" title="下载当前歌曲" aria-label="下载当前歌曲"><svg class="ico"><use href="#i-download"/></svg></button>
       </div>
     </div>
     <div class="p-center">
       <div class="p-controls">
-        <button class="icon-btn" id="btnMode" title="列表循环"><svg class="ico"><use href="#i-repeat"/></svg></button>
-        <button class="icon-btn big" id="btnPrev" title="上一首"><svg class="ico"><use href="#i-prev"/></svg></button>
-        <button class="play-btn" id="btnPlay" title="播放/暂停"><svg class="ico fill"><use href="#i-play"/></svg></button>
-        <button class="icon-btn big" id="btnNext" title="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
+        <button class="icon-btn" id="btnMode" title="列表循环" aria-label="播放模式"><svg class="ico"><use href="#i-repeat"/></svg></button>
+        <button class="icon-btn big" id="btnPrev" title="上一首" aria-label="上一首"><svg class="ico"><use href="#i-prev"/></svg></button>
+        <button class="play-btn" id="btnPlay" title="播放/暂停" aria-label="播放或暂停"><svg class="ico fill"><use href="#i-play"/></svg></button>
+        <button class="icon-btn big" id="btnNext" title="下一首" aria-label="下一首"><svg class="ico"><use href="#i-next"/></svg></button>
         <span class="p-gap"></span>
-        <button class="icon-btn" id="btnVol" title="静音/取消静音"><svg class="ico"><use href="#i-volume"/></svg></button>
-        <input type="range" id="volume" min="0" max="100" value="80">
+        <button class="icon-btn" id="btnVol" title="静音/取消静音" aria-label="静音或取消静音"><svg class="ico"><use href="#i-volume"/></svg></button>
+        <input type="range" id="volume" min="0" max="100" value="80" aria-label="音量">
       </div>
       <div class="p-progress">
         <span class="time" id="curTime">00:00</span>
-        <input type="range" id="seek" min="0" max="1000" value="0">
+        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="播放进度">
         <span class="time" id="durTime">00:00</span>
       </div>
     </div>
     <div class="p-right">
       <span class="quality" id="qualityTag">标准</span>
-      <button class="eq-tag" id="btnEqTag" title="音效均衡">EQ</button>
-      <button class="dl-toggle" id="btnDesktopLyric" title="桌面歌词">词</button>
-      <button class="icon-btn" id="btnDrawer" title="播放队列"><svg class="ico"><use href="#i-queue"/></svg></button>
+      <button class="eq-tag" id="btnEqTag" title="音效均衡" aria-label="音效均衡">EQ</button>
+      <button class="dl-toggle" id="btnDesktopLyric" title="桌面歌词" aria-label="桌面歌词" aria-pressed="false">词</button>
+      <button class="icon-btn" id="btnDrawer" title="播放队列" aria-label="播放队列"><svg class="ico"><use href="#i-queue"/></svg></button>
     </div>
   </footer>
 
   <!-- 登录弹窗 -->
   <!-- 导入歌单：列出账号下的所有歌单供选择 -->
-  <div class="modal-mask" id="importModal">
-    <div class="modal import-modal">
+  <div class="modal-mask" id="importModal" role="presentation">
+    <div class="modal import-modal" role="dialog" aria-modal="true" aria-label="导入歌单">
       <button class="modal-close" id="importClose">×</button>
       <h3 id="importTitle">选择要导入的歌单</h3>
       <div class="sub import-tip" id="importTip">勾选后可一次导入多个</div>
@@ -486,9 +507,9 @@
     </div>
   </div>
 
-  <!-- 三源登录面板：一个源一列，已登录显示头像+昵称，未登录显示二维码 -->
-  <div class="modal-mask" id="loginHub">
-    <div class="modal login-hub">
+  <!-- 多源登录面板：一个音源一列，已登录显示头像+昵称，未登录显示二维码 -->
+  <div class="modal-mask" id="loginHub" role="presentation">
+    <div class="modal login-hub" role="dialog" aria-modal="true" aria-label="账号登录">
       <button class="modal-close" id="hubClose">×</button>
       <h3>账号登录</h3>
       <div class="hub-sub" id="hubSub">三个音源可以各登各的，登录后数据只存在本机</div>
@@ -498,8 +519,8 @@
     </div>
   </div>
 
-  <div class="modal-mask" id="loginModal">
-    <div class="modal">
+  <div class="modal-mask" id="loginModal" role="presentation">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="扫码登录">
       <button class="modal-close" id="modalClose">×</button>
       <h3 id="loginTitle">扫码登录</h3>
       <!-- 登录已过期（本地有旧凭证但平台已不认）：扫码弹窗里也常驻提醒，不能被轮询状态文案盖掉 -->
@@ -514,7 +535,7 @@
           <button class="btn tiny" id="btnPasteToggle">粘贴 Cookie</button>
         </div>
         <div class="paste-box" id="pasteBox" style="display:none">
-          <textarea id="pasteCookie" rows="3" placeholder="在浏览器登录 music.163.com → 按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie（必须含 MUSIC_U=）"></textarea>
+          <textarea id="pasteCookie" rows="3" placeholder="在该平台网页版登录 → 按 F12 → Network → 点任一请求 → 复制 Request Headers 里整段 Cookie"></textarea>
           <button class="btn tiny" id="btnPasteSave">保存并登录</button>
         </div>
       </div>
@@ -522,8 +543,8 @@
     </div>
   </div>
 
-  <div class="modal-mask" id="confirmModal">
-    <div class="modal confirm-modal">
+  <div class="modal-mask" id="confirmModal" role="presentation">
+    <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-label="确认操作">
       <h3 id="confirmTitle">确认操作</h3>
       <div class="confirm-msg" id="confirmMsg"></div>
       <div class="confirm-acts">
@@ -533,8 +554,8 @@
     </div>
   </div>
 
-  <div class="modal-mask" id="promptModal">
-    <div class="modal confirm-modal">
+  <div class="modal-mask" id="promptModal" role="presentation">
+    <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-label="重命名">
       <h3 id="promptTitle">重命名</h3>
       <input class="prompt-input" id="promptInput" maxlength="40" placeholder="输入名称">
       <div class="confirm-acts">
@@ -544,7 +565,7 @@
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <div class="ctx-menu" id="ctxMenu"></div>
 </div>
 <audio id="audio" preload="metadata"></audio>

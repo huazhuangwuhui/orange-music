@@ -7,14 +7,14 @@
 
   <Identity Name="OrangeJuiceMusic.ChengzhiMusic"
             Publisher="CN=Orange Juice Music"
-            Version="1.12.0.25"
+            Version="1.12.0.26"
             ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>橙汁音乐</DisplayName>
     <PublisherDisplayName>橙汁音乐</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>B站 + 网易云双音源桌面音乐播放器</Description>
+    <Description>多音源桌面音乐播放器</Description>
   </Properties>
 
   <Dependencies>
@@ -29,7 +29,7 @@
     <Application Id="App" Executable="OrangeJuiceMusic.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="橙汁音乐"
-        Description="B站 + 网易云 + QQ 音乐 三音源桌面音乐播放器"
+        Description="多音源桌面音乐播放器"
         BackgroundColor="#FF8A1F"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"

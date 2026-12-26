@@ -498,7 +498,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var probe = await ProbeAuthedAsync();
             if (probe.state == "anonymous")
-                return Fail("平台不认这段凭证（可能已过期或不是 QQ 音乐的登录 Cookie），请重新从浏览器复制整段 Cookie");
+                return Fail("平台不认这段凭证（可能已过期或不是 该音源的登录 Cookie），请重新从浏览器复制整段 Cookie");
 
             _http.Save();
             lock (_lock) _profile = null;
@@ -568,7 +568,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 _http.Replace(backup);
                 _http.MetaUin = backupMeta;
                 _http.Save();
-                return new JsonObject { ["ok"] = false, ["message"] = "浏览器里没读到 QQ 音乐凭证，请重试" };
+                return new JsonObject { ["ok"] = false, ["message"] = "浏览器里没读到该音源凭证，请重试" };
             }
             _http.Save();
             lock (_lock) _profile = null;
@@ -731,7 +731,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         private async Task<JsonNode> UserPlaylistsAsync()
         {
-            if (!IsLogged()) return new JsonObject { ["code"] = -1, ["message"] = "请先登录 QQ 音乐" };
+            if (!IsLogged()) return new JsonObject { ["code"] = -1, ["message"] = "请先登录音源 B" };
 
             // uin 必须是字符串，数值会触发上游 code 10006
             var res = await MusicuAsync("music.musicasset.PlaylistBaseRead", "GetPlaylistByUin",
@@ -956,7 +956,7 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             var name = J.Str(r.Json, "topinfo.ListName");
             if (name.Length == 0) name = J.Str(r.Json, "topinfo.listname");
-            if (name.Length == 0) name = "QQ 音乐排行榜";
+            if (name.Length == 0) name = "音源 B 排行榜";
 
             return new JsonObject { ["code"] = 0, ["name"] = name, ["list"] = songs, ["total"] = songs.Count };
         }
@@ -1044,7 +1044,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 return new JsonObject
                 {
                     ["code"] = -1,
-                    ["message"] = "QQ 音乐歌单搜索需要先登录",
+                    ["message"] = "音源 B 歌单搜索需要先登录",
                     ["list"] = new JsonArray(),
                     ["total"] = 0,
                     ["page"] = page
@@ -1093,12 +1093,12 @@ namespace OrangeJuiceMusic.Engine.Sources
             // "接口下线"一模一样（都 code=0 list=[]）。这里探一次登录有效性来区分。
             if (list.Count == 0 && page == 1)
             {
-                string why = "QQ 音乐歌单搜索暂无结果";
+                string why = "音源 B 歌单搜索暂无结果";
                 try
                 {
                     var probe = await ProbeAuthedAsync();
                     if (probe.state == "anonymous")
-                        why = "QQ 音乐登录已过期，请重新登录后再搜歌单";
+                        why = "音源 B 登录已过期，请重新登录后再搜歌单";
                 }
                 catch { }
                 return new JsonObject
@@ -1140,7 +1140,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 return new JsonObject
                 {
                     ["code"] = -1,
-                    ["message"] = "QQ 音乐需要先登录才能搜歌手",
+                    ["message"] = "音源 B 需要先登录才能搜歌手",
                     ["list"] = new JsonArray()
                 };
 
@@ -1189,7 +1189,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 try
                 {
                     var probe = await ProbeAuthedAsync();
-                    if (probe.state == "anonymous") expiredMsg = "QQ 音乐登录已过期，请重新登录（部分内容可能无法播放）";
+                    if (probe.state == "anonymous") expiredMsg = "音源 B 登录已过期，请重新登录（部分内容可能无法播放）";
                 }
                 catch { }
 
@@ -1213,8 +1213,8 @@ namespace OrangeJuiceMusic.Engine.Sources
                 {
                     ["code"] = code == 0 ? -1 : code,
                     ["message"] = code == 2001
-                        ? "QQ 音乐搜索被限流了，稍等一会再试"
-                        : ("QQ 音乐歌手搜索不可用" + (code > 0 ? "（code " + code + "）" : "")),
+                        ? "音源 B 搜索被限流了，稍等一会再试"
+                        : ("音源 B 歌手搜索不可用" + (code > 0 ? "（code " + code + "）" : "")),
                     ["list"] = new JsonArray()
                 };
 
@@ -1288,7 +1288,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         private async Task<JsonNode> ArtistSongsAsync(string id)
         {
             if (!IsLogged())
-                return new JsonObject { ["code"] = -1, ["message"] = "QQ 音乐需要先登录才能看歌手歌曲", ["list"] = new JsonArray() };
+                return new JsonObject { ["code"] = -1, ["message"] = "音源 B 需要先登录才能看歌手歌曲", ["list"] = new JsonArray() };
 
             var mid = (id ?? "").Trim();
             if (mid.StartsWith("qqar-", StringComparison.Ordinal)) mid = mid.Substring(5);
@@ -1343,7 +1343,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             if (string.IsNullOrEmpty(mid)) return new JsonObject { ["code"] = -1, ["message"] = "缺少歌曲标识" };
             if (!IsLogged())
-                return new JsonObject { ["code"] = -1, ["message"] = "QQ 音乐需要登录后才能播放，先在「登录」里扫码" };
+                return new JsonObject { ["code"] = -1, ["message"] = "音源 B 需要登录后才能播放，先在「登录」里扫码" };
 
             var uin = MyUin();
             var key = MusicKey();
@@ -1534,7 +1534,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 list.Add(new JsonObject
                 {
                     ["id"] = cmId,
-                    ["user"] = J.Str(c, "Nick", "QQ 音乐用户"),
+                    ["user"] = J.Str(c, "Nick", "音源 B 用户"),
                     ["avatar"] = J.Str(c, "Avatar"),
                     ["text"] = text,
                     ["like"] = J.Num(c, "PraiseNum"),
