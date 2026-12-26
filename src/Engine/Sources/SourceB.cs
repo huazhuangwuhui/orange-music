@@ -1090,6 +1090,15 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* 正向：原曲/官方/高音质/录音棚/MV 等「像正片」的信号；负向：翻唱/伴奏/教学/改编。
          * 只作小幅调整，不参与「歌名是否命中」的判定。 */
+        /* 题材词：歌名本身就可能是「助眠/白噪音/电台…」，命中这些词的视频不能当 blocked 毙掉，
+         * 反而算「题材正对」的加分项（见 SubjectGood）。 */
+        private static readonly Regex FallbackSoftBlock = new(
+            "(电台|直播|录播|回放|播客|相声|有声书|广播剧|解说|reaction|挑战|盘点|排行|榜单|十大|合集|合辑|串烧|一小时|1小时|小时循环|纯享|切片|片段合集|鬼畜|搞笑)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SubjectGood = new(
+            "(助眠|睡眠|白噪音|放松|轻音乐|纯音乐|钢琴|雨声|冥想|安神|催眠|晚安|ASMR|声药|音乐|歌曲|合唱|演唱|翻唱|伴奏|吉他|吉他弹唱|钢琴版)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly Regex FallbackGood = new(
             "(原曲|原唱|官方|无损|Hi-?Res|HIFI|高音质|音质|纯音频|动态歌词|歌词版|完整版|录音棚|MV|4K|1080P)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -1213,6 +1222,60 @@ namespace OrangeJuiceMusic.Engine.Sources
             return false;
         }
 
+        /* 弱分：歌名没对上（title-miss）时的「接近程度」，只用于最终兜底挑一条最接近的，
+         * 平时（有正常命中时）不参与排序。数值都压得很低（< 40），保证不会盖过正常匹配。 */
+        private static int WeakScore(string nt, string nHay, string artist, string nTitle, double sec, double durSec)
+        {
+            double sc = 0;
+            // 标题与歌名/歌手的内容重合（核心）：歌名二元组 + 歌手名出现，权重最高
+            double nameBit = 0;      // 歌名二元组
+            double artistBit = 0;    // 歌手名是否出现
+            // 字符二元组重叠率（歌名与标题）
+            if (nTitle.Length >= 2 && nt.Length >= 2)
+            {
+                int hit = 0, tot = 0;
+                for (int i = 0; i + 1 < nTitle.Length; i++)
+                {
+                    tot++;
+                    if (nt.Contains(nTitle.Substring(i, 2))) hit++;
+                }
+                if (tot > 0) nameBit = 22.0 * hit / tot;
+            }
+            // 歌手：标题里出现，或标题里出现歌手名的任意 2 字片段（如「高效睡眠AYC」→ 睡眠）
+            var aLower = (artist ?? "").Trim().ToLowerInvariant();
+            var nArtist = NormText(artist);
+            if (ArtistHit(nt, aLower, nArtist)) artistBit = 14;
+            else if (ArtistHit(nHay, aLower, nArtist)) artistBit = 9;
+            else
+            {
+                var cjkA = Regex.Replace(aLower, "[^\u4e00-\u9fff]", "");
+                int ah = 0;
+                for (int i = 0; i + 1 < cjkA.Length; i++)
+                    if (nt.Contains(cjkA.Substring(i, 2))) ah++;
+                if (ah > 0) artistBit = Math.Min(12, ah * 4);
+            }
+            // 歌名匹配优先（权重放大），歌手/时长/热度随后
+            sc += nameBit * 2.2 + artistBit * 1.6;
+            // 时长接近
+            if (sec > 0 && durSec > 0)
+            {
+                var diff = Math.Abs(sec - durSec);
+                if (diff <= 8) sc += 10;
+                else if (diff <= 20) sc += 7;
+                else if (diff <= 60) sc += 3;
+            }
+            if (FallbackGood.IsMatch(nt)) sc += 3;
+            // 翻唱/伴奏压一点
+            if (FallbackBad.IsMatch(nt)) sc -= 6;
+            // 题材词重叠：歌名/歌手里出现的「题材词」（如 睡眠/助眠/白噪音/吉他/钢琴…）与视频标题/简介重合 → 加分
+            var subjWords = new[] { "睡眠", "助眠", "白噪音", "放松", "轻音乐", "纯音乐", "钢琴", "吉他", "雨声", "冥想", "安神", "催眠", "晚安", "电台", "ASMR", "轻语", "纯音乐" };
+            int subjHit = 0;
+            foreach (var w in subjWords)
+                if ((nTitle + NormText(CleanTitle(artist ?? "")) + NormText(artist)).Contains(w) && (nt + nHay).Contains(w)) subjHit++;
+            if (subjHit > 0) sc += Math.Min(10, subjHit * 4);
+            return (int)Math.Max(1, Math.Round(sc));
+        }
+
         private static (int score, string why) FallbackScore(JsonNode v, string title, string artist, double durSec)
         {
             var t = J.Str(v, "title");
@@ -1220,7 +1283,11 @@ namespace OrangeJuiceMusic.Engine.Sources
             var descLower = J.Str(v, "desc").ToLowerInvariant();
             var hayLower = tLower + " " + descLower;
             if (t.Length == 0) return (-999, "no-title");
-            if (FallbackBlock.IsMatch(t)) return (-999, "blocked");
+            // 阻断词（教学/鼓谱/相声等）不是「没匹配上」而是「不能用」：仍返回 -999，但最后兜底阶段会单独处理
+            /* 阻断词：教学/鼓谱/相声/挑战/盘点… 这类「不能用」的过滤掉；
+             * 但「助眠/睡眠/白噪音/电台/直播」等是**题材词**，歌名里本来就可能包含（如助眠、白噪音），
+             * 不能因此把正片也毙掉——它们只在歌名本身没命中时才影响。 */
+            if (FallbackBlock.IsMatch(t) && !FallbackSoftBlock.IsMatch(t)) return (-999, "blocked");
 
             var sec = J.Dbl(v, "durationSec");
             if (sec > 0 && (sec < 40 || sec > 720)) return (-999, "duration");
@@ -1265,7 +1332,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 return false;
             }
             if (otherBooks.Any(b => b.Length >= 2 && !IsNear(b, nTitle) && !IsNear(b, nClean) && !IsAnnotation(b, t)))
-                return (-999, "title-miss");
+                return (WeakScore(nt, nHay, artist, nTitle, sec, durSec), "title-miss");
 
             /* 匹配钥匙：
              *   · 标题本身
@@ -1286,7 +1353,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 dkeys.AddRange(otherBooks);
                 tier = Math.Max(TitleTier(dkeys, nTitle), nClean.Length > 0 ? TitleTier(dkeys, nClean) : 0);
             }
-            if (tier == 0) return (-999, "title-miss");
+            if (tier == 0) return (WeakScore(nt, nHay, artist, nTitle, sec, durSec), "title-miss");
             var allBooks = otherBooks.Concat(workBookNames).ToList();
             bool inTitle = tier >= 2 && (nt.Contains(nTitle) || allBooks.Any(b => b == nTitle || (nTitle.Length >= 4 && b.Contains(nTitle))));
 
@@ -1383,25 +1450,82 @@ namespace OrangeJuiceMusic.Engine.Sources
 
             /* 用「完整歌名」和「去注释短歌名」各评一次：短歌名命中的正片（如「广寒光」）
              * 即使标题里没带剧名注释，也要能被认出来；完整歌名命中则照旧更精确。 */
-            var scored = new List<(JsonObject v, int score)>();
+            var scored = new List<(JsonObject v, int score, string why)>();
+            var blocked = new List<JsonObject>();
             foreach (var v in pool)
             {
-                var (s1, _) = FallbackScore(v, clean, a, durSec);
+                var (s1, w1) = FallbackScore(v, clean, a, durSec);
                 var best = s1;
+                var bestWhy = w1;
                 if (shortTitle.Length >= 2 && shortTitle != clean)
                 {
-                    var (s2, _) = FallbackScore(v, shortTitle, a, durSec);
-                    if (s2 > best) best = s2;
+                    var (s2, w2) = FallbackScore(v, shortTitle, a, durSec);
+                    if (s2 > best) { best = s2; bestWhy = w2; }
                 }
-                if (best > 0) scored.Add((v, best));
+                if (best == -999)
+                {
+                    // blocked = 教学/鼓谱 这类不能用；duration/no-title 也直接排除
+                    if (bestWhy == "blocked") blocked.Add(v);
+                    continue;
+                }
+                // 需要区分「正常达标」「title-miss 弱分」：title-miss 的 why 就是它
+                if (bestWhy == "ok" && best >= 58) scored.Add((v, best, "ok"));
+                else scored.Add((v, best, "title-miss"));
             }
             scored.Sort((x, y) => y.score.CompareTo(x.score));
 
-            /* 采用门槛：歌名没查到的（title-miss）已在上面扣掉；小于这个分的说明只是「沾了点边」，
-             * 宁可不换也不要换到一首完全不相干的歌（换错比没声更严重）。 */
-            const int AcceptMin = 58;
-            var accepted = scored.Where(x => x.score >= AcceptMin).ToList();
-            if (accepted.Count == 0) return new JsonObject { ["code"] = 0, ["list"] = new JsonArray(), ["total"] = 0, ["query"] = string.Join(" / ", queries) };
+            var accepted = scored.Where(x => x.why == "ok").ToList();
+            bool weak = false;
+            if (accepted.Count == 0)
+            {
+                /* 没有「够格」的候选时，不直接判失败：
+                 * 用户要求「尽量匹配不到也要找到最接近的一条」。
+                 * 但也不能抓到一条"题目沾边、其实是教程/解说/搞笑"的：
+                 *   1) 先从含题材词（睡眠/助眠/白噪音/音乐/吉他/钢琴/翻唱…）的候选里挑「时长最接近」的；
+                 *   2) 都没有时，才退到弱分最高的一条（已排除教学/鼓谱/时长离谱）。
+                 * 拿到的也会标记 _why=title-miss / weak=true，前端据此提示「没找到原曲，给你放了最接近的」。 */
+                var musicLike = scored.Where(x => SubjectGood.IsMatch(J.Str(x.v, "title") + " " + J.Str(x.v, "desc"))).ToList();
+                if (musicLike.Count > 0)
+                {
+                    // 题材对得上：时长越接近原曲越可能是同一首（或同一类）
+                    var near2 = musicLike
+                        .OrderBy(x =>
+                        {
+                            var sec = J.Dbl(x.v, "durationSec");
+                            return durSec > 0 && sec > 0 ? Math.Abs(sec - durSec) : 9999;
+                        })
+                        .ThenByDescending(x => x.score)
+                        .Take(1).ToList();
+                    accepted = near2; weak = true;
+                }
+                else
+                {
+                    var near = scored.OrderByDescending(x => x.score).Take(1).ToList();
+                    if (near.Count == 0)
+                    {
+                        // 全是 blocked：退一步只按「时长 + 热度」挑一条标题最像的，避免完全无歌可放
+                        var fallback = pool
+                            .Where(v => J.Str(v, "title").Length > 0)
+                            .OrderByDescending(v => J.Num(v, "play"))
+                            .Take(1).ToList();
+                        if (fallback.Count > 0)
+                        {
+                            var o0 = fallback[0].DeepClone() as JsonObject;
+                            if (o0 != null) { o0["_score"] = 1; o0["_why"] = "fallback"; }
+                            return new JsonObject
+                            {
+                                ["code"] = 0,
+                                ["list"] = new JsonArray { o0 },
+                                ["total"] = 1,
+                                ["weak"] = true,
+                                ["query"] = string.Join(" / ", queries)
+                            };
+                        }
+                    }
+                    accepted = near;
+                    weak = near.Count > 0;
+                }
+            }
 
             var list = new JsonArray();
             foreach (var s in accepted.Take(want <= 0 ? 3 : want))
@@ -1409,7 +1533,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 var o = s.v.DeepClone() as JsonObject;
                 if (o == null) continue;
                 o["_score"] = s.score;
-                o["_why"] = "ok";
+                o["_why"] = s.why;
                 list.Add(o);
             }
 
@@ -1418,6 +1542,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 ["code"] = 0,
                 ["list"] = list,
                 ["total"] = accepted.Count,
+                ["weak"] = weak,
                 ["query"] = string.Join(" / ", queries)
             };
         }

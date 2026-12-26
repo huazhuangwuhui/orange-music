@@ -83,6 +83,11 @@ let wantPlay = false;
  * 浏览器的自动播放策略会拦掉非用户手势触发的 play()，这时不能失效——用户再点一次
  * 播放/切歌键，从头走正常播放流程。 */
 let pendingPlay = null;
+/* 用户对「切歌后是否出声」的意图：
+ *   true  = 点了下一首/播放全部/列表行 -> 切歌后要出声（解析失败也不许放上一首）
+ *   false = 自动下一首（播完自动换）-> 只准备不出声
+ * 与 wantPlay 区分：wantPlay 记录 MV 让位期间是否要恢复音频。 */
+let userWantsPlay = true;
 /* 正在解析音源（playSong 的 await 期间）：播放键先保持"播放"图标，别在还没出声时显示成"暂停中" */
 let resolvingPlay = false;
 /* 标记「这次切歌来自 MV 页的上一首/下一首，需要跟着跳到新歌的 MV」。
@@ -981,6 +986,7 @@ function biliTitleMatches(videoTitle, songTitle) {
 
 async function playViaBiliFallback(song) {
   if (!song || !song.id) return false;
+  let fbWeak = false;   // 这次是不是"没找到原曲、退回最接近的"
   // 本来就是B 站源的不用换（B 站自己放不出来说明视频本身有问题）
   if (songSource(song) === 'bili') return false;
 
@@ -1023,6 +1029,7 @@ async function playViaBiliFallback(song) {
         + '&duration=' + (dur || 0)
         + '&want=3');
       candidates = (r && r.list) || [];
+      fbWeak = !!(r && r.weak);
     }
     if (!candidates.length) return false;
 
@@ -1066,10 +1073,14 @@ async function playViaBiliFallback(song) {
       loadLyrics(c.bvid || c.id, cid, c.title, c.author, false, (c.durationSec || 0) * 1000, false);
       renderCurrentViews();
       refreshCommentCount(song);   // 评论/评论数跟着换到的这条B 站视频走
-      toast('已切换 B 站音源：' + String(c.title || '').slice(0, 24));
+      toast(fbWeak
+        ? '没找到原曲，已给你放了最接近的一条：' + String(c.title || '').slice(0, 24)
+        : '已切换 B 站音源：' + String(c.title || '').slice(0, 24));
       return true;
     }
   } catch (e) { }
+  // 彻底没找到：把上一首的 audio.src 清掉，否则用户点播放会继续放上一首
+  try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
   return false;
 }
 
@@ -1082,6 +1093,7 @@ let armedAt = 0;
 function withGesture(fn) {
   armedGesture = true;
   armedAt = Date.now();
+  userWantsPlay = true;      // 只要是用户点出来的操作，切歌后就要出声
   let r;
   try { r = fn(); }
   finally {
@@ -1161,9 +1173,12 @@ async function playSong(song, list, index) {
   else if (qIndex < 0 || !queue[qIndex] || queue[qIndex].id !== song.id) { queue = [song]; qIndex = 0; }
   // 切歌前先把上一首的播放结果结算掉，否则"听到一半切掉"这条信号会丢
   settleTrack(false);
+  /* 换歌：先把上一首的声音停下来、把它的地址清掉。
+   * 否则解析失败时 audio.src 还指着上一首，用户再点播放键会"回到上一首"。 */
+  try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
   pendingPlay = null;   // 换歌了，旧歌的待播标记作废
   resolvingPlay = true; // 解析期间播放键先保持"播放"，解析完再切成"播放中"或"待播"
-  wantPlay = true;      // 解析期间用户若按了暂停，togglePlay 的解析中分支会置 false，解析完就只准备不播
+  wantPlay = userWantsPlay;   // 用户主动切歌 -> 要出声；自动下一首 -> 只准备，不出声
   current = song;
   const cmBadge = $('#cmCount');
   if (cmBadge) { cmBadge.textContent = ''; cmBadge.title = ''; }   // 切歌先清掉上一首的评论数，等新歌查完再填
@@ -1187,7 +1202,12 @@ async function playSong(song, list, index) {
     renderDrawer(); renderCurrentViews();
     const ok = await playViaBiliFallback(song);
     resolvingPlay = false;
-    if (!ok) toast('B 站没找到可用音源：' + String(song.title || '').slice(0, 20));
+    if (!ok) {
+      // 彻底没有音源：当前歌停在没声音，audio.src 已清空，绝不回退去放上一首
+      pendingPlay = null;
+      updatePlayerUI();
+      toast('这首歌没找到可用音源：' + String(song.title || '').slice(0, 20));
+    }
     return;
   }
   if (isQQ) {
@@ -1211,6 +1231,7 @@ async function playSong(song, list, index) {
   if (!res || res.code !== 0) {
     // ⭐ 音源放不出来（没版权/没会员/已下架）→ 自动去B 站找同名歌曲替代
     resolvingPlay = false;
+    try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
     // 原平台放不出来（没登录/没版权/没会员）→ 先提示原因，再自动去 B 站找替代
     toast((res && res.message) || '音源解析失败，正在从 B 站找替代源…');
     loadLyrics(song.id, cid, song.title, song.author, isNC, song.durationMs, isQQ);
@@ -1220,7 +1241,11 @@ async function playSong(song, list, index) {
     const ok = await playViaBiliFallback(song);
     // 换源成功时，playViaBiliFallback 自己会 toast「已切换 B 站音源…」并起播；
     // 这里不要再盖一句"需要登录"让人以为失败——只有确实没换到才提示。
-    if (!ok) toast('B 站也没找到可用音源：' + String(song.title || '').slice(0, 20));
+    if (!ok) {
+      pendingPlay = null;
+      updatePlayerUI();
+      toast('这首歌没找到可用音源：' + String(song.title || '').slice(0, 20));
+    }
     return;
   }
   audio.src = res.src;
@@ -1333,6 +1358,7 @@ function refreshPlayBtn() {
   bp.title = (pendingPlay && current && pendingPlay.id === current.id) ? '点这里开始播放' : (resolvingPlay ? '正在解析音源…' : '');
 }
 function activePlaying() {
+  if (resolvingPlay) return false;   // 正在解析音源：还没有声音，播放键不该显示成暂停
   const m = activeMedia();
   return !!(m && !m.paused && !m.ended);
 }
@@ -1373,8 +1399,18 @@ function togglePlay() {
     }
     return;
   }
-  // 有预选/待播歌曲但还没播过 → 从它开始播（启动时的"待播"就是走这条路真正发声）
+  // 没有 audio.src 时按播放键：
+  //   优先"当前歌 + 现在这个队列"（例如上一首解析失败、按播放键重试），
+  //   再退到启动预设（首次打开还没点过歌）。
   if (!audio.src) {
+    if (current && current.id) {
+      const pool = queue.length ? queue.slice() : [current];
+      let i = pool.findIndex(x => x && x.id === current.id);
+      if (i < 0) { pool.unshift(current); i = 0; }
+      presetSong = null;
+      withGesture(() => playSong(current, pool, i));
+      return;
+    }
     const ip = idlePreset();
     if (ip) {
       const p = ip.song, pool = ip.pool, i = Math.max(0, pool.findIndex(x => x.id === p.id));
@@ -1407,9 +1443,21 @@ function togglePlay() {
     return;
   }
   if (resolvingPlay) {
-    // 正在解析中：按键表示"这次要出声"，记下意图，解析完自动起播
-    wantPlay = true;
+    // 正在解析中，用户又按了播放键：把刚才那次「要出声」的意图取消掉（相当于取消这次播放），
+    // 解析完只准备、不出声；界面也回到"播放"图标（不显示成暂停）。
+    wantPlay = false;
+    resolvingPlay = false;
+    refreshPlayBtn();
     return;
+  }
+  // 解析失败了（没有 audio.src）：这次按播放键应该重新解析当前歌，而不是"没反应"或放上一首
+  if (!audio.src && !resolvingPlay) {
+    const sNow = current;
+    if (sNow && sNow.id) {
+      // 重新走一遍解析；若上次是彻底失败，这里会再试一次（弱匹配/换源）
+      withGesture(() => playSong(sNow, queue.length ? queue.slice() : [sNow], qIndex >= 0 ? qIndex : 0));
+      return;
+    }
   }
   if (audio.paused) { wantPlay = true; audio.play().catch(() => {}); }
   else { wantPlay = false; audio.pause(); }
@@ -1495,6 +1543,8 @@ function ensureQueueFromPreset() {
 }
 
 async function next(manual = true) {
+  // 用户点的下一首 -> 切歌后要出声；播完自动下一首 -> 只准备、不出声
+  userWantsPlay = manual;
   if (!queue.length) { if (!ensureQueueFromPreset()) return; }
   else if (!current && presetSong) ensureQueueFromPreset();
   // 正在看 MV 时切歌：必须把视频停掉，否则旧 MV 会一直在后台播。
@@ -1502,12 +1552,20 @@ async function next(manual = true) {
   const wasMv = view === 'mv';
   mvFollow = false;
   stopVideo(true);
-  // 单曲循环其实没换歌：留在 MV 页重头播同一首的 MV 更符合预期
+  // 单曲循环（mode=1）只对「自动下一首」生效；
+  // 用户主动点「下一首」时，不管是不是单曲循环都必须换歌。
   if (mode === 1 && !manual && !wasMv) { audio.currentTime = 0; audio.play().catch(() => {}); return; }
-  if (mode === 1 && manual && wasMv) { replayMvHere(); return; }
+  if (mode === 1 && manual && wasMv) { /* 单曲循环+MV页手动切歌：照常切到下一首 */ }
   if (wasMv) mvFollow = true;              // 在 MV 页切歌：新歌有 MV 就跟过去
   let i = qIndex + 1;
-  if (mode === 2) i = Math.floor(Math.random() * queue.length);
+  if (mode === 2) {
+    i = Math.floor(Math.random() * queue.length);
+    // 随机模式下列表第 2 项(队列短时)：绝不能随机到当前这首，否则「点了下一首却没反应」
+    if (queue.length > 1) {
+      let guard = 0;
+      while (i === qIndex && guard++ < 20) i = Math.floor(Math.random() * queue.length);
+    }
+  }
   if (i >= queue.length) {
     // 队列放完了：优先自动续播推荐，拿不到再退回列表循环
     if (await extendQueueByRadio()) return;
@@ -1561,6 +1619,7 @@ function playInsert(song) {
   toast('已插播：播完继续原歌单');
 }
 function prev() {
+  userWantsPlay = true;
   if (!queue.length) ensureQueueFromPreset();
   if (!queue.length) return;
   const wasMv = view === 'mv';
@@ -1631,7 +1690,15 @@ audio.addEventListener('ended', () => { settleTrack(true); next(false); });
   // 视频开始播放时兜底停掉音频，杜绝“MV 和歌曲同时出声”
   v.addEventListener('playing', () => { if (mvActive() && !audio.paused) audio.pause(); });
 })();
-audio.addEventListener('error', () => { if (audio.src) toast('音源播放失败，可能已过期或需要登录'); });
+audio.addEventListener('error', () => {
+  if (!audio.src) return;
+  // 音源过期/拿不到：回到"没在播"，按钮给播放图标，并允许用户再点一次重试
+  resolvingPlay = false;
+  pendingPlay = current ? { id: current.id } : pendingPlay;
+  refreshPlayBtn();
+  pushMediaState(true);
+  toast('音源播放失败，可能已过期，点播放键重试');
+});
 
 /* ---------- 逐字歌词 ---------- */
 let lyricType = '';
@@ -2715,7 +2782,7 @@ async function plCtxAction(act) {
   const p = plById(plCtxId);
   closeCtx();
   if (!p) return;
-  if (act === 'play') { if (!(p.songs || []).length) { toast('这个歌单还是空的'); return; } playSong(p.songs[0], p.songs, 0); return; }
+  if (act === 'play') { if (!(p.songs || []).length) { toast('这个歌单还是空的'); return; } userWantsPlay = true; playSong(p.songs[0], p.songs, 0); return; }
   if (act === 'queue') {
     if (!(p.songs || []).length) { toast('这个歌单还是空的'); return; }
     const have = new Set(queue.map(s => s && s.id));
@@ -5445,7 +5512,7 @@ function bind() {
     const l = pdState.list;
     if (!l.length) { toast('这个歌单还没有歌曲'); return; }
     const i = Math.floor(Math.random() * l.length);
-    playSong(l[i], l, i); toast('随机播放：' + l[i].title);
+    userWantsPlay = true; playSong(l[i], l, i); toast('随机播放：' + l[i].title);
   };
   $('#btnTheme').onclick = () => { library.settings.theme = library.settings.theme === 'dark' ? 'light' : 'dark'; applyTheme(); saveLibrary(); };
   $('#settingTheme').onclick = $('#btnTheme').onclick;
@@ -6064,6 +6131,11 @@ let _startupPicked = false;
 async function pickStartupSong() {
   if (_startupPicked || current) return;   // 已有当前歌曲就别覆盖
   _startupPicked = true;
+  // 说明：这里只是"启动时放条空歌在播放条上"，别动 current/queue/audio。
+  // 之前有个坑：如果启动过一会儿（网络慢）才回来，而此时用户已经点了歌，
+  // 这里把 presetSong 设上了 —— 之后再按播放/下一首会读到它，行为莫名。
+  // 所以回来时再检查一次：用户已经开播了就别设。
+
 
   const pool = [];
   // 三个源各拿一小批候选，任一成功即可
@@ -6081,6 +6153,7 @@ async function pickStartupSong() {
   if (bili) { tryPush({ list: bili.popular || bili.rank || [] }); }
 
   if (!pool.length) return;
+  if (current || audio.src) return;   // 回来时用户已经点歌开播了，别再设"启动预设"
   const pick = pool[Math.floor(Math.random() * pool.length)];
   if (!pick || !pick.id) return;
 

@@ -467,6 +467,17 @@ namespace OrangeJuiceMusic.Engine
                 return first.Contains("我想牵着你的手") && !first.Contains("沉沦与遐想");
             });
 
+            await Check("换源：纯曲库睡眠曲也能兜底出一条可播音源", async () =>
+            {
+                var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("高效睡眠 简单的快乐")
+                        + "&artist=" + Uri.EscapeDataString("高效睡眠AYC") + "&duration=146&want=3";
+                var node = await GetJson(http, q);
+                var list = node?["list"] as JsonArray;
+                var weak = node?["weak"]?.GetValue<bool>() ?? false;
+                Console.WriteLine("    命中 " + (list?.Count ?? 0) + " 条 weak=" + weak + " 首选=" + list?[0]?["title"]);
+                return list != null && list.Count >= 1;
+            });
+
             await Check("换源：带影视剧注释的歌名（广寒光(影视剧《明月曾照江东寒》插曲)）能找到正片", async () =>
             {
                 var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("广寒光(影视剧《明月曾照江东寒》插曲)")
@@ -479,14 +490,15 @@ namespace OrangeJuiceMusic.Engine
                 return first.Contains("广寒光") && !first.Contains("广寒宫");
             });
 
-            await Check("换源：虚构歌名宁可不换，不误配", async () =>
+            await Check("换源：查不到原曲时兜底给最接近的一条（weak 标记）", async () =>
             {
                 var q = baseUrl + "api/fallback?title=" + Uri.EscapeDataString("这歌名根本不存在zzz")
                         + "&artist=" + Uri.EscapeDataString("某某") + "&duration=200&want=3";
                 var node = await GetJson(http, q);
                 var list = node?["list"] as JsonArray;
-                Console.WriteLine("    命中 " + (list?.Count ?? 0) + " 条（应为 0）");
-                return list != null && list.Count == 0;
+                var weak = node?["weak"]?.GetValue<bool>() ?? false;
+                Console.WriteLine("    命中 " + (list?.Count ?? 0) + " 条 weak=" + weak + " 首选=" + list?[0]?["title"]);
+                return list != null && list.Count >= 1 && weak;
             });
 
             await Check("视频扫码：返回二维码图", async () =>
