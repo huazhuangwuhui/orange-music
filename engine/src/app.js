@@ -1106,10 +1106,29 @@ function withGesture(fn) {
 }
 function gestureFresh() { return armedGesture && (Date.now() - armedAt < 15000); }
 
+/* 解析看门狗：任何一次解析 fail/挂起（接口超时、异常被吞、await 永不返回），
+ * resolvingPlay 卡在 true 就会让「点播放键」全被当成"取消解析"而毫无反应。
+ * 所以每次置 resolvingPlay=true 都挂一个兜底定时器：到点还没落位就强制收尾，
+ * 并把界面拨回可点状态（待播），保证用户再点一定能重试。 */
+let resolveWatch = 0;
+const RESOLVE_STUCK_MS = 45000;
+function armResolveWatch(song) {
+  clearTimeout(resolveWatch);
+  const id = song && song.id;
+  resolveWatch = setTimeout(() => {
+    if (!resolvingPlay) return;
+    if (current && id && current.id !== id) return;   // 已经换歌了，不打扰新歌
+    armPendingPlay(current || { id: id || '' }, true);
+    toast('音源解析超时，点播放键重试');
+  }, RESOLVE_STUCK_MS);
+}
+function clearResolveWatch() { clearTimeout(resolveWatch); resolveWatch = 0; }
+
 /* 待播：音源已经解析好，但不立刻出声（浏览器不让无手势自动播放时，不让用户以为卡住）。
  * 保留已解析的地址（audio.src），这样用户再点一次播放时能秒起，不用重新解析/重新搜。 */
 function armPendingPlay(song, silent) {
   audio.pause();
+  clearResolveWatch();
   wantPlay = false;
   resolvingPlay = false;
   pendingPlay = { id: song.id };
@@ -1120,12 +1139,14 @@ function armPendingPlay(song, silent) {
 /* 真正起播：成功则清掉待播标记；被自动播放策略拦掉就转为待播（用户再点一次即可）。 */
 function startPlay(song) {
   const wantId = song && song.id;
+  clearResolveWatch();
   resolvingPlay = false;
   const p = audio.play();
   if (!p || !p.then) { pendingPlay = null; return; }
   return p.then(() => {
     if (pendingPlay && (!wantId || pendingPlay.id === wantId)) pendingPlay = null;
     const bp = $('#btnPlay'); if (bp) bp.title = '';
+    return true;
   }).catch(err => {
     // AbortError：播放过程中又被换掉 src，属正常打断，不要误报成"被浏览器拦了"
     if (err && err.name === 'AbortError') return;
@@ -1137,9 +1158,11 @@ function startPlay(song) {
       return p2.then(() => {
         if (pendingPlay && (!wantId || pendingPlay.id === wantId)) pendingPlay = null;
         const bp = $('#btnPlay'); if (bp) bp.title = '';
-      }).catch(() => { armPendingPlay(song, true); });
+        return true;
+      }).catch(() => { armPendingPlay(song, true); return false; });
     }
     armPendingPlay(song, true);
+    return false;
   });
 }
 
@@ -1178,6 +1201,7 @@ async function playSong(song, list, index) {
   try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
   pendingPlay = null;   // 换歌了，旧歌的待播标记作废
   resolvingPlay = true; // 解析期间播放键先保持"播放"，解析完再切成"播放中"或"待播"
+  armResolveWatch(song);    // 解析看门狗：超时强制收尾，避免永久"解析中"
   wantPlay = userWantsPlay;   // 用户主动切歌 -> 要出声；自动下一首 -> 只准备，不出声
   current = song;
   const cmBadge = $('#cmCount');
@@ -1201,7 +1225,7 @@ async function playSong(song, list, index) {
     probeMv(song);
     renderDrawer(); renderCurrentViews();
     const ok = await playViaBiliFallback(song);
-    resolvingPlay = false;
+    resolvingPlay = false; clearResolveWatch();
     if (!ok) {
       // 彻底没有音源：当前歌停在没声音，audio.src 已清空，绝不回退去放上一首
       pendingPlay = null;
@@ -1420,14 +1444,27 @@ function togglePlay() {
     }
   }
   // 「待播」那首（已解析好、等用户再点一次）：用已解析好的地址直接起播，秒出声
-  if (pendingPlay && audio.src) {
+  if (pendingPlay && audio.src && wantPlay === false) {
+    /* 待播态点播放：先用已解析好的地址直接起播。
+     * 若起播被浏览器拦住（startPlay 会自己重试一次），重试还不行就"重新解析"兜底，
+     * 绝不回到"点了没反应"的状态。 */
     const pid = pendingPlay.id;
     if (!current || current.id === pid) {
       wantPlay = true;
       pendingPlay = null;          // 先清掉，让 startPlay 的"成功/失败"判断干净
-      startPlay(current || { id: pid });
+      const p0 = startPlay(current || { id: pid });
       const bp = $('#btnPlay'); if (bp && bp.title === '点这里开始播放') bp.title = '';
-      // 起播被拦时 startPlay 会先自动重试一次，再不行才转待播；这里不再额外报错。
+      if (p0 && p0.then) {
+        p0.then(ok => {
+          // 被拦（false）→ 重新解析当前歌，别留在"点了没反应"
+          if (ok === false) {
+            const s1 = current || { id: pid };
+            withGesture(() => playSong(s1, queue.length ? queue.slice() : [s1], qIndex >= 0 ? qIndex : 0));
+          } else {
+            refreshPlayBtn();
+          }
+        });
+      }
       return;
     }
     pendingPlay = null;   // 待播那首已经不是当前歌了，清掉
@@ -1443,11 +1480,11 @@ function togglePlay() {
     return;
   }
   if (resolvingPlay) {
-    // 正在解析中，用户又按了播放键：把刚才那次「要出声」的意图取消掉（相当于取消这次播放），
-    // 解析完只准备、不出声；界面也回到"播放"图标（不显示成暂停）。
-    wantPlay = false;
-    resolvingPlay = false;
-    refreshPlayBtn();
+    /* 正在解析中又按了播放键：用户的意思是"我要它出声音"，所以不能把意图取消掉
+     * （上一版这里会把 wantPlay 置 false = 点了等于没反应 = 用户报的 bug）。
+     * 现在只记下"要出声"并给出明确提示：解析一完成就自动起播。 */
+    wantPlay = true;
+    toast('正在解析音源，马上开始播放…');
     return;
   }
   // 解析失败了（没有 audio.src）：这次按播放键应该重新解析当前歌，而不是"没反应"或放上一首
@@ -1459,8 +1496,15 @@ function togglePlay() {
       return;
     }
   }
-  if (audio.paused) { wantPlay = true; audio.play().catch(() => {}); }
-  else { wantPlay = false; audio.pause(); }
+  if (audio.paused) {
+    wantPlay = true;
+    audio.play().catch(err => {
+      // 直接 play 被拒（浏览器策略/源过期）：不要悄悄失败，转成"重新解析当前歌"的动作
+      if (err && err.name === 'AbortError') return;
+      const sNow = current;
+      if (sNow && sNow.id) withGesture(() => playSong(sNow, queue.length ? queue.slice() : [sNow], qIndex >= 0 ? qIndex : 0));
+    });
+  } else { wantPlay = false; audio.pause(); }
 }
 let radioBusy = false;
 /* 「随便听听」的音源策略，可在设置里改：
