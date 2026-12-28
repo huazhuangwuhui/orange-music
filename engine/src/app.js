@@ -3138,9 +3138,13 @@ const LOUD_TARGET_RMS = 0.125;   // 目标 RMS（约 -18 dBFS）
 const LOUD_MIN_GAIN = 0.55;
 const LOUD_MAX_GAIN = 1.75;
 const LOUD_SAMPLE_SEC = 6;       // 分析前 6 秒，够拿到主歌/副歌响度
+/* 响度增益表的数据版本：v2 起测量的 rms 必须在增益节点【之前】取样（见 initAudioEq），
+ * v1 是增益生效之后才取样，测出的值被自身增益放大过，结果越测越往 1 回弹（=音量突然变大）。
+ * 老格式的增益不可信，启动时整表作废，按新口径重新测。 */
+const LOUD_MAP_VER = 2;
 
 let loudGainNode = null;
-let loudAnalyser = null;         // 串在音频图里的增益节点
+let loudAnalyser = null;         // 测量取样点（挂在 loudGainNode 之前）
 let _loudAnalyzing = false;
 
 function loudGainOf(id) {
@@ -3148,15 +3152,27 @@ function loudGainOf(id) {
   const g = m[id];
   return typeof g === 'number' && g > 0 ? g : 1;
 }
+/* 用户关了「音量统一」时，增益节点必须恒为 1（以前只在开关那一刻置 1，
+ * 之后切歌/重分析又会写回去 → 关了还变响） */
+function loudNormalizeOn() { return library.settings.loudnessNormalize !== false; }
 function setLoudGain(id, g) {
   if (!library.settings.loudness) library.settings.loudness = {};
   library.settings.loudness[id] = Math.max(LOUD_MIN_GAIN, Math.min(LOUD_MAX_GAIN, g));
   saveLibrary();
 }
+/* 把增益应用到当前播放：用户关了统一、或没测过（=1）时都按 1，别继承上一首的增益。
+ * 用 120ms 平滑过渡（setTargetAtTime），避免"啪"一下音量跳变听感上像"突然变大"。 */
 function applyLoudGain(song) {
   if (!loudGainNode || !song) return;
-  const g = loudGainOf(song.id);
-  try { loudGainNode.gain.value = g; } catch (e) {}
+  const g = loudNormalizeOn() ? loudGainOf(song.id) : 1;
+  try {
+    const p = loudGainNode.gain;
+    if (p && typeof p.setTargetAtTime === 'function' && audioCtx && audioCtx.state === 'running') {
+      p.setTargetAtTime(g, audioCtx.currentTime, 0.02);   // ~60ms 到位
+    } else {
+      p.value = g;
+    }
+  } catch (e) {}
 }
 
 /* 分析当前这首歌的响度并写入增益。只用一次，结果持久化。
@@ -3164,6 +3180,7 @@ function applyLoudGain(song) {
  * 更简单的做法是——用 audio 元素自身的 WebAudio 图上挂 AnalyserNode 取样。 */
 async function analyzeLoudness(song) {
   if (!song || !song.id) return;
+  if (!loudNormalizeOn()) return;             // 用户关了音量统一，不测也不写
   if (loudGainOf(song.id) !== 1) return;      // 已经测过
   if (_loudAnalyzing) return;
   if (!audioCtx) initAudioEq();               // 需要音频图才能取样
@@ -3174,6 +3191,8 @@ async function analyzeLoudness(song) {
     const buf = new Uint8Array(loudAnalyser.fftSize);
     let sumSq = 0, n = 0;
     const t0 = Date.now();
+    /* 注意：loudAnalyser 挂在增益节点【之前】（见 initAudioEq），取样值不受增益影响，
+     * 所以测量期间完全不用动增益。 */
     // 采样 6 秒内的时间窗，避开开头的静音/淡入
     while (Date.now() - t0 < LOUD_SAMPLE_SEC * 1000) {
       await new Promise(r => setTimeout(r, 200));
@@ -3189,12 +3208,25 @@ async function analyzeLoudness(song) {
     if (rms < 0.005) return;                  // 几乎无声，别做归一化
     const gain = LOUD_TARGET_RMS / rms;
     setLoudGain(song.id, gain);
-    applyLoudGain(song);
+    if (current && current.id === song.id) applyLoudGain(song);   // 别把别的歌的增益改了
   } catch (e) {
     console.warn('响度分析失败', e);
   } finally {
     _loudAnalyzing = false;
   }
+}
+
+/* 旧版增益表（测量点在增益之后，数值被自身放大过）不可信 → 整表作废重测。
+ * 只在启动时做一次，靠 library.settings.loudnessVer 记版本。 */
+function migrateLoudnessIfNeeded() {
+  const s = library.settings;
+  if (!s) return;
+  if (s.loudnessVer === LOUD_MAP_VER) return;
+  const had = s.loudness && typeof s.loudness === 'object' ? Object.keys(s.loudness).length : 0;
+  s.loudness = {};
+  s.loudnessVer = LOUD_MAP_VER;
+  saveLibrary();
+  console.log('[loudness] 旧增益表作废（' + had + ' 条），按新口径重新测量');
 }
 
 function initAudioEq() {
@@ -3211,17 +3243,21 @@ function initAudioEq() {
     });
 
     // 响度归一化：EQ 之后再串一级增益，把不同音源的母带响度拉到同一水平
+    // 取样分析点必须挂在增益【之前】，否则测到的是"已经被增益放大过"的信号，
+    // 一重测增益就被拉回 1 → 音量瞬间变大（就是之前"突然变大"的根因）
+    loudAnalyser = audioCtx.createAnalyser();
+    loudAnalyser.fftSize = 2048;
+    last.connect(loudAnalyser);
+
     loudGainNode = audioCtx.createGain();
     loudGainNode.gain.value = 1;
     last.connect(loudGainNode);
     last = loudGainNode;
 
-    // 取样分析用（不接到 destination，纯粹旁路观察）
-    loudAnalyser = audioCtx.createAnalyser();
-    loudAnalyser.fftSize = 2048;
-    last.connect(loudAnalyser);
-
     last.connect(audioCtx.destination);
+    // 图刚建好：立刻把当前这首歌已存的增益补应用上（以前只在切歌时 applyLoudGain，
+    // 那时节点还没建 → 存好的增益要等 1.2s 后重新分析才生效，等于没存）
+    applyLoudGain(current);
   } catch (e) { console.warn('音频上下文初始化失败', e); }
 }
 function renderEq() {
@@ -6342,12 +6378,14 @@ function bind() {
       saveLibrary();
       if (e.target.checked) {
         if (!audioCtx) { try { initAudioEq(); } catch (err) {} }
+        // 用平滑过渡，别"啪"一下把音量从 1 跳到 1.75（用户体感就是"突然变大"）
         applyLoudGain(current);
         toast('已开启音量统一');
       } else {
         if (loudGainNode) { try { loudGainNode.gain.value = 1; } catch (err) {} }
         toast('已关闭音量统一');
       }
+      // 下次切歌/重播会按开关状态重新应用（loudNormalizeOn 为 false 时恒按 1）
       const sub = $('#loudSub');
       if (sub) sub.textContent = e.target.checked
         ? '拉平不同音源的音量差异；每首歌首次播放会采样一次，之后直接应用'
@@ -6487,6 +6525,7 @@ async function init() {
   audio.volume = volPct / 100;
   { const ve = $('#volume'); if (ve) ve.value = volPct; }
   applyMode(library.settings.playMode || 0, false);   // 恢复上次的播放模式（随机/单曲循环）
+  migrateLoudnessIfNeeded();   // 旧口径的响度增益表（测量点在增益之后，数值虚高）作废重测
   viewStack = ['discover']; viewPos = 0;
   bind(); syncLoginUI(); loadDiscover();
   initDrNav();   // 今日推荐横排的左右翻页按钮
