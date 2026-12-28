@@ -48,7 +48,7 @@ cp -r "$ROOT/engine/src/." "$DIST/app/engine/src/"
 # 引擎已进程内化：清掉历史残留的 Node 产物，避免旧包文件混进安装包
 rm -rf "$DIST/app/engine/node_modules" "$DIST/app/engine/node.exe"
 rm -f "$DIST/app/engine"/*.js "$DIST/app/engine/package.json" "$DIST/app/engine/package-lock.json"
-for f in cookies.json netease-cookies.json library.json; do
+for f in cookies.json netease-cookies.json library.json index-tracks.txt; do
   [ -f "$ROOT/devdata/$f" ] && cp -f "$ROOT/devdata/$f" "$DIST/app/engine/seed/"
 done
 echo "    打包目录体积：$(du -sh "$DIST/app" | cut -f1)"

@@ -44,6 +44,7 @@ namespace OrangeJuiceMusic.Engine
             engine.Register(sourceC);
             engine.Register(new DownloadManager(sourceA, sourceC));
             engine.Register(new UpdateManager());
+            engine.Register(new TrackIndexService(() => engine.BaseUrl));
             LyricProviders.Register(sourceA);
             LyricProviders.Register(sourceC);
             engine.Start();
@@ -770,6 +771,18 @@ namespace OrangeJuiceMusic.Engine
                 var st = node?["state"];
                 Console.WriteLine("    status=" + st?["status"] + " progress=" + st?["progress"]);
                 return node?["ok"]?.GetValue<bool>() == true && st != null;
+            });
+
+            await Check("索引：实时兜底补录并自动沉淀", async () =>
+            {
+                var node = await GetJson(http, baseUrl + "api/index/fallback?keyword="
+                    + Uri.EscapeDataString("晴天") + "&n=10&pages=1");
+                var st = await GetJson(http, baseUrl + "api/index/status");
+                Console.WriteLine("    added=" + node?["added"] + " fallback=" + st?["fallback"]);
+                return node?["ok"]?.GetValue<bool>() == true
+                    && (node?["list"] as JsonArray)?.Count > 0
+                    && st?["fallback"]?.GetValue<int>() > 0
+                    && node?["localCount"]?.GetValue<int>() + node?["added"]?.GetValue<int>() > 0;
             });
 
             Console.WriteLine();

@@ -42,6 +42,7 @@ namespace OrangeJuiceMusic.Engine
             var catalog = new CatalogService();
             engine.Register(catalog);
             if (Environment.GetEnvironmentVariable("CZ_CATALOG_AUTOSYNC") != "0") catalog.EnsureSync();
+            engine.Register(new TrackIndexService(() => engine.BaseUrl));
             engine.Register(new DownloadManager(cloud, licensed));
             // 正式宿主 EngineHost 注册了 UpdateManager，这里原本漏了 ——
             // 不注册的话 /api/update/* 全部 404，调更新功能没法在调试宿主上测。

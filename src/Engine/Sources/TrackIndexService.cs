@@ -1,0 +1,403 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace OrangeJuiceMusic.Engine.Sources
+{
+    /// <summary>
+    /// 曲目元数据索引（/api/index/*）。
+    ///
+    /// 三层结构：
+    ///   1. 随包内置索引 index-tracks.txt（歌名|歌手|专辑|秒），毫秒级本地命中；
+    ///   2. 本地未命中或命中不足时，实时查询两路免登录公开音源；
+    ///   3. 实时补回的曲目自动追加到 index-fallback.txt 并进入内存索引，
+    ///      下次同关键词直接本地命中，无需人工补录。
+    /// </summary>
+    internal sealed class TrackIndexService : ICzSource
+    {
+        private sealed class Row
+        {
+            public string Title, Author, Album;
+            public int Sec;
+            public string NT, NA, NL, NAll;
+            public string[] NAParts;
+            public bool Live;
+        }
+
+        private readonly Func<string> _baseUrl;
+        private readonly string _seedFile;
+        private readonly string _fallbackFile;
+        private readonly object _lock = new();
+        private readonly List<Row> _rows = new();
+        private readonly HashSet<string> _keys = new(StringComparer.Ordinal);
+        private int _builtinCount;
+        private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(9) };
+
+        private static readonly JsonSerializerOptions JsonOpts = new()
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        public TrackIndexService(Func<string> baseUrl)
+        {
+            _baseUrl = baseUrl;
+            CzPaths.EnsureDir();
+            _seedFile = Path.Combine(CzPaths.DataDir, "index-tracks.txt");
+            _fallbackFile = Path.Combine(CzPaths.DataDir, "index-fallback.txt");
+
+            // 开发/独立引擎模式下 SeedData 未必跑过，这里兜底从随包种子目录拷一份
+            if (!File.Exists(_seedFile))
+            {
+                foreach (var cand in new[]
+                {
+                    Path.Combine(CzPaths.WebRoot, "seed", "index-tracks.txt"),
+                    Path.Combine(AppContext.BaseDirectory, "engine", "seed", "index-tracks.txt")
+                })
+                {
+                    try
+                    {
+                        if (File.Exists(cand))
+                        {
+                            File.Copy(cand, _seedFile, false);
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            Load();
+        }
+
+        private static string Clean(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var t = Regex.Replace(s.Replace('|', ' '), @"[\r\n\t]+", " ").Trim();
+            return Regex.Replace(t, @"[\s;/、,，&]+$", "").Trim();
+        }
+
+        private static string Norm(string s) => CatalogKeys.Loose(s);
+
+        private void Load()
+        {
+            lock (_lock)
+            {
+                _rows.Clear();
+                _keys.Clear();
+                _builtinCount = 0;
+                if (File.Exists(_seedFile))
+                {
+                    foreach (var line in File.ReadLines(_seedFile, Encoding.UTF8))
+                    {
+                        var r = Parse(line, false);
+                        if (r == null) continue;
+                        if (AddLocked(r)) _builtinCount++;
+                    }
+                }
+                if (File.Exists(_fallbackFile))
+                {
+                    // 实时沉淀文件较大时只保留最近 50000 行，避免无限膨胀
+                    var lines = File.ReadAllLines(_fallbackFile, Encoding.UTF8);
+                    foreach (var line in lines.Skip(Math.Max(0, lines.Length - 50000)))
+                    {
+                        var r = Parse(line, true);
+                        if (r != null) AddLocked(r);
+                    }
+                }
+            }
+        }
+
+        private static Row Parse(string line, bool live)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return null;
+            var p = line.Split('|');
+            if (p.Length < 2) return null;
+            var title = Clean(p[0]);
+            var author = Clean(p[1]);
+            var album = p.Length > 2 ? Clean(p[2]) : "";
+            int sec = 0;
+            if (p.Length > 3) int.TryParse(p[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out sec);
+            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(author) || sec < 10 || sec > 3600) return null;
+            var r = new Row
+            {
+                Title = title, Author = author, Album = album, Sec = sec,
+                NT = Norm(title), NA = Norm(author), NL = Norm(album), Live = live
+            };
+            r.NAll = r.NT + " " + r.NA + " " + r.NL;
+            r.NAParts = CatalogKeys.ArtistParts(r.Author).Select(Norm).ToArray();
+            return r;
+        }
+
+        private bool AddLocked(Row r)
+        {
+            string key = r.NT + "|" + (r.NAParts.Length > 0 ? r.NAParts[0] : r.NA);
+            if (_keys.Contains(key)) return false;
+            _keys.Add(key);
+            _rows.Add(r);
+            return true;
+        }
+
+        private static string[] Tokens(string keyword)
+        {
+            if (string.IsNullOrWhiteSpace(keyword)) return Array.Empty<string>();
+            return keyword.Split(new[] { ' ', '\u3000', ',', '，' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(Norm).Where(x => x.Length > 0).ToArray();
+        }
+
+        private static int Score(Row r, string[] tokens, string scope, string mode)
+        {
+            foreach (var t in tokens)
+            {
+                bool ok = scope switch
+                {
+                    "title" => Match(r.NT, t, mode),
+                    "author" => Match(r.NA, t, mode),
+                    "album" => Match(r.NL, t, mode),
+                    _ => Match(r.NT, t, mode) || Match(r.NA, t, mode) || Match(r.NL, t, mode)
+                };
+                if (!ok) return -1;
+            }
+            int score = 0;
+            var first = tokens[0];
+            if (r.NT == first) score += 100;
+            else if (r.NT.StartsWith(first, StringComparison.Ordinal)) score += 50;
+            else if (r.NT.Contains(first, StringComparison.Ordinal)) score += 25;
+            if (r.NA == first) score += 80;
+            else if (r.NAParts.Any(a => a == first)) score += 60;
+            else if (r.NA.Contains(first, StringComparison.Ordinal)) score += 15;
+            if (r.NL.Contains(first, StringComparison.Ordinal)) score += 4;
+            if (r.NT.Contains("串烧") || r.NL.Contains("COVER合集") || r.NL.Contains("cover合集")) score -= 30;
+            if (r.Live) score += 2; // 同分下让刚实时补回的正式版本优先露出
+            return score;
+        }
+
+        private static bool Match(string field, string token, string mode)
+        {
+            if (mode == "exact") return field == token;
+            if (mode == "prefix") return field.StartsWith(token, StringComparison.Ordinal);
+            return field.Contains(token, StringComparison.Ordinal);
+        }
+
+        private List<Row> SearchLocked(string[] tokens, string scope, string mode, int limit)
+        {
+            if (tokens.Length == 0) return new List<Row>();
+            var scored = new List<(int Score, Row Row)>();
+            foreach (var r in _rows)
+            {
+                int s = Score(r, tokens, scope, mode);
+                if (s >= 0) scored.Add((s, r));
+            }
+            // 只排前若干高分，避免 31 万行全量排序的开销
+            return scored.OrderByDescending(x => x.Score).Take(limit).Select(x => x.Row).ToList();
+        }
+
+        private static JsonObject RowJson(Row r)
+        {
+            return new JsonObject
+            {
+                ["title"] = r.Title,
+                ["author"] = r.Author,
+                ["album"] = r.Album,
+                ["sec"] = r.Sec,
+                ["source"] = r.Live ? "live" : "index"
+            };
+        }
+
+        private static int SecOf(JsonNode it)
+        {
+            if (it == null) return 0;
+            if (int.TryParse(it["durationSec"]?.ToString(), out var a) && a > 0) return a;
+            if (long.TryParse(it["durationMs"]?.ToString(), out var b) && b > 0) return (int)Math.Round(b / 1000.0);
+            var dur = it["duration"]?.ToString() ?? "";
+            var m = Regex.Match(dur, @"^(\d+):(\d{2})$");
+            if (m.Success) return int.Parse(m.Groups[1].Value) * 60 + int.Parse(m.Groups[2].Value);
+            return 0;
+        }
+
+        private async Task<List<Row>> LiveSearchAsync(string source, string keyword, int pages)
+        {
+            var found = new List<Row>();
+            var baseUrl = _baseUrl?.Invoke();
+            if (string.IsNullOrEmpty(baseUrl)) return found;
+            for (int page = 1; page <= pages; page++)
+            {
+                try
+                {
+                    var url = baseUrl.TrimEnd('/') + "/api/" + source + "/search?keyword="
+                        + Uri.EscapeDataString(keyword) + "&page=" + page;
+                    var txt = await Http.GetStringAsync(url).ConfigureAwait(false);
+                    var j = JsonNode.Parse(txt) as JsonObject;
+                    var list = j?["list"] as JsonArray;
+                    if (list == null || list.Count == 0) break;
+                    foreach (var item in list)
+                    {
+                        var it = item as JsonObject;
+                        if (it == null) continue;
+                        var title = Clean(it["title"]?.ToString());
+                        var author = Clean(it["author"]?.ToString());
+                        var album = Clean(it["album"]?.ToString());
+                        int sec = SecOf(it);
+                        if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(author) || sec < 10 || sec > 3600) continue;
+                        var r = Parse(string.Join('|', new[] { title, author, album, sec.ToString(CultureInfo.InvariantCulture) }), true);
+                        if (r != null) found.Add(r);
+                    }
+                    var more = source == "nc" ? j?["more"]?.GetValue<bool>() : j?["hasMore"]?.GetValue<bool>();
+                    if (more != true) break;
+                }
+                catch (Exception ex)
+                {
+                    CzLog.Error("warn", "index", "实时兜底查询失败：" + source + " " + ex.Message);
+                    break;
+                }
+            }
+            return found;
+        }
+
+        private int PersistFallback(IEnumerable<Row> rows)
+        {
+            try
+            {
+                CzPaths.EnsureDir();
+                using var sw = new StreamWriter(_fallbackFile, true, new UTF8Encoding(false));
+                foreach (var r in rows)
+                    sw.WriteLine(string.Join('|', new[] { r.Title, r.Author, r.Album, r.Sec.ToString(CultureInfo.InvariantCulture) }));
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "写入索引缓存失败：" + ex.Message);
+                return 0;
+            }
+        }
+
+        public async Task<bool> HandleAsync(CzRequest req, string path, CzResponse res)
+        {
+            if (!path.StartsWith("/api/index/", StringComparison.Ordinal)) return false;
+            // 仅放行本机来源，供本地验证工具跨端口读取；不对公网开放
+            var origin = req.Header("Origin") ?? "";
+            if (origin.StartsWith("http://127.0.0.1:", StringComparison.Ordinal)
+                || origin.StartsWith("http://localhost:", StringComparison.Ordinal)
+                || origin == "null")
+            {
+                res.SetHeader("Access-Control-Allow-Origin", origin == "null" ? "*" : origin);
+                res.SetHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+            }
+            if (req.Method == "OPTIONS") { res.SetText(""); return true; }
+            var sub = path.Substring("/api/index/".Length);
+            if (sub == "status")
+            {
+                lock (_lock)
+                {
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["total"] = _rows.Count,
+                        ["builtin"] = _builtinCount,
+                        ["fallback"] = _rows.Count - _builtinCount,
+                        ["fallbackFile"] = File.Exists(_fallbackFile)
+                    });
+                }
+                return true;
+            }
+            if (sub == "search" || sub == "fallback")
+            {
+                var kw = req.Q("keyword", "").Trim();
+                var scope = req.Q("scope", "all");
+                var mode = req.Q("mode", "contains");
+                int limit = Math.Clamp(req.QInt("n", 60), 1, 300);
+                var tokens = Tokens(kw);
+                List<Row> local;
+                lock (_lock) local = SearchLocked(tokens, scope, mode, sub == "fallback" ? Math.Max(limit * 3, 300) : limit);
+
+                if (sub == "search" || (sub == "fallback" && tokens.Length > 0 && req.Q("live", "1") != "0"))
+                {
+                    int liveCount = 0, added = 0;
+                    var freshAll = new List<Row>();
+                    if (sub == "fallback")
+                    {
+                        int pages = Math.Clamp(req.QInt("pages", 3), 1, 8);
+                        var live = await Task.WhenAll(
+                            LiveSearchAsync("qq", kw, pages),
+                            LiveSearchAsync("nc", kw, pages)).ConfigureAwait(false);
+                        var seenLocal = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var r in local)
+                            foreach (var a in r.NAParts)
+                                seenLocal.Add(r.NT + "|" + a);
+                        foreach (var batch in live)
+                        {
+                            foreach (var r in batch)
+                            {
+                                liveCount++;
+                                var key = r.NT + "|" + (r.NAParts.Length > 0 ? r.NAParts[0] : r.NA);
+                                if (seenLocal.Contains(key)) continue;
+                                if (!tokens.Any(t => r.NT.Contains(t, StringComparison.Ordinal)
+                                    || r.NA.Contains(t, StringComparison.Ordinal)
+                                    || r.NL.Contains(t, StringComparison.Ordinal))) continue;
+                                seenLocal.Add(key);
+                                freshAll.Add(r);
+                            }
+                        }
+                        lock (_lock)
+                        {
+                            foreach (var r in freshAll)
+                                if (AddLocked(r)) added++;
+                        }
+                        if (freshAll.Count > 0) PersistFallback(freshAll.Take(200));
+                    }
+                    var merged = local.Concat(freshAll)
+                        .OrderByDescending(r => Score(r, tokens, scope, mode))
+                        .Take(limit).ToList();
+                    var arr = new JsonArray();
+                    foreach (var r in merged) arr.Add(RowJson(r));
+                    var freshArr = new JsonArray();
+                    foreach (var r in freshAll.OrderByDescending(r => Score(r, tokens, scope, mode)).Take(30))
+                        freshArr.Add(RowJson(r));
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["keyword"] = kw,
+                        ["total"] = local.Count + freshAll.Count,
+                        ["localCount"] = local.Count,
+                        ["liveCount"] = liveCount,
+                        ["added"] = added,
+                        ["list"] = arr,
+                        ["fresh"] = freshArr
+                    }.ToJsonString(JsonOpts));
+                }
+                else
+                {
+                    var arr = new JsonArray();
+                    foreach (var r in local) arr.Add(RowJson(r));
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["keyword"] = kw,
+                        ["total"] = local.Count,
+                        ["localCount"] = local.Count,
+                        ["list"] = arr
+                    }.ToJsonString(JsonOpts));
+                }
+                return true;
+            }
+            if (sub == "reload")
+            {
+                Load();
+                lock (_lock)
+                {
+                    res.SetJson(new JsonObject { ["ok"] = true, ["total"] = _rows.Count, ["builtin"] = _builtinCount });
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+}

@@ -58,6 +58,9 @@ namespace OrangeJuiceMusic
                 _engine.Register(catalog);
                 catalog.EnsureSync();
 
+                // 曲目元数据索引：内置索引秒搜 + 未命中实时兜底 + 自动沉淀
+                _engine.Register(new TrackIndexService(() => _engine?.BaseUrl));
+
                 // 下载管理要能向云端/正版库取原始地址，所以放在它们之后构造
                 _engine.Register(new DownloadManager(cloud, licensed));
                 _engine.Register(new UpdateManager());
@@ -88,8 +91,11 @@ namespace OrangeJuiceMusic
                 if (!Directory.Exists(seed)) return;
                 foreach (var f in Directory.GetFiles(seed))
                 {
-                    var target = Path.Combine(DataDir, Path.GetFileName(f));
-                    if (!File.Exists(target)) File.Copy(f, target, false);
+                    var name = Path.GetFileName(f);
+                    var target = Path.Combine(DataDir, name);
+                    // 内置索引是随包只读数据，升级后需要覆盖为新版；用户数据文件只首次铺设
+                    if (name == "index-tracks.txt") File.Copy(f, target, true);
+                    else if (!File.Exists(target)) File.Copy(f, target, false);
                 }
             }
             catch (Exception ex) { App.Log("seed 失败 " + ex.Message); }
