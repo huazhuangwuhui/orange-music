@@ -188,10 +188,14 @@ function toggleLike(song) {
  * 三路召回结果统一过 knownSongs 硬过滤 → 排序（相似度+热度+探索）→ 多样性配额
  */
 
-const REC_SIZE = 30;            // 每日 30 首（对齐QQ 音乐「每日 30 首」）
+const REC_SIZE = 80;            // 每日 80 首
 const REC_ARTIST_CAP = 3;       // 同一歌手最多 3 首
 const REC_RECENT_DAYS = 14;     // 14 天内播过的不再推（已知库已挡住所有听过的，这里只是加强）
 const REC_HALF_LIFE_DAYS = 21;  // 画像时间衰减半衰期
+/* 80 首的来源配额（QQ + 网易云为主，曲库为辅，不含 B 站）
+ *   QQ 34 + 网易云 26 = 60 首（75%），曲库 20 首（25%）。
+ *   QQ/网易云 能取到多少算多少，缺的由另一方 + 曲库补齐（顺序：QQ → 网易云 → 曲库）。 */
+const REC_QUOTA = { qq: 34, nc: 26, catalog: 20 };
 
 /* ---------- 伪随机（当天结果稳定） ---------- */
 function hashSeed(str) {
@@ -368,12 +372,27 @@ async function searchBySource(src, keyword, page = 1) {
     const r = await fetchSafe(() => api('/api/qq/search?keyword=' + kw + '&page=' + page));
     return (r && (r.list || r.songs)) || [];
   }
-  if (src === 'bili') {
-    const r = await fetchSafe(() => api('/api/search?keyword=' + kw + '&page=' + page));
-    return (r && r.list) || [];
-  }
+  // 推荐来源已固定为 QQ + 网易云（不再从 B 站取推荐）
   const r = await fetchSafe(() => api('/api/nc/search?keyword=' + kw + '&page=' + page));
   return (r && r.list) || [];
+}
+
+/* 单源取热门（今日推荐按来源配额组装用）：
+ *   qq  → QQ 音乐巅峰榜·热歌（未登录也能取，最多 50 首；播放需要登录）
+ *   nc  → 网易云热歌榜（未登录也能取；免费歌可播）
+ * 失败/空返回 []，由上层用其它来源补齐。 */
+async function fetchHotBySource(src, limit) {
+  try {
+    if (src === 'qq') {
+      const r = await fetchSafe(() => api('/api/qq/toplist?id=26&n=' + (limit || 50)));
+      return ((r && r.list) || []).filter(s => s && s.id);
+    }
+    if (src === 'nc') {
+      const r = await fetchSafe(() => api('/api/nc/toplist?id=3778678'));
+      return ((r && (r.list || r.songs)) || []).filter(s => s && s.id);
+    }
+  } catch (e) { }
+  return [];
 }
 
 /* 按勾选音源取热门（路 C 兜底用） */
@@ -384,10 +403,7 @@ async function fetchHotBySources(srcs, limit) {
         const r = await fetchSafe(() => api('/api/qq/toplist?id=26&n=' + limit));
         return (r && r.list) || [];
       }
-      if (src === 'bili') {
-        const r = await fetchSafe(() => api('/api/recommend'));
-        return (r && (r.popular || r.list || r.rank)) || [];
-      }
+      // 推荐来源固定为 QQ + 网易云（不再从 B 站取）
       const r = await fetchSafe(() => api('/api/nc/toplist?id=3778678'));
       return (r && (r.list || r.songs)) || [];
     } catch (e) { return []; }
@@ -508,7 +524,9 @@ function scoreCandidate(cand, profile, rnd) {
 /* 粗略判断内容类型，用于多样性配额（防止某一类内容占满推荐位）。
  * 重写算法时这个函数被误删过，导致 buildDailyRecommend 抛 contentKind is not defined，
  * 整个推荐流程走异常兜底 → 一直是旧缓存（用户看到满屏老歌的直接原因之一）。 */
-const REC_KIND_CAP = 6;
+/* 只有这些「非正常歌曲」类型才限流（防止一场景把 80 首占满）；
+ * 普通流行歌（song）不限 —— 以前 song 也被卡在 6 首，80 首根本凑不满。 */
+const REC_KIND_CAP = { sleep: 4, kids: 4, inst: 6, dance: 6, live: 6 };
 function contentKind(song) {
   const t = String((song && song.title) || '') + ' ' + String((song && song.author) || '');
   if (/催眠|哄睡|白噪音|助眠|睡眠|入睡|sleep|摇篮|胎教|脑波/i.test(t)) return 'sleep';
@@ -538,24 +556,15 @@ function clearFinalize(picked) {
 /* ============ 曲库推荐（免登录，首选） ============
  * 后端 /api/catalog/recommend 用本地播放行为 + 开放曲库热度/曲风/探索度打分，
  * 不依赖任何平台登录态；曲库未就绪（code!=0 或空）返回 null，由旧算法兜底。 */
-async function buildCatalogRecommend(force, keepCache, today) {
+/* 只取曲库推荐（今日推荐里的「曲库一部分」，n 通常 = REC_QUOTA.catalog）。
+ * 返回歌曲数组（带 ._reason），失败返回 null。 */
+async function fetchCatalogPicks(force, n) {
   let r = null;
   try {
-    r = await api('/api/catalog/recommend?n=' + REC_SIZE + (force ? '&force=1&_=' + Date.now() : '&_=' + Date.now()));
+    r = await api('/api/catalog/recommend?n=' + (n || REC_QUOTA.catalog) + (force ? '&force=1&_=' + Date.now() : '&_=' + Date.now()));
   } catch (e) { return null; }
   if (!r || r.code !== 0 || !Array.isArray(r.list) || !r.list.length) return null;
-  const rec = {
-    date: today,
-    v: REC_CACHE_V,
-    list: r.list,
-    cold: !!r.cold,
-    artists: r.artists || [],
-    builtAt: Date.now(),
-    source: 'catalog'
-  };
-  rec.list.forEach(x => { if (x && x.id) recSeenIds.add(x.id); });
-  if (!keepCache) { library.dailyRec = rec; saveLibrary(); }
-  return rec;
+  return r.list.filter(x => x && x.id);
 }
 
 /* ============ 主入口 ============ */
@@ -564,7 +573,7 @@ let _recBuilding = null;
 let recSeenIds = new Set();
 /* 今日推荐缓存版本：曲目映射/封面规则改了以后要让旧缓存作废，
    否则用户当天看到的还是旧数据（例如封面空着）。改规则就把这个数 +1。 */
-const REC_CACHE_V = 3;
+const REC_CACHE_V = 4;
 
 async function buildDailyRecommend(force = false, opts) {
   const keepCache = !!(opts && opts.keepCache);
@@ -578,88 +587,144 @@ async function buildDailyRecommend(force = false, opts) {
   if (_recBuilding) return _recBuilding;
 
   _recBuilding = (async () => {
-    /* 本地曲库推荐优先：数据来自免登录开放接口，QQ/网易云登录过期也能出结果。
-     * 曲库还没同步好（首启几十秒内）才回落到下面的平台三路召回旧算法。 */
-    const catRec = await buildCatalogRecommend(force, keepCache, today);
-    if (catRec) return catRec;
+    /* 今日推荐 = QQ 音乐 + 网易云 为主（各按配额取），本地曲库只占一部分（默认 20/80）。
+     * B 站不作为推荐来源（只做换源兜底）。
+     * 取法：先把 QQ 巅峰榜 + 网易云热歌榜各拉一份（免登录可得的榜单），
+     * 再叠加偏好歌手/相似歌的搜索召回（同样只走 QQ/网易云），最后把曲库推荐掺进来，
+     * 统一过敏滤（已知歌/近 14 天听过/当日已推）→ 打分散排序 → 按来源配额取。
+     * 某一源取不到就由其它源补齐（QQ → 网易云 → 曲库 → 热门保底），保证总是 80 首。 */
     const seed = hashSeed(today + '|' + (force ? String(Date.now()) : 'daily'));
     const rnd = mulberry32(seed);
 
     const profile = buildProfile();
     const coArtists = buildCoArtists(profile);
-
-    // 冷启动：没有任何收藏/历史 → 直接给热门，并提示去听几首
     const noData = !profile.topArtists.length;
-    const srcs = radioSourceKeys();
 
-    const raw = noData
-      ? (await fetchHotBySources(srcs, 120)).map(x => ({
-          ...x, _reason: '先听听大家都在听什么', _sources: ['冷启动'], _affinity: 0.5
-        }))
-      : await recallCandidates(profile, coArtists, seed);
+    // ① 三路召回（QQ + 网易云；已固定不含 B 站） + ② 各源榜单热门
+    const [recalled, hotQQ, hotNC, catPicks] = await Promise.all([
+      noData ? Promise.resolve([]) : recallCandidates(profile, coArtists, seed).catch(() => []),
+      fetchHotBySource('qq', 50),
+      fetchHotBySource('nc', 100),
+      fetchCatalogPicks(force, REC_QUOTA.catalog).catch(() => null),
+    ]);
 
-    let pool = raw;
+    // 打上来源标记：推荐素材统一用 song.source（qq- / nc- / cat- 前缀）区分
+    const tagSrc = (x) => {
+      if (!x || !x.id) return null;
+      const id = String(x.id);
+      if (x.source === 'qq' || id.startsWith('qq-')) return 'qq';
+      if (x.source === 'netease' || id.startsWith('nc-')) return 'nc';
+      if (x.source === 'catalog' || id.startsWith('cat-')) return 'catalog';
+      return '';
+    };
+    const hotQQs = hotQQ.map((x, i) => ({ ...x, _reason: i < 3 ? 'QQ 热歌榜' : '近期热门', _src: 'hot', _affinity: 0.45 }));
+    const hotNCs = hotNC.map((x, i) => ({ ...x, _reason: i < 3 ? '网易云热歌榜' : '近期热门', _src: 'hot', _affinity: 0.45 }));
+
+    /* ③ 合并候选池（QQ + 网易云召回 + 两榜 + 曲库）。
+     * 曲库歌（_altBvid 换源播）的 _reason 用曲库给的理由。 */
+    const catList = (catPicks || []).map(x => ({ ...x, _reason: x._reason || '按你的口味探索', _src: 'catalog', _affinity: 0.6 }));
+    const pool = [...recalled, ...hotQQs, ...hotNCs, ...catList].filter(x => x && x.id);
 
     // 去重（同一首歌只留一次，保留亲和度更高的那条理由）
     const byId = new Map();
     pool.forEach(x => {
-      if (!x || !x.id) return;
-      const prev = byId.get(x.id);
-      if (!prev || (x._affinity || 0) > (prev._affinity || 0)) byId.set(x.id, x);
+      const id = String(x.id);
+      const prev = byId.get(id);
+      if (!prev || (x._affinity || 0) > (prev._affinity || 0)) byId.set(id, x);
     });
-    pool = Array.from(byId.values());
+    let uniq = Array.from(byId.values());
 
-    /* ⚠️ 这里是整个推荐质量的关键：必须过滤掉「已知歌曲」。
-     * 之前只用 insideRecent（30 天内播过的），结果收藏过的、早就听烂的老歌全都被推上来
-     * —— 用户看到的《七里香》《蒲公英的约定》《发如雪》就是这么来的。
-     * Spotify Discover Weekly 的硬约束原文：「过滤掉你已经播放或收藏过的曲目，
-     * 目标是探索发现，而非重复」。这里照做：已知库 + 近期播放 双重过滤。 */
-    const fresh = pool.filter(x => !isKnown(x) && !insideRecent(x) && !recSeenIds.has(x.id));
+    /* 必须过滤掉「已知歌曲」+ 近 14 天听过 + 当日已推（换一批不重复）。
+     * 注意：曲库歌在 isKnown 里判断（收藏/历史/歌单里出现过的都排掉）。 */
+    const fresh = uniq.filter(x => !isKnown(x) && !insideRecent(x) && !recSeenIds.has(x.id));
 
-    // 打分排序
-    const scored = fresh.map(x => ({ x, s: scoreCandidate(x, profile, rnd) })).sort((a, b) => b.s - a.s);
+    // 打分排序（曲库给个基础分，让 QQ/网易云的主流歌优先）
+    const scored = fresh.map(x => {
+      let s = scoreCandidate(x, profile, rnd);
+      if (tagSrc(x) === 'catalog') s *= 0.85;   // 曲库只占一小部分，排序稍微靠后
+      return { x, s };
+    }).sort((a, b) => b.s - a.s);
 
-    /* 多样性：同歌手限流 + 内容类型分桶 + 总配额。
-     * 为什么需要"类型分桶"：只限歌手不够。
-     * 实测发现用户收藏里有大量「催眠曲/儿歌/白噪音」，搜索召回会把同一类内容成批带回来，
-     * 结果 30 首里一半是哄睡神曲 —— 歌手各不相同，但内容高度同质。
-     * 这里给每类内容设上限，保证口味分散。 */
+    /* 按来源配额取：QQ 34 / 网易云 26 / 曲库 20，谁不够谁补。
+     * 多样性：同一歌手最多 REC_ARTIST_CAP 首 + 内容类型分桶上限 REC_KIND_CAP。 */
     const artistCount = {};
     const kindCount = {};
     const picked = [];
-    for (const item of scored) {
-      if (picked.length >= REC_SIZE) break;
-      // ⚠️ 限流必须看「全部参与歌手」，不能只看第一位。
-      // 之前只看 author 第一位，导致"那英 / 周杰伦""蔡依林 / 周杰伦"这类合唱曲
-      // 全都绕过限制，结果前 8 首全是周杰伦（用户会明显感觉偏科）。
-      const keys = songArtists(item.x).map(normArtist).filter(Boolean);
-      // 任何一位参与歌手到上限就跳过（合唱曲里的主角、客串一视同仁）。
-      // 阈值放宽到 4：既拦住"整屏同一个人"，又不至于把合唱曲全毙掉导致凑不满 30 首。
-      if (keys.some(k => (artistCount[k] || 0) >= REC_ARTIST_CAP)) continue;
-      // 同类型限流
-      const kind = contentKind(item.x);
-      const kc = kindCount[kind] || 0;
-      if (kind && kc >= REC_KIND_CAP) continue;
+    const takenBySrc = { qq: 0, nc: 0, catalog: 0, '': 0 };
+    const quota = { qq: REC_QUOTA.qq, nc: REC_QUOTA.nc, catalog: REC_QUOTA.catalog, '': REC_SIZE };
+    const pickedIds = new Set();
+    const tryTake = (x) => {
+      if (!x || pickedIds.has(x.id)) return false;
+      const keys = songArtists(x).map(normArtist).filter(Boolean);
+      if (keys.some(k => (artistCount[k] || 0) >= REC_ARTIST_CAP)) return false;
+      const kind = contentKind(x);
+      const kindLimit = REC_KIND_CAP[kind];
+      if (kind !== 'song' && kindLimit && (kindCount[kind] || 0) >= kindLimit) return false;
       keys.forEach(k => { artistCount[k] = (artistCount[k] || 0) + 1; });
-      if (kind) kindCount[kind] = kc + 1;
-      picked.push(item.x);
-    }
-
-    // 候选不够 30 首时，用热门里没排除过的补齐
-    if (picked.length < REC_SIZE) {
-      const have = new Set(picked.map(x => x.id));
-      const perf = noData ? raw : await fetchHotBySources(srcs, 300);
-      for (const x of perf) {
+      if (kind) kindCount[kind] = (kindCount[kind] || 0) + 1;
+      picked.push(x); pickedIds.add(x.id);
+      takenBySrc[tagSrc(x)] = (takenBySrc[tagSrc(x)] || 0) + 1;
+      return true;
+    };
+    // 第一轮：严格按配额取（QQ→网易云→曲库）
+    for (const src of ['qq', 'nc', 'catalog']) {
+      for (const item of scored) {
         if (picked.length >= REC_SIZE) break;
-        // 补齐也不能破规矩：已知歌曲、近期听过的、前几批已经推过的照样排除
-        if (!x || !x.id || have.has(x.id) || isKnown(x) || insideRecent(x) || recSeenIds.has(x.id)) continue;
-        have.add(x.id);
-        picked.push({ ...x, _reason: '近期热门', _sources: ['热门保底'], _affinity: 0.3 });
+        if ((takenBySrc[src] || 0) >= (quota[src] || 0)) break;
+        if (tagSrc(item.x) !== src) continue;
+        tryTake(item.x);
+      }
+    }
+    // 第二轮：按「剩余配额」补齐（仍按 qq → nc → catalog 顺序，轮到哪边不够就继续往下找），
+    // 多样性限额不变。这样不会出现「QQ 先占满空位、把网易云和曲库挤掉」。
+    if (picked.length < REC_SIZE) {
+      for (const src of ['qq', 'nc', 'catalog']) {
+        if (picked.length >= REC_SIZE) break;
+        if ((takenBySrc[src] || 0) >= (quota[src] || 0)) continue;   // 这个源已经取够配额
+        for (const item of scored) {
+          if (picked.length >= REC_SIZE) break;
+          if ((takenBySrc[src] || 0) >= (quota[src] || 0)) break;
+          if (tagSrc(item.x) !== src || pickedIds.has(item.x.id)) continue;
+          tryTake(item.x);
+        }
+      }
+    }
+    // 第三轮：还有空位（某源实在不够配额）→ 不限来源顺序，按 scored 顺序补满
+    if (picked.length < REC_SIZE) {
+      for (const item of scored) {
+        if (picked.length >= REC_SIZE) break;
+        if (pickedIds.has(item.x.id)) continue;
+        tryTake(item.x);
+      }
+    }
+    // 第四轮：仍不够（曲库/榜单都少）→ 放宽歌手/类型限额再补（但仍不许重复当日已推的）
+    if (picked.length < REC_SIZE) {
+      const lazy = (x) => { if (x && x.id && !pickedIds.has(x.id)) { picked.push(x); pickedIds.add(x.id); } };
+      for (const src of ['qq', 'nc', 'catalog']) {
+        if (picked.length >= REC_SIZE) break;
+        const extra = src === 'catalog' ? catList : (src === 'qq' ? hotQQs : hotNCs);
+        for (const x of extra) {
+          if (picked.length >= REC_SIZE) break;
+          if (isKnown(x) || insideRecent(x) || recSeenIds.has(x.id)) continue;
+          lazy(x);
+        }
+      }
+    }
+    // 第五轮（最后兜底）：今日源实在不够（换过很多批 / 榜单被推完）→ 允许当日重复，但绝不推已听过的
+    if (picked.length < REC_SIZE) {
+      const lazy2 = (x) => { if (x && x.id && !pickedIds.has(x.id)) { picked.push(x); pickedIds.add(x.id); } };
+      for (const src of ['qq', 'nc', 'catalog']) {
+        if (picked.length >= REC_SIZE) break;
+        const extra = src === 'catalog' ? catList : (src === 'qq' ? hotQQs : hotNCs);
+        for (const x of extra) {
+          if (picked.length >= REC_SIZE) break;
+          if (isKnown(x) || insideRecent(x)) continue;
+          lazy2(x);
+        }
       }
     }
 
     const list = clearFinalize(picked);
-    // 记进「已经推给过用户」的名单：预生成好几批时，批与批之间不能重复推同一首歌
     picked.forEach(x => { if (x && x.id) recSeenIds.add(x.id); });
     const rec = {
       date: today,
@@ -667,7 +732,8 @@ async function buildDailyRecommend(force = false, opts) {
       list,
       cold: noData,
       artists: profile.topArtists.slice(0, 8),
-      builtAt: Date.now()
+      builtAt: Date.now(),
+      source: 'mixed'
     };
     /* 预生成的批次不写 dailyRec：那是「当前展示的这一批」的缓存，
      * 让预生成覆盖它会导致重启后又看到队列里的其它批。 */
@@ -1671,21 +1737,14 @@ let radioBusy = false;
  *   mix 多源混合 / bili 仅B 站 / qq 仅QQ / nc 仅网易云
  * 混合模式下每次随机挑一个源，保证听感不会永远卡在同一个平台。 */
 const RADIO_SOURCES = {
-  bili: { name: 'B 站', url: () => '/api/radio', pick: r => (r && r.list) || [] },
   nc: { name: '网易云', url: () => '/api/nc/recommend', pick: r => (r && r.songs) || [] },
   qq: { name: 'QQ 音乐', url: () => '/api/qq/toplist?id=26&n=30', pick: r => (r && r.list) || [] },
 };
-/* 用户勾选的音源集合（多选）。兼容老数据：
- * 旧版 radioSource 是 'mix'/'bili'/'qq'/'nc' 单值字符串，这里统一转成数组。 */
+/* 取推荐的音源集合：固定只用 QQ 音乐 + 网易云，不进 B 站。
+ * （原「推荐音源」勾选设置已删除；B 站只做换源兜底，不再作为推荐来源。） */
+const RADIO_SRC_FIXED = ['qq', 'nc'];
 function radioSourceKeys() {
-  const raw = library.settings.radioSource;
-  const all = ['qq', 'nc', 'bili'];
-  if (Array.isArray(raw)) {
-    const picked = raw.filter(k => RADIO_SOURCES[k]);
-    return picked.length ? picked : all;   // 一个都没勾就当作全选，避免没歌可播
-  }
-  if (raw === 'mix' || raw == null) return all;
-  return RADIO_SOURCES[raw] ? [raw] : all;
+  return RADIO_SRC_FIXED.slice();
 }
 /* 本次实际用哪个源：从勾选的源里随机挑一个，多选时听感不会卡在同一个平台 */
 function radioSourceList() {
@@ -4468,8 +4527,6 @@ function hkApplyKey(e) {
 function syncSettings() {
   renderHotkeys();
   $('#settingQuality').value = String(library.settings.quality || 80);
-  const picked = radioSourceKeys();
-  $$('#radioSourceGroup input[type=checkbox]').forEach(cb => { cb.checked = picked.indexOf(cb.value) >= 0; });
   const dl = $('#settingDesktopLyric');
   if (dl) dl.textContent = desktopLyricOn ? '关闭' : '开启';
   // 桌面歌词的样式控件
@@ -6290,29 +6347,6 @@ function bind() {
   };
   $('#loginModal').addEventListener('click', e => { if (e.target.id === 'loginModal') closeLogin(); });
   $('#settingQuality').onchange = e => { library.settings.quality = e.target.value === 'exhigh' || e.target.value === 'lossless' || e.target.value === 'higher' ? e.target.value : Number(e.target.value); saveLibrary(); toast('音质设置已保存，下次播放生效'); };
-  (function bindRadioSource() {
-    const boxes = $$('#radioSourceGroup input[type=checkbox]');
-    if (!boxes.length) return;
-    boxes.forEach(cb => {
-      cb.onchange = () => {
-        let picked = boxes.filter(x => x.checked).map(x => x.value);
-        // 至少留一个：一个都不勾时，把刚取消的那个自动勾回来并提示
-        if (!picked.length) {
-          cb.checked = true;
-          toast('至少要保留一个音源');
-          return;
-        }
-        library.settings.radioSource = picked;
-        saveLibrary();
-        const names = picked.map(k => (RADIO_SOURCES[k] || {}).name).filter(Boolean);
-        const sub = $('#radioSrcSub');
-        if (sub) sub.textContent = picked.length === 3
-          ? '三源全选；推荐会在三个平台之间轮流取歌'
-          : ('只用「' + names.join(' / ') + '」取歌');
-        toast('推荐音源：' + names.join(' / '));
-      };
-    });
-  })();
   (function bindDesktopLyric() {
     const btn = $('#settingDesktopLyric');
     if (!btn) return;
@@ -6549,7 +6583,7 @@ async function init() {
   library = Object.assign(library, lib || {});
   /* 换源缓存（song._altBvid 等）只活在内存里，不落盘；每次启动/刷新都是干净的。
    * 如果哪天把换源结果做成了持久化，记得在这里带版本号做校验，别让旧算法留下的错配继续生效。 */
-  library.settings = Object.assign({ theme: 'dark', quality: 80, radioSource: ['qq', 'nc', 'bili'], eqGains: EQ_PRESETS['原声'].slice(), eqEnabled: false }, library.settings || {});
+  library.settings = Object.assign({ theme: 'dark', quality: 80, eqGains: EQ_PRESETS['原声'].slice(), eqEnabled: false }, library.settings || {});
   if (!Array.isArray(library.settings.eqGains)) library.settings.eqGains = EQ_PRESETS['原声'].slice();
   ['favorites', 'history', 'playlists', 'searchHistory'].forEach(k => { if (!Array.isArray(library[k])) library[k] = []; });
   // 老数据兜底：早期版本存的歌单可能没有 id，导致"移出歌单/重命名/删除"全部失效。
