@@ -860,7 +860,7 @@ function songRow(s, i, listName) {
   // 来源小标签：让用户一眼看出这首歌来自哪个平台（B 站源不标，避免满屏都是）
   const src = songSource(s);
   const alt = s._altBvid ? '<span class="src-tag alt" title="原平台放不了，已换到B站">换源</span>' : '';
-  const tagText = src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ' : (src === 'catalog' ? '曲库' : ''));
+  const tagText = src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ' : (src === 'catalog' ? (String(s.id || '').startsWith('idx-') ? '索引' : '曲库') : ''));
   const tagCls = src === 'netease' ? ' src-tag-nc' : (src === 'qq' ? ' src-tag-qq' : (src === 'catalog' ? ' src-tag-cat' : ''));
   const tag = tagText ? '<span class="src-tag' + tagCls + '">' + tagText + '</span>' : '';
   return '<div class="song-row' + (playing ? ' playing' : '') + '" data-id="' + esc(s.id) + '" data-list="' + listName + '" data-i="' + i + '">' +
@@ -953,10 +953,10 @@ function songSource(song) {
   if (o === 'netease' || o === 'nc') return 'netease';
   if (o === 'qq') return 'qq';
   if (o === 'bili' || o === 'bilibili') return 'bili';
-  if (o === 'catalog') return 'catalog';
+  if (o === 'catalog' || o === 'index') return 'catalog';
   // 兜底看 id 前缀（老数据可能没有 source 字段）
   const id = String(song.id || '');
-  if (id.startsWith('cat-')) return 'catalog';
+  if (id.startsWith('cat-') || id.startsWith('idx-')) return 'catalog';
   if (id.startsWith('nc-')) return 'netease';
   if (id.startsWith('qq-')) return 'qq';
   return 'bili';
@@ -5127,7 +5127,7 @@ let mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, q
  * 这样点击/右键/收藏沿用原有委托逻辑（data-list="searchList" + data-i）。 */
 let mixFilter = 'all';
 const SEARCH_SRC_META = {
-  catalog: { name: '本地曲库', short: '曲库' },
+  catalog: { name: '索引曲库', short: '索引' },
   qq: { name: 'QQ 音乐', short: 'QQ 音乐' },
   nc: { name: '网易云', short: '网易云' },
   bili: { name: 'B 站', short: 'B 站' }
@@ -5200,6 +5200,17 @@ document.addEventListener('click', e => {
   renderMixColumns();
 });
 
+/* 索引曲目（/api/index/*）→ 播放器通用的 song 对象。
+ * 索引只有 歌名|歌手|专辑|秒：没有封面与平台音源 id，id 用后端派生的 idx- 前缀；
+ * songSource 按 catalog 处理，点播时按「干净歌名 + 歌手 + 时长」去 B 站换源匹配。 */
+function indexSong(it) {
+  return {
+    id: it.id || ('idx-' + (it.title || '') + '|' + (it.author || '')),
+    title: it.title || '', author: it.author || '', album: it.album || '',
+    pic: '', duration: it.sec ? secStr(it.sec) : '', durationSec: it.sec || 0,
+    source: 'catalog'
+  };
+}
 async function doSearchMix(kw, isFirst, page) {
   const listEl = $('#searchList');
   const plGrid = $('#searchPlGrid');
@@ -5212,21 +5223,22 @@ async function doSearchMix(kw, isFirst, page) {
     srchMore = false; srchBusy = false; srchTotal = 0;
     mixFilter = 'all';
     mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, qq: true, nc: true, bili: true } };
-    $('#searchSub').textContent = '正在同时搜索 曲库 / QQ音乐 / 网易云 / B站…';
-    listEl.innerHTML = '<div class="loading">正在同时搜索 曲库 / QQ音乐 / 网易云 / B站…</div>';
+    $('#searchSub').textContent = '正在同时搜索 索引曲库 / QQ音乐 / 网易云 / B站…';
+    listEl.innerHTML = '<div class="loading">正在同时搜索 索引曲库 / QQ音乐 / 网易云 / B站…</div>';
   } else {
     updateLoadMore('#searchMore', (window._searchResults || []).length, '条');
   }
 
   const [catalog, qq, nc, bili] = await Promise.all([
-    mixState.more.catalog ? fetchSafe(() => api('/api/catalog/search?type=song&keyword=' + kw + '&page=' + pg + '&n=20')) : null,
+    mixState.more.catalog ? fetchSafe(() => api('/api/index/search?keyword=' + kw + '&page=' + pg + '&n=20')) : null,
     mixState.more.qq ? fetchSafe(() => api('/api/qq/search?keyword=' + kw + '&page=' + pg)) : null,
     mixState.more.nc ? fetchSafe(() => api('/api/nc/search?keyword=' + kw + '&page=' + pg)) : null,
     mixState.more.bili ? fetchSafe(() => api('/api/search?keyword=' + kw + '&page=' + pg)) : null
   ]);
 
   const got = {
-    catalog: (catalog && catalog.list) || [],
+    // 本地这一路已换成 31 万首离线索引（歌名/歌手干净、覆盖全）；点播仍走 B 站换源匹配
+    catalog: ((catalog && catalog.list) || []).map(indexSong),
     qq: (qq && (qq.list || qq.songs)) || [],
     nc: (nc && nc.list) || [],
     bili: (bili && bili.list) || []
@@ -5251,7 +5263,7 @@ async function doSearchMix(kw, isFirst, page) {
   }
 
   const total = (window._searchResults || []).length;
-  $('#searchSub').textContent = '搜索「' + (searchKeyword || '') + '」· 共 ' + total + ' 首（本地曲库 '
+  $('#searchSub').textContent = '搜索「' + (searchKeyword || '') + '」· 共 ' + total + ' 首（索引曲库 '
     + mixState.catalog.length + ' / QQ 音乐 ' + mixState.qq.length + ' / 网易云 ' + mixState.nc.length
     + ' / B 站 ' + mixState.bili.length + '）';
   updateLoadMore('#searchMore', total, '条');
@@ -5342,17 +5354,21 @@ async function doSearch(page = 1) {
     $('#searchPager').style.display = 'none';
 
     if (isFirst) {
-      $('#searchSub').textContent = '正在同时搜索本地曲库与云端歌手…';
+      $('#searchSub').textContent = '正在同时搜索索引曲库与云端歌手…';
       arMix = { catalog: [], qq: [], nc: [], more: { catalog: true, qq: true, nc: true }, err: { catalog: '', qq: '', nc: '' }, warn: { qq: '' } };
     }
 
     const [catAr, qqR, ncR] = await Promise.all([
-      isFirst ? fetchSafe(() => api('/api/catalog/search?type=artist&keyword=' + kw + '&n=12')) : null,
+      isFirst ? fetchSafe(() => api('/api/index/artists?keyword=' + kw + '&n=12')) : null,
       arMix.more.qq ? fetchSafe(() => api('/api/qq/search-artist?keyword=' + kw + '&page=' + page)) : null,
       arMix.more.nc ? fetchSafe(() => api('/api/nc/search-artist?keyword=' + kw + '&page=' + page)) : null
     ]);
 
-    const catArList = (catAr && catAr.list) || [];
+    // 索引歌手：从 31 万首里按歌手聚合（id = 歌手名，点进去由 /api/index/artist-songs 取全部曲目）
+    const catArList = ((catAr && catAr.list) || []).map(a => ({
+      id: a.id || a.name, name: a.name || '', cover: a.cover || '',
+      songCount: a.songCount || 0, alias: '', source: 'catalog'
+    }));
     if (catArList.length) arMix.catalog = catArList;
     arMix.more.catalog = false;        // 曲库歌手一次给全，不参与翻页
     const qqList = (qqR && qqR.list) || [];
@@ -5378,7 +5394,7 @@ async function doSearch(page = 1) {
         + (msg ? '<br><span class="sub">' + esc(msg) + '</span>' : '') + '</div>';
       $('#searchSub').textContent = msg || '没有找到相关歌手';
     } else {
-      let sub = '共 ' + searchArResults.length + ' 位歌手 · 曲库 ' + arMix.catalog.length + ' / QQ 音乐 ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
+      let sub = '共 ' + searchArResults.length + ' 位歌手 · 索引曲库 ' + arMix.catalog.length + ' / QQ 音乐 ' + arMix.qq.length + ' / 网易云 ' + arMix.nc.length + '（下滑加载更多）';
       if (arMix.err.qq) sub += ' · QQ 音乐：' + String(arMix.err.qq).replace(/^音源\s*[A-C]\s*/, '');
       if (arMix.warn && arMix.warn.qq) sub += ' · QQ 音乐：' + String(arMix.warn.qq).replace(/^音源\s*[A-C]\s*/, '');
       $('#searchSub').textContent = sub;
@@ -5592,7 +5608,7 @@ function renderSearchArtists() {
   let idx = 0;
   if (arMix.catalog.length) {
     const cards = arMix.catalog.map(a => cardHtml(a, idx++)).join('');
-    cols.push({ key: 'catalog', name: '本地曲库', n: arMix.catalog.length, html: cards });
+    cols.push({ key: 'catalog', name: '索引曲库', n: arMix.catalog.length, html: cards });
   }
   if (arMix.qq.length) {
     const cards = arMix.qq.map(a => cardHtml(a, idx++)).join('');
@@ -5634,7 +5650,7 @@ function renderSearchArtists() {
  * 只把 kind 换掉，让标题栏显示「歌手」。 */
 async function openArtist(src, id, fallback) {
   const f = fallback || {};
-  const srcName = src === 'catalog' ? '本地曲库' : (src === 'qq' ? 'QQ 音乐' : '网易云');
+  const srcName = src === 'catalog' ? '索引曲库' : (src === 'qq' ? 'QQ 音乐' : '网易云');
   pdState = {
     kind: 'artist', id: String(id), name: f.name || '歌手', cover: f.cover || '',
     count: f.songCount || 0, creator: srcName, desc: '', play: null, list: []
@@ -5643,11 +5659,11 @@ async function openArtist(src, id, fallback) {
   renderPdHead();
   $('#pdList').innerHTML = '<div class="loading">正在加载歌手的热门歌曲…</div>';
 
-  const url = (src === 'catalog' ? '/api/catalog/artist-songs?id='
+  const url = (src === 'catalog' ? '/api/index/artist-songs?n=500&name='
     : (src === 'qq' ? '/api/qq/artist-songs?id=' : '/api/nc/artist-songs?id=')) + encodeURIComponent(id);
   const r = await api(url).catch(e => ({ code: -1, message: '加载失败：' + (e.message || ''), list: [] }));
   if (String(pdState.id) !== String(id)) return;   // 期间已切到别的页面
-  pdState.list = r.list || [];
+  pdState.list = (src === 'catalog' ? (r.list || []).map(indexSong) : (r.list || []));
   if (r.name) pdState.name = r.name;
   if (r.cover && !pdState.cover) pdState.cover = r.cover;
   if (r.desc) pdState.desc = r.desc;

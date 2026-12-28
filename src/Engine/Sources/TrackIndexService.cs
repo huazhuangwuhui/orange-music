@@ -41,6 +41,10 @@ namespace OrangeJuiceMusic.Engine.Sources
         private readonly List<Row> _rows = new();
         private readonly HashSet<string> _keys = new(StringComparer.Ordinal);
         private int _builtinCount;
+        // 歌手反查（懒加载）：归一化歌手名 → 曲目列表 / 展示名（首次用到 /api/index/artists 或 artist-songs 时构建）
+        private readonly Dictionary<string, List<Row>> _artistRows = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _artistNames = new(StringComparer.Ordinal);
+        private bool _artistBuilt;
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(9) };
 
         private static readonly JsonSerializerOptions JsonOpts = new()
@@ -103,6 +107,9 @@ namespace OrangeJuiceMusic.Engine.Sources
                         if (AddLocked(r)) _builtinCount++;
                     }
                 }
+                _artistBuilt = false;
+                _artistRows.Clear();
+                _artistNames.Clear();
                 if (File.Exists(_fallbackFile))
                 {
                     // 实时沉淀文件较大时只保留最近 50000 行，避免无限膨胀
@@ -146,6 +153,55 @@ namespace OrangeJuiceMusic.Engine.Sources
             return true;
         }
 
+        /// <summary>曲目稳定 ID：由去重键派生的 idx- 前缀（前端据此走「曲库元数据 → B 站换源播放」路径）</summary>
+        private static string RowId(Row r)
+        {
+            var key = r.NT + "|" + (r.NAParts.Length > 0 ? r.NAParts[0] : r.NA);
+            return "idx-" + CatalogKeys.Hash(key, 12);
+        }
+
+        /// <summary>作者串拆成独立歌手（CatalogKeys.ArtistParts 之外再把 ';' 也拆开）</summary>
+        private static IEnumerable<string> ArtistNames(string author)
+        {
+            if (string.IsNullOrWhiteSpace(author)) yield break;
+            foreach (var p in CatalogKeys.ArtistParts(author))
+            {
+                foreach (var q in p.Split(new[] { ';', '；' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var t = q.Trim();
+                    if (t.Length > 0) yield return t;
+                }
+            }
+        }
+
+        /// <summary>懒构建「歌手 → 曲目」反查表（必须在 _lock 内调用）</summary>
+        private void EnsureArtistIndexLocked()
+        {
+            if (_artistBuilt) return;
+            _artistRows.Clear();
+            _artistNames.Clear();
+            var normCache = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var r in _rows)
+            {
+                foreach (var raw in ArtistNames(r.Author))
+                {
+                    if (!normCache.TryGetValue(raw, out var key))
+                    {
+                        key = Norm(raw);
+                        normCache[raw] = key;
+                    }
+                    if (key.Length == 0) continue;
+                    if (!_artistRows.TryGetValue(key, out var list))
+                    {
+                        _artistRows[key] = list = new List<Row>();
+                        _artistNames[key] = raw;
+                    }
+                    list.Add(r);
+                }
+            }
+            _artistBuilt = true;
+        }
+
         private static string[] Tokens(string keyword)
         {
             if (string.IsNullOrWhiteSpace(keyword)) return Array.Empty<string>();
@@ -187,7 +243,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             return field.Contains(token, StringComparison.Ordinal);
         }
 
-        private List<Row> SearchLocked(string[] tokens, string scope, string mode, int limit)
+        private List<Row> SearchLocked(string[] tokens, string scope, string mode, int limit, int skip = 0)
         {
             if (tokens.Length == 0) return new List<Row>();
             var scored = new List<(int Score, Row Row)>();
@@ -197,13 +253,14 @@ namespace OrangeJuiceMusic.Engine.Sources
                 if (s >= 0) scored.Add((s, r));
             }
             // 只排前若干高分，避免 31 万行全量排序的开销
-            return scored.OrderByDescending(x => x.Score).Take(limit).Select(x => x.Row).ToList();
+            return scored.OrderByDescending(x => x.Score).Skip(Math.Max(0, skip)).Take(limit).Select(x => x.Row).ToList();
         }
 
         private static JsonObject RowJson(Row r)
         {
             return new JsonObject
             {
+                ["id"] = RowId(r),
                 ["title"] = r.Title,
                 ["author"] = r.Author,
                 ["album"] = r.Album,
@@ -315,8 +372,11 @@ namespace OrangeJuiceMusic.Engine.Sources
                 var mode = req.Q("mode", "contains");
                 int limit = Math.Clamp(req.QInt("n", 60), 1, 300);
                 var tokens = Tokens(kw);
+                // page 仅对 /search 生效（搜索页触底加载）；/fallback 始终从头取
+                int page = Math.Clamp(req.QInt("page", 1), 1, 500);
+                int skip = sub == "search" ? (page - 1) * limit : 0;
                 List<Row> local;
-                lock (_lock) local = SearchLocked(tokens, scope, mode, sub == "fallback" ? Math.Max(limit * 3, 300) : limit);
+                lock (_lock) local = SearchLocked(tokens, scope, mode, sub == "fallback" ? Math.Max(limit * 3, 300) : limit, skip);
 
                 if (sub == "search" || (sub == "fallback" && tokens.Length > 0 && req.Q("live", "1") != "0"))
                 {
@@ -384,6 +444,88 @@ namespace OrangeJuiceMusic.Engine.Sources
                         ["total"] = local.Count,
                         ["localCount"] = local.Count,
                         ["list"] = arr
+                    }.ToJsonString(JsonOpts));
+                }
+                return true;
+            }
+            if (sub == "artists")
+            {
+                var kw = req.Q("keyword", "").Trim();
+                int n = Math.Clamp(req.QInt("n", 12), 1, 60);
+                var arr = new JsonArray();
+                int total;
+                lock (_lock)
+                {
+                    EnsureArtistIndexLocked();
+                    var k = Norm(kw);
+                    var hits = new List<(int Rank, int Count, string Name)>();
+                    foreach (var kv in _artistRows)
+                    {
+                        if (k.Length > 0 && !kv.Key.Contains(k, StringComparison.Ordinal)) continue;
+                        int rank = kv.Key == k ? 0 : (kv.Key.StartsWith(k, StringComparison.Ordinal) ? 1 : 2);
+                        hits.Add((rank, kv.Value.Count, _artistNames[kv.Key]));
+                    }
+                    total = hits.Count;
+                    foreach (var h in hits.OrderBy(x => x.Rank).ThenByDescending(x => x.Count)
+                                 .ThenBy(x => x.Name, StringComparer.Ordinal).Take(n))
+                    {
+                        arr.Add(new JsonObject
+                        {
+                            ["id"] = h.Name,
+                            ["name"] = h.Name,
+                            ["cover"] = "",
+                            ["songCount"] = h.Count,
+                            ["source"] = "index"
+                        });
+                    }
+                }
+                res.SetJson(new JsonObject
+                {
+                    ["ok"] = true,
+                    ["keyword"] = kw,
+                    ["total"] = total,
+                    ["list"] = arr
+                }.ToJsonString(JsonOpts));
+                return true;
+            }
+            if (sub == "artist-songs")
+            {
+                var name = req.Q("name", "").Trim();
+                int n = Math.Clamp(req.QInt("n", 300), 1, 1000);
+                int offset = Math.Max(0, req.QInt("offset", 0));
+                var arr = new JsonArray();
+                bool found = false;
+                string disp = name;
+                int total = 0;
+                lock (_lock)
+                {
+                    EnsureArtistIndexLocked();
+                    var k = Norm(name);
+                    if (k.Length > 0 && _artistRows.TryGetValue(k, out var rows))
+                    {
+                        found = true;
+                        disp = _artistNames[k];
+                        total = rows.Count;
+                        foreach (var r in rows.Skip(offset).Take(n)) arr.Add(RowJson(r));
+                    }
+                }
+                if (!found)
+                {
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = false, ["code"] = -1,
+                        ["message"] = "索引里没有找到这位歌手",
+                        ["name"] = name, ["list"] = arr
+                    }.ToJsonString(JsonOpts));
+                }
+                else
+                {
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = true, ["code"] = 0,
+                        ["id"] = name, ["name"] = disp,
+                        ["total"] = total, ["offset"] = offset,
+                        ["list"] = arr, ["source"] = "index"
                     }.ToJsonString(JsonOpts));
                 }
                 return true;

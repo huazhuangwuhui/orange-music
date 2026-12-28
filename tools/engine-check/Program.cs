@@ -785,6 +785,25 @@ namespace OrangeJuiceMusic.Engine
                     && node?["localCount"]?.GetValue<int>() + node?["added"]?.GetValue<int>() > 0;
             });
 
+            await Check("索引：曲目带 id 可翻页、歌手可聚合出全量曲目", async () =>
+            {
+                var p1 = await GetJson(http, baseUrl + "api/index/search?keyword=" + Uri.EscapeDataString("晴天") + "&n=5&page=1");
+                var p2 = await GetJson(http, baseUrl + "api/index/search?keyword=" + Uri.EscapeDataString("晴天") + "&n=5&page=2");
+                var a1 = (p1?["list"] as JsonArray)?[0];
+                var a2 = (p2?["list"] as JsonArray)?[0];
+                var arts = await GetJson(http, baseUrl + "api/index/artists?keyword=" + Uri.EscapeDataString("周杰伦") + "&n=5");
+                var first = (arts?["list"] as JsonArray)?[0];
+                var name = first?["name"]?.ToString() ?? "";
+                var songs = await GetJson(http, baseUrl + "api/index/artist-songs?name=" + Uri.EscapeDataString(name) + "&n=10");
+                var n = (songs?["list"] as JsonArray)?.Count ?? 0;
+                Console.WriteLine("    第1页=" + a1?["title"] + " 第2页=" + a2?["title"]
+                    + " 歌手=" + name + "(" + first?["songCount"] + " 首) 取回=" + n);
+                return p1?["ok"]?.GetValue<bool>() == true
+                    && (a1?["id"]?.ToString() ?? "").StartsWith("idx-")
+                    && a1?["id"]?.ToString() != a2?["id"]?.ToString()
+                    && name.Length > 0 && n > 0 && songs?["total"]?.GetValue<int>() >= n;
+            });
+
             Console.WriteLine();
             Console.WriteLine($"通过 {_pass} / {_pass + _fail}");
             return _fail == 0 ? 0 : 1;
