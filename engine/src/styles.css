@@ -1966,3 +1966,8 @@ input[type=range]::-webkit-slider-thumb{width:13px;height:13px}
 .ctx-empty{padding:8px 10px;color:var(--sub);font-size:12px}
 .ctx-back{color:var(--sub);font-size:11px;padding:6px 10px;cursor:pointer}
 .ctx-back:hover{color:var(--accent)}
+
+/* ===== 作者名可点击（跳歌手页）：悬停高亮 + 下划线，提示可点 ===== */
+.ar-link{cursor:pointer;border-radius:3px;transition:color .12s ease}
+.ar-link:hover{color:var(--green);text-decoration:underline;text-underline-offset:2px}
+.p-artist .ar-link:hover,.lyric-artist .ar-link:hover,.dr-artist .ar-link:hover{color:var(--green)}

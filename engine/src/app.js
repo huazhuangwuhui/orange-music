@@ -868,7 +868,7 @@ function songRow(s, i, listName) {
     '<div class="idx">' + (playing ? ico('music') : String(i + 1).padStart(2, '0')) + '</div>' +
     '<div class="thumb"><img' + icAttr + ' src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"></div>' +
     '<div class="name"><span class="txt">' + esc(s.title) + '</span>' + tag + alt + '</div>' +
-    '<div class="artist">' + esc(s.author) + '</div>' +
+    '<div class="artist">' + artistLinks(s.author) + '</div>' +
     '<div class="playnum">' + (s.play && s.play > 1000 ? fmtNum(s.play) + ' 次播放' : '') + '</div>' +
     '<div class="dur">' + esc(s.duration || '') + '</div>' +
     '<div class="row-like' + (liked ? ' liked' : '') + '" data-like="' + esc(s.id) + '">' + ico('heart', liked ? 'fill' : '') + '</div>' +
@@ -890,7 +890,7 @@ function renderSongCards(el, list) {
   el.innerHTML = list.slice(0, 12).map((s, i) =>
     '<div class="song-card" data-id="' + esc(s.id) + '" data-list="' + el.id + '" data-i="' + i + '">' +
     '<div class="song-cover"><img' + ((!s.pic && String(s.id || '').startsWith('idx-')) ? ' data-ic="' + esc(s.id) + '"' : '') + ' src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"><span class="rank-badge">' + (i + 1) + '</span><span class="play-overlay">▶</span></div>' +
-    '<div class="t">' + esc(s.title) + '</div><div class="a">' + esc(s.author) + '</div></div>').join('');
+    '<div class="t">' + esc(s.title) + '</div><div class="a">' + artistLinks(s.author) + '</div></div>').join('');
   hydrateIndexCovers(el);
 }
 
@@ -1421,6 +1421,7 @@ async function playSong(song, list, index) {
   const cmBadge = $('#cmCount');
   if (cmBadge) { cmBadge.textContent = ''; cmBadge.title = ''; }   // 切歌先清掉上一首的评论数，等新歌查完再填
   updatePlayerUI();
+  if (!song.pic) ensureIndexCover(song.id);   // 索引歌缺封面：补取后回填到 current 并刷新播放页/播放条封面
   addHistory(song);
   beginTrack(song);
   // 应用这首歌的响度增益（没测过就先按 1 播，后台采样后自动修正）
@@ -1539,10 +1540,10 @@ function updatePlayerUI() {
   const s = current;
   if (!s) { const b = $('#cmCount'); if (b) b.textContent = ''; }
   $('#pTitle').textContent = s ? s.title : '还没有播放的歌曲';
-  $('#pArtist').textContent = s ? s.author : '从 B 站发现好音乐';
+  $('#pArtist').innerHTML = s ? artistLinks(s.author) : '从 B 站发现好音乐';
   $('#pCover').style.backgroundImage = s && s.pic ? 'url("' + pic(s.pic) + '")' : '';
   $('#lyricTitle').textContent = s ? s.title : '—';
-  $('#lyricArtist').textContent = s ? s.author : '—';
+  $('#lyricArtist').innerHTML = s ? artistLinks(s.author) : '—';
   // 待播态：播放键显示为可点的"播放"，并给个提示（别让用户以为是暂停/卡住）
   try {
     const bp = $('#btnPlay');
@@ -2822,7 +2823,7 @@ function renderDrawer() {
   $('#drawerList').innerHTML = queue.length ? queue.map((s, i) =>
     '<div class="drawer-row' + (i === qIndex ? ' active' : '') + '" data-i="' + i + '">' +
     '<img src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"><div class="dr-name">' + esc(s.title) + '</div>' +
-    '<div class="dr-artist">' + esc(s.author) + '</div><span class="dr-del" data-del="' + i + '">×</span></div>').join('') : '<div class="empty">队列是空的</div>';
+    '<div class="dr-artist">' + artistLinks(s.author) + '</div><span class="dr-del" data-del="' + i + '">×</span></div>').join('') : '<div class="empty">队列是空的</div>';
 }
 /* ---------- 我的歌单：管理 / 批量管理 / 右键删除 ---------- */
 let plManage = false;
@@ -5153,7 +5154,7 @@ function searchRowHtml(s, gi, playingId) {
     + '<div class="idx">' + (playing ? ico('music') : String(gi + 1).padStart(2, '0')) + '</div>'
     + '<div class="thumb"><img' + icAttr + ' src="' + esc(pic(s.pic)) + '" alt="" onerror="this.style.opacity=0"></div>'
     + '<div class="name"><span class="txt">' + esc(s.title || '') + '</span>'
-    + '<span class="sub-artist">' + esc(s.author || '') + '</span></div>'
+    + '<span class="sub-artist">' + artistLinks(s.author || '') + '</span></div>'
     + '<div class="sr-album">' + (album ? esc(album) : '<span class="cell-empty">—</span>') + '</div>'
     + '<div class="sr-src ' + srcKey + '">' + esc(meta.short) + '</div>'
     + '<div class="dur">' + esc(s.duration || '') + '</div>'
@@ -5216,14 +5217,46 @@ document.addEventListener('click', e => {
  * （引擎按「歌名+歌手」匹配并缓存到 index-covers.txt）；同一会话内缺封面不再重复请求。 */
 const idxCoverCache = new Map();     // idx-id -> 封面 URL（'' = 无）
 const idxCoverPending = new Set();
+/* 索引封面拿到后要回写到「歌对象」本身：列表渲染时 song.pic 是空串，
+ * 只在 DOM 上换 <img> 不够——点进播放页/底部播放条读的是 current.pic，会一直空白。 */
+function setSongPic(id, url) {
+  if (!id || !url) return;
+  const fix = arr => { if (Array.isArray(arr)) arr.forEach(s => { if (s && s.id === id && !s.pic) s.pic = url; }); };
+  fix(window._searchResults);
+  if (typeof mixState !== 'undefined' && mixState) fix(mixState.catalog);
+  if (typeof pdState !== 'undefined' && pdState) fix(pdState.list);
+  if (typeof library !== 'undefined' && library) {
+    fix(library.favorites); fix(library.history);
+    (library.playlists || []).forEach(p => fix(p.songs));
+  }
+  if (typeof queue !== 'undefined') fix(queue);
+  if (typeof current !== 'undefined' && current && current.id === id && current.pic !== url) {
+    current.pic = url;
+    try { updatePlayerUI(); } catch (e) {}
+  }
+}
 function applyIdxCover(id, url) {
   if (!url) return;
+  setSongPic(id, url);
   document.querySelectorAll('img[data-ic="' + id + '"]').forEach(img => {
     img.dataset.icDone = '1';
     img.onerror = null;
     img.src = pic(url);
     img.style.opacity = '1';
   });
+}
+/* 播放一首还没封面缓存的索引歌时（例如从收藏/历史直接点开），单独取一次封面 */
+function ensureIndexCover(id) {
+  if (!id || !String(id).startsWith('idx-')) return;
+  if (idxCoverCache.has(id)) { const u = idxCoverCache.get(id); if (u) setSongPic(id, u); return; }
+  if (idxCoverPending.has(id)) return;
+  idxCoverPending.add(id);
+  api('/api/index/covers?ids=' + encodeURIComponent(id)).then(r => {
+    idxCoverPending.delete(id);
+    const u = (r && r.covers && r.covers[id]) || '';
+    idxCoverCache.set(id, u);
+    if (u) applyIdxCover(id, u);
+  }).catch(() => idxCoverPending.delete(id));
 }
 function hydrateIndexCovers(root) {
   if (!root || !root.querySelectorAll) return;
@@ -5721,6 +5754,31 @@ function renderSearchArtists() {
   });
 }
 
+/* ---------- 作者字样 → 可点击跳歌手页 ---------- *
+ * 所有列表/播放条/歌词页里的歌手名都渲染成 [data-ar] 可点文本（多位歌手用「/」分隔时每位都能点），
+ * 点击由全局事件委托 → openArtistByName，统一跳到索引歌手页（索引里没有的由页内按需补全）。 */
+function splitArtistNames(author) {
+  return String(author || '').split(/\s*\/\s*|\s*&\s*|[、,，;；]|\s+feat\.?\s+|\s+ft\.?\s+/i)
+    .map(x => x.trim()).filter(Boolean);
+}
+function artistLinks(author) {
+  const raw = String(author || '').trim();
+  if (!raw) return '';
+  const names = splitArtistNames(raw);
+  if (names.length <= 1) {
+    return '<span class="ar-link" data-ar="' + esc(raw) + '" role="button" tabindex="0" title="查看歌手 ' + esc(raw) + '">' + esc(raw) + '</span>';
+  }
+  return names.map(n =>
+    '<span class="ar-link" data-ar="' + esc(n) + '" role="button" tabindex="0" title="查看歌手 ' + esc(n) + '">' + esc(n) + '</span>'
+  ).join(' / ');
+}
+function openArtistByName(name) {
+  name = String(name || '').trim();
+  if (!name) return;
+  try { closeCtx(); } catch (e) {}
+  openArtist('catalog', name, { name: name });
+}
+
 /* 歌手页：复用歌单详情那套页面（封面 + 标题 + 歌曲列表 + 播放全部）。
  * 只把 kind 换掉，让标题栏显示「歌手」。 */
 async function openArtist(src, id, fallback) {
@@ -5745,9 +5803,9 @@ async function openArtist(src, id, fallback) {
   if (pdState.list.length) pdState.count = pdState.list.length;
   renderPdHead();
   renderSimple($('#pdList'), pdState.list, r.message || '这个歌手暂时没有可播放的歌曲');
-  // 索引里只有零星几首的歌手（长尾/只有一首上榜歌）：按需从公开音源补全名下全部专辑曲目，
-  // 补完自动刷新列表；结果后端缓存 30 天，二次打开直接带全量列表回来。
-  if (src === 'catalog' && r && r.ok !== false && (r.total || 0) < 80) fillIndexArtist(id);
+  // 索引里只有零星几首（或索引里还没有——例如从别的来源点作者名进来）：
+  // 按需从公开音源补全名下全部专辑曲目，补完自动刷新列表；结果后端缓存 30 天。
+  if (src === 'catalog' && (r.total || 0) < 80) fillIndexArtist(id);
 }
 
 /* 索引歌手页按需补全：把该歌手在公开音源里的全部曲目并进索引（后端 /api/index/artist-fill） */
@@ -5756,7 +5814,9 @@ async function fillIndexArtist(name) {
   const mySeq = ++fillSeq;
   const before = (pdState.list || []).length;
   const alive = () => mySeq === fillSeq && pdState.kind === 'artist' && String(pdState.id) === String(name);
-  pdState.desc = '索引里只有 ' + before + ' 首，正在从公开音源补全该歌手全部歌曲…';
+  pdState.desc = before > 0
+    ? '索引里只有 ' + before + ' 首，正在从公开音源补全该歌手全部歌曲…'
+    : '正在从公开音源加载该歌手的全部歌曲…';
   renderPdHead();
   const r = await api('/api/index/artist-fill?name=' + encodeURIComponent(name)).catch(() => null);
   if (!alive()) return;
@@ -6186,18 +6246,16 @@ function bind() {
   $('#settingTheme').onclick = $('#btnTheme').onclick;
   bindHotkeys();   // 全局快捷键录制 / 开关 / 恢复默认
 
-  // 输入即联想（不再自动搜索，回车或点条目才搜索，与QQ 音乐一致）
+  // 输入只做联想（不自动搜索、不刷新结果）：回车或点条目才真正搜索，避免打字阶段把搜索页刷得跳来跳去
   $('#searchInput').addEventListener('input', e => {
     searchKeyword = e.target.value.trim();
     // 打字阶段**不跳转页面**：只弹联想。真正切到搜索页由回车（runSearch）触发，
     // 这样在歌词页/MV 页边看边打字时不会突然被弹走，体验更稳。
     clearTimeout(sgTimer);
     sgTimer = setTimeout(openSuggest, 200);
-    // 已经在搜索页、且之前搜过：边打字边刷新结果（防抖 450ms）
+    // 打字阶段不发任何搜索请求：之前搜过的结果先留在页面上，按回车才刷新
     clearTimeout(sgLiveTimer);
-    if (view === 'search' && lastSearchedKw && searchKeyword) {
-      sgLiveTimer = setTimeout(() => { if (searchKeyword) runSearch(searchKeyword, false); }, 450);
-    }
+    sgLiveTimer = null;
   });
   $('#searchInput').addEventListener('focus', () => {
     // 聚焦只负责把搜索框自己的联想弹出来，不切页面（切页面交给回车）
@@ -6343,6 +6401,9 @@ function bind() {
   });
 
   document.addEventListener('click', e => {
+    // 作者名点击 → 歌手页（优先级最高：不能落到整行点播/收藏上）
+    const arEl = e.target.closest ? e.target.closest('[data-ar]') : null;
+    if (arEl) { e.preventDefault(); e.stopPropagation(); openArtistByName(arEl.dataset.ar); return; }
     const like = e.target.closest('[data-like]');
     if (like) { e.stopPropagation(); const id = like.dataset.like; const s = (getList(like.closest('.song-row') ? like.closest('.song-row').dataset.list : '') || []).find(x => x.id === id) || current; toggleLike(s); return; }
     const card = e.target.closest('.song-card');
@@ -6505,6 +6566,8 @@ function bind() {
   $('#drawerList').addEventListener('click', e => {
     const del = e.target.closest('[data-del]');
     if (del) { e.stopPropagation(); queue.splice(Number(del.dataset.del), 1); if (qIndex >= queue.length) qIndex = queue.length - 1; renderDrawer(); return; }
+    const arEl = e.target.closest('[data-ar]');
+    if (arEl) { e.preventDefault(); e.stopPropagation(); openArtistByName(arEl.dataset.ar); return; }
     const row = e.target.closest('.drawer-row');
     if (row) withGesture(() => playSong(queue[Number(row.dataset.i)], queue, Number(row.dataset.i)));
   });
@@ -6829,10 +6892,10 @@ function renderPresetBar() {
   const s = presetSong;
   if (!s) return;
   $('#pTitle').textContent = s.title || '-';
-  $('#pArtist').textContent = s.author || '-';
+  $('#pArtist').innerHTML = s.author ? artistLinks(s.author) : '-';
   $('#pCover').style.backgroundImage = s.pic ? 'url("' + pic(s.pic) + '")' : '';
   const ld = $('#lyricTitle'); if (ld) ld.textContent = s.title || '-';
-  const la = $('#lyricArtist'); if (la) la.textContent = s.author || '-';
+  const la = $('#lyricArtist'); if (la) la.innerHTML = s.author ? artistLinks(s.author) : '-';
   // 启动时播放条上只是「预设」，并没有真正在播：播放键必须是「播放」而不是「暂停」，
   // 并且给出可点提示（否则一打开就看见暂停图标，点一下反而变成"暂停"，像没反应）
   try {
