@@ -90,6 +90,25 @@ let pendingPlay = null;
 let userWantsPlay = true;
 /* 正在解析音源（playSong 的 await 期间）：播放键先保持"播放"图标，别在还没出声时显示成"暂停中" */
 let resolvingPlay = false;
+/* ---- 「用户意图」总闸：没收到用户的暂停指令，就不许安静下来 ----
+ * 只有用户亲手点暂停、按全局快捷键暂停、或在 MV 里点暂停，才会置 wantOn=false；
+ * 其余一切（音源解析失败、播放中断、被浏览器/系统拦掉、卡住）都只算"故障"，不算暂停，
+ * 由下面 ensurePlaying() 想办法继续放。 */
+let wantOn = false;          // true=用户要它在放；false=用户没要求（还没点过歌，或主动暂停）
+let wasPlaying = false;      // 上一拍是否在放（用来判断"从在放掉到暂停"是故障还是用户暂停）
+let audioFailSongId = '';    // 当前 audio.src 对应的歌（出错时据此重解析当前歌，绝不回到上一首）
+let stallTimer = 0;          // 卡顿看门狗
+let recoveryBusy = false;    // 正在自动恢复，防止重入
+let recoveryFailSongId = ''; // 哪首歌已经自动恢复失败过（避免同一首无限重试）
+let recoveryCount = 0;       // 连续自动恢复次数
+let recoveryResetTimer = 0;
+let lastRecoverAt = 0;
+let lastRecoverNote = 0;
+const STALL_MS = 15000;      // 在放但 15 秒不动 = 卡住了
+const RECOVER_MIN_GAP = 2500;
+
+/* 用户的暂停指令：唯一能让 wantOn 变 false 的地方 */
+function userPause() { wantOn = false; if (resolvingPlay) resolvingPlay = false; }
 /* 标记「这次切歌来自 MV 页的上一首/下一首，需要跟着跳到新歌的 MV」。
  * 必须声明在 playSong 之前读取它，否则会 TDZ 报错。
  * 单独用变量而不是直接看 view==='mv'，是为了让歌单点歌不触发自动进 MV。 */
@@ -1094,6 +1113,7 @@ function withGesture(fn) {
   armedGesture = true;
   armedAt = Date.now();
   userWantsPlay = true;      // 只要是用户点出来的操作，切歌后就要出声
+  wantOn = true;             // 用户任何一次点击都算"要求出声"（暂停键除外，它在 togglePlay 里显式 userPause）
   let r;
   try { r = fn(); }
   finally {
@@ -1105,6 +1125,107 @@ function withGesture(fn) {
   return r;
 }
 function gestureFresh() { return armedGesture && (Date.now() - armedAt < 15000); }
+/* 重新武装手势窗口（不包调用，只标记）：用户在待播态亲手点击时用，让这一次点击算"用户手势" */
+function armGestureNow() { armedGesture = true; armedAt = Date.now(); userWantsPlay = true; }
+
+/* ================= 「没暂停就继续放」恢复引擎 =================
+ * 统一处理所有"音乐莫名其妙安静了"的情况：解析失败/超时、播放出错、播放被浏览器或系统拦住、
+ * 缓冲卡死、窗口切回来没声音、系统媒体键被忽略……只要用户没下过暂停指令（wantOn=true），
+ * 就自动重试/重解析/切源，直到真的出声；同一首连续失败超过次数就换下一首，绝不静默停摆。 */
+function noteRecover(text) {
+  const now = Date.now();
+  if (now - lastRecoverNote < 4000) return;   // 同一条提示 4 秒内不刷屏
+  lastRecoverNote = now;
+  toast(text);
+}
+function bumpRecovery() {
+  recoveryCount++;
+  clearTimeout(recoveryResetTimer);
+  recoveryResetTimer = setTimeout(() => { recoveryCount = 0; }, 30000);
+}
+function clearStallWatch() { clearTimeout(stallTimer); stallTimer = 0; }
+/* 在放时挂上卡顿看门狗：到点还没往前走（或已暂停）就重新拉起 */
+function armStallWatch() {
+  clearStallWatch();
+  const t0 = Date.now(), p0 = audio.currentTime || 0, id = current && current.id;
+  stallTimer = setTimeout(() => {
+    stallTimer = 0;
+    if (!wantOn || !audio.src || audio.ended || mvActive() || resolvingPlay) return;
+    if (!current || current.id !== id) return;
+    if (!audio.paused && (Date.now() - t0 < STALL_MS) && (audio.currentTime !== p0 || audio.readyState >= 3)) {
+      armStallWatch();   // 还在动：续挂
+      return;
+    }
+    // 卡住了（没动 / 被暂停 / 出错）→ 走统一恢复，能续播就原地续播，不行就重解析
+    ensurePlaying('stall');
+  }, STALL_MS);
+}
+/* 统一恢复入口：用户意图=要放，但媒体没在放（或出错）→ 想办法让它放起来。
+ * reason: play-reject / play-error / resolve-fail / timeout / source-error / kick / stall / manual / visibility */
+function ensurePlaying(reason) {
+  if (!wantOn) return false;
+  if (resolvingPlay) return true;            // 已经在解析，解析完会自动起播
+  if (mvActive() || mvBusy()) return true;   // MV 接管中，不抢
+  if (audio.paused === false && !audio.ended) return true;  // 已经在响
+  if (Date.now() - lastRecoverAt < RECOVER_MIN_GAP) return true;  // 防抖：同一瞬间多个事件只处理一次
+  if (recoveryBusy) return true;
+  if (recoveryCount > 8) {                   // 连续恢复太多次：先别死循环
+    return false;
+  }
+  // 同一首歌自动恢复已失败两次 → 不再死磕它，换下一首（列表循环/随机交给 next 处理）
+  if (recoveryFailSongId && current && current.id === recoveryFailSongId && recoveryCount >= 2) {
+    if (queue.length > 1) {
+      recoveryFailSongId = ''; recoveryCount = 0; recoveryBusy = true; lastRecoverAt = Date.now();
+      noteRecover('这首试了几次都没声，先换下一首');
+      setTimeout(() => { recoveryBusy = false; if (wantOn) next(false); }, 1200);
+      return true;
+    }
+    return false;
+  }
+  const s = current || (idlePreset() && idlePreset().song) || null;
+  if (!s || !s.id) return false;
+  clearStallWatch();
+  if (!audio.src || reason === 'resolve-fail' || reason === 'timeout' || reason === 'source-error') {
+    // 没音源 / 源已失效 / 解析失败 / 卡死 → 重新解析这首歌（重走换源匹配，有弱分兜底）
+    recoveryBusy = true; lastRecoverAt = Date.now(); bumpRecovery();
+    if (reason === 'resolve-fail') noteRecover('没拿到音源，正在重试：' + String(s.title || '').slice(0, 18));
+    else noteRecover('播放中断，正在重新加载：' + String(s.title || '').slice(0, 18));
+    const pool = queue.length ? queue.slice() : [s];
+    let i = pool.findIndex(x => x && x.id === s.id);
+    if (i < 0) { pool.unshift(s); i = 0; }
+    try { playSong(s, pool, i).finally(() => { recoveryBusy = false; lastRecoverAt = 0; }); }
+    catch (e) { recoveryBusy = false; lastRecoverAt = 0; }
+    return true;
+  }
+  // 有音源、只是没在放 → 直接续播；被浏览器拦了（非用户手势）就转待播由用户手势续上
+  recoveryBusy = true; lastRecoverAt = Date.now();
+  const p = audio.play();
+  if (p && p.then) {
+    return p.then(() => { recoveryBusy = false; lastRecoverAt = 0; recoveryFailSongId = ''; wasPlaying = true; clearTimeout(stallTimer); armStallWatch(); return true; })
+      .catch(err => {
+        recoveryBusy = false; lastRecoverAt = 0;
+        if (err && err.name === 'AbortError') return true;
+        // 被拦：换源（重解析）一次，源本身没问题但播放被策略挡住
+        bumpRecovery();
+        noteRecover('被系统拦了一下，正在重新加载：' + String((current && current.title) || '').slice(0, 18));
+        const s2 = current || s, pool2 = queue.length ? queue.slice() : [s2];
+        let i2 = pool2.findIndex(x => x && x.id === s2.id); if (i2 < 0) { pool2.unshift(s2); i2 = 0; }
+        try { playSong(s2, pool2, i2); } catch (e) {}
+        return false;
+      });
+  }
+  recoveryBusy = false;
+  return true;
+}
+
+/* 播放失败提示的节流：同一首每 8 秒最多弹一次 */
+let lastRecoverNoteAt = 0;
+function notePlayProblem(text) {
+  const now = Date.now();
+  if (now - lastRecoverNoteAt < 8000) return;
+  lastRecoverNoteAt = now;
+  toast(text);
+}
 
 /* 解析看门狗：任何一次解析 fail/挂起（接口超时、异常被吞、await 永不返回），
  * resolvingPlay 卡在 true 就会让「点播放键」全被当成"取消解析"而毫无反应。
@@ -1119,7 +1240,9 @@ function armResolveWatch(song) {
     if (!resolvingPlay) return;
     if (current && id && current.id !== id) return;   // 已经换歌了，不打扰新歌
     armPendingPlay(current || { id: id || '' }, true);
-    toast('音源解析超时，点播放键重试');
+    // 用户没要求暂停过：解析超时只是故障，不只是提示点重试，直接自动再来一次
+    if (wantOn) { recoveryFailSongId = ''; ensurePlaying('timeout'); }
+    else toast('音源解析超时，点播放键重试');
   }, RESOLVE_STUCK_MS);
 }
 function clearResolveWatch() { clearTimeout(resolveWatch); resolveWatch = 0; }
@@ -1129,8 +1252,10 @@ function clearResolveWatch() { clearTimeout(resolveWatch); resolveWatch = 0; }
 function armPendingPlay(song, silent) {
   audio.pause();
   clearResolveWatch();
+  clearStallWatch();
   wantPlay = false;
   resolvingPlay = false;
+  // 待播不是用户暂停：wantOn 保持原样，下次用户手势/系统媒体键来了立刻起播
   pendingPlay = { id: song.id };
   if (typeof updatePlayerUI === 'function') updatePlayerUI();
   if (!silent) toast('已准备好：' + String(song.title || '').slice(0, 20) + '，点播放开始');
@@ -1145,7 +1270,9 @@ function startPlay(song) {
   if (!p || !p.then) { pendingPlay = null; return; }
   return p.then(() => {
     if (pendingPlay && (!wantId || pendingPlay.id === wantId)) pendingPlay = null;
+    recoveryFailSongId = '';   // 起播成功，清掉"连续失败"标记
     const bp = $('#btnPlay'); if (bp) bp.title = '';
+    armStallWatch();           // 挂卡顿看门狗：在放但卡死了也会自动重拉
     return true;
   }).catch(err => {
     // AbortError：播放过程中又被换掉 src，属正常打断，不要误报成"被浏览器拦了"
@@ -1157,9 +1284,18 @@ function startPlay(song) {
     if (p2 && p2.then) {
       return p2.then(() => {
         if (pendingPlay && (!wantId || pendingPlay.id === wantId)) pendingPlay = null;
+        recoveryFailSongId = '';
         const bp = $('#btnPlay'); if (bp) bp.title = '';
+        armStallWatch();
         return true;
-      }).catch(() => { armPendingPlay(song, true); return false; });
+      }).catch(err2 => {
+        armPendingPlay(song, true);
+        // 用户没要求暂停：这只是被系统/浏览器拦了，等窗口切回或系统媒体键到来时 ensurePlaying 会再试
+        if (wantOn && err2 && err2.name !== 'NotAllowedError') {
+          setTimeout(() => { if (wantOn) ensurePlaying('play-reject'); }, 800);
+        }
+        return false;
+      });
     }
     armPendingPlay(song, true);
     return false;
@@ -1200,9 +1336,12 @@ async function playSong(song, list, index) {
    * 否则解析失败时 audio.src 还指着上一首，用户再点播放键会"回到上一首"。 */
   try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
   pendingPlay = null;   // 换歌了，旧歌的待播标记作废
+  clearStallWatch();    // 换歌了，旧歌的卡顿看门狗作废
   resolvingPlay = true; // 解析期间播放键先保持"播放"，解析完再切成"播放中"或"待播"
   armResolveWatch(song);    // 解析看门狗：超时强制收尾，避免永久"解析中"
   wantPlay = userWantsPlay;   // 用户主动切歌 -> 要出声；自动下一首 -> 只准备，不出声
+  if (userWantsPlay) wantOn = true;   // 用户要出声 = 用户意图"在放"，之后的任何故障都自动恢复
+  audioFailSongId = song.id;
   current = song;
   const cmBadge = $('#cmCount');
   if (cmBadge) { cmBadge.textContent = ''; cmBadge.title = ''; }   // 切歌先清掉上一首的评论数，等新歌查完再填
@@ -1230,7 +1369,13 @@ async function playSong(song, list, index) {
       // 彻底没有音源：当前歌停在没声音，audio.src 已清空，绝不回退去放上一首
       pendingPlay = null;
       updatePlayerUI();
-      toast('这首歌没找到可用音源：' + String(song.title || '').slice(0, 20));
+      const failId = song.id;
+      notePlayProblem('这首歌没找到可用音源：' + String(song.title || '').slice(0, 20));
+      // 用户没要求暂停：自动重搜（每次重新走换源匹配）；同一首连续失败到上限就换下一首
+      if (wantOn && current && current.id === failId) {
+        bumpRecovery(); recoveryFailSongId = failId;
+        if (recoveryCount > 3) { recoveryCount = 0; setTimeout(() => { if (wantOn && !mvActive()) { noteRecover('这首一直找不到可用音源，换下一首'); next(false); } }, 1500); }
+      }
     }
     return;
   }
@@ -1248,6 +1393,11 @@ async function playSong(song, list, index) {
       toast('无法获取视频信息：' + ((info && info.message) || '未知错误'));
       loadLyrics(song.id, 0, song.title, song.author, isNC, song.durationMs, isQQ);
       renderDrawer(); renderCurrentViews();
+      // 用户没要求暂停：过几秒自动再解析一次（取不到 cid 多半是接口抖动/视频限制）
+      if (wantOn && current && current.id === song.id) {
+        if (recoveryCount >= 3) { recoveryCount = 0; setTimeout(() => { if (wantOn && !mvActive()) next(false); }, 1500); }
+        else setTimeout(() => { if (wantOn && current && current.id === song.id) ensurePlaying('resolve-fail'); }, 2000);
+      }
       return;
     }
     res = await api('/api/playurl?bvid=' + encodeURIComponent(song.id) + '&cid=' + cid + '&qn=' + (Number(q) || 80));
@@ -1268,7 +1418,13 @@ async function playSong(song, list, index) {
     if (!ok) {
       pendingPlay = null;
       updatePlayerUI();
-      toast('这首歌没找到可用音源：' + String(song.title || '').slice(0, 20));
+      const failId = song.id;
+      notePlayProblem('这首歌没找到可用音源：' + String(song.title || '').slice(0, 20));
+      // 用户没要求暂停：自动重搜 / 换源重试；同一首连续失败到上限就换下一首
+      if (wantOn && current && current.id === failId) {
+        bumpRecovery(); recoveryFailSongId = failId;
+        if (recoveryCount > 3) { recoveryCount = 0; setTimeout(() => { if (wantOn && !mvActive()) { noteRecover('这首一直找不到可用音源，换下一首'); next(false); } }, 1500); }
+      }
     }
     return;
   }
@@ -1318,7 +1474,7 @@ function updatePlayerUI() {
     if (bp) {
       const isPending = !!(pendingPlay && s && pendingPlay.id === s.id);
       if (isPending) { setIco('#btnPlay', 'play', 'fill'); bp.title = '点这里开始播放'; }
-      else if (resolvingPlay) { setIco('#btnPlay', 'play', 'fill'); bp.title = '正在解析音源…'; }
+      else if (wantOn) { setIco('#btnPlay', 'pause', 'fill'); bp.title = resolvingPlay ? '正在解析音源…' : ''; }
       else bp.title = '';
     }
   } catch (e) {}
@@ -1373,10 +1529,19 @@ function mvActive() {
   return !!(v && !v.paused && !v.ended);
 }
 function activeMedia() { return mvActive() ? $('#mvVideo') : audio; }
-/* 播放态/待播态切换后重刷播放键图标与提示（待播时显示"播放"并提示点这里） */
+/* 播放态/待播态切换后重刷播放键图标与提示（待播时显示"播放"并提示点这里）。
+ * 注意：用户意图 wantOn=true 时（在放/正在想办法放），播放键显示成"暂停"= 点它才是要求停；
+ * 不显示成"播放"会让用户以为没在放、又点一次，结果被当成暂停。 */
 function refreshPlayBtn() {
   const bp = $('#btnPlay'); if (!bp) return;
   if (mvActive() || mvBusy()) return;
+  if (wantOn && !pendingPlay) {
+    // 刚点完暂停的 250ms 内不要被自动恢复把图标抢回"暂停"，让用户看到的是"已暂停"
+    if (Date.now() - audioPauseAt < 250 && !activePlaying()) setIco('#btnPlay', 'play', 'fill');
+    else setIco('#btnPlay', 'pause', 'fill');
+    bp.title = resolvingPlay ? '正在解析音源…' : '';
+    return;
+  }
   if (activePlaying()) { setIco('#btnPlay', 'pause', 'fill'); bp.title = ''; return; }
   setIco('#btnPlay', 'play', 'fill');
   bp.title = (pendingPlay && current && pendingPlay.id === current.id) ? '点这里开始播放' : (resolvingPlay ? '正在解析音源…' : '');
@@ -1388,7 +1553,8 @@ function activePlaying() {
 }
 function syncTransport() {
   const m = activeMedia();
-  setIco('#btnPlay', activePlaying() ? 'pause' : 'play', 'fill');
+  // 用户意图=在放时播放键显示"暂停"（点它才是要求停）；只有用户暂停/待播才显示"播放"
+  setIco('#btnPlay', (wantOn && !mvActive() && !pendingPlay) || activePlaying() ? 'pause' : 'play', 'fill');
   // 进度条与时间
   const d = (m && isFinite(m.duration) && m.duration > 0) ? m.duration : 0;
   $('#seek').value = d ? Math.round((m.currentTime || 0) / d * 1000) : 0;
@@ -1415,14 +1581,28 @@ function togglePlay() {
     if (v.paused) {
       // 音轨被音频接管过就先把音频停下，避免双声
       if (!audio.paused) audio.pause();
-      wantPlay = true;
+      wantPlay = true; wantOn = true;
       v.play().catch(() => toast('点击画面开始播放'));
     } else {
       wantPlay = false;          // 用户主动暂停：之后从 MV 返回也不要自动放音频
+      userPause();               // 用户亲手暂停：唯一允许停止自动恢复的地方
       v.pause();
     }
     return;
   }
+  /* ===== 用户意图优先 =====
+   * 播放键/快捷键按下去时，先看此刻是否"该安静"：
+   *   正在放着（或被系统挡着但用户意图是放）→ 这一次点击就是"用户要求暂停"，立刻安静；
+   *   其余一切（解析中、待播、失败了、卡住、还没点过歌）→ 都是"用户要求出声"，
+   *   按下去就置 wantOn=true 并想办法放起来，绝不允许"点了没反应"或误取消。 */
+  const playingNow = !audio.paused && !audio.ended && !resolvingPlay;
+  const pendingWaiting = !!(pendingPlay && audio.src && wantPlay === false);
+  if (playingNow && !pendingWaiting) {
+    wantPlay = false; userPause(); clearStallWatch(); audio.pause();
+    return;
+  }
+  wantOn = true;          // 用户这一按 = 明确要出声，恢复引擎从此获准工作
+  wantPlay = true;
   // 没有 audio.src 时按播放键：
   //   优先"当前歌 + 现在这个队列"（例如上一首解析失败、按播放键重试），
   //   再退到启动预设（首次打开还没点过歌）。
@@ -1443,20 +1623,21 @@ function togglePlay() {
       return;
     }
   }
-  // 「待播」那首（已解析好、等用户再点一次）：用已解析好的地址直接起播，秒出声
-  if (pendingPlay && audio.src && wantPlay === false) {
-    /* 待播态点播放：先用已解析好的地址直接起播。
-     * 若起播被浏览器拦住（startPlay 会自己重试一次），重试还不行就"重新解析"兜底，
-     * 绝不回到"点了没反应"的状态。 */
+  // 正在解析中：用户明确要出声 → 记下意图，解析完自动起播
+  if (resolvingPlay) {
+    toast('正在解析音源，马上开始播放…');
+    return;
+  }
+  // 「待播」那首：用已解析好的地址直接起播，秒出声
+  if (pendingWaiting) {
     const pid = pendingPlay.id;
     if (!current || current.id === pid) {
-      wantPlay = true;
-      pendingPlay = null;          // 先清掉，让 startPlay 的"成功/失败"判断干净
+      pendingPlay = null;
+      armGestureNow();   // 这次点击是真实用户手势，重新武装后起播（此前手势窗口已过期也没关系）
       const p0 = startPlay(current || { id: pid });
       const bp = $('#btnPlay'); if (bp && bp.title === '点这里开始播放') bp.title = '';
       if (p0 && p0.then) {
         p0.then(ok => {
-          // 被拦（false）→ 重新解析当前歌，别留在"点了没反应"
           if (ok === false) {
             const s1 = current || { id: pid };
             withGesture(() => playSong(s1, queue.length ? queue.slice() : [s1], qIndex >= 0 ? qIndex : 0));
@@ -1467,44 +1648,18 @@ function togglePlay() {
       }
       return;
     }
-    pendingPlay = null;   // 待播那首已经不是当前歌了，清掉
+    pendingPlay = null;
   }
-  if (!audio.src) {
-    // 队列里有歌（例如刚点播放、解析还没回来）→ 把队列起回来；
-    // 有 current 但没有队列（例如刚启动预设还没挑出来）→ 从它开播；都没有才提示「先去选歌」
-    const ip2 = idlePreset();
-    if (ip2) { const p2 = ip2.song, pool2 = ip2.pool, i2 = Math.max(0, pool2.findIndex(x => x.id === p2.id)); presetSong = null; withGesture(() => playSong(p2, pool2.length ? pool2 : [p2], i2 < 0 ? 0 : i2)); return; }
-    if (queue.length) withGesture(() => playSong(queue[qIndex >= 0 ? qIndex : 0], queue, qIndex >= 0 ? qIndex : 0));
-    else if (current && current.id) withGesture(() => playSong(current, [current], 0));
-    else toast('先在发现页或搜索页选一首歌');
-    return;
-  }
-  if (resolvingPlay) {
-    /* 正在解析中又按了播放键：用户的意思是"我要它出声音"，所以不能把意图取消掉
-     * （上一版这里会把 wantPlay 置 false = 点了等于没反应 = 用户报的 bug）。
-     * 现在只记下"要出声"并给出明确提示：解析一完成就自动起播。 */
-    wantPlay = true;
-    toast('正在解析音源，马上开始播放…');
-    return;
-  }
-  // 解析失败了（没有 audio.src）：这次按播放键应该重新解析当前歌，而不是"没反应"或放上一首
-  if (!audio.src && !resolvingPlay) {
-    const sNow = current;
-    if (sNow && sNow.id) {
-      // 重新走一遍解析；若上次是彻底失败，这里会再试一次（弱匹配/换源）
-      withGesture(() => playSong(sNow, queue.length ? queue.slice() : [sNow], qIndex >= 0 ? qIndex : 0));
-      return;
-    }
-  }
+  const ip2 = idlePreset();
+  if (ip2) { const p2 = ip2.song, pool2 = ip2.pool, i2 = Math.max(0, pool2.findIndex(x => x.id === p2.id)); presetSong = null; withGesture(() => playSong(p2, pool2.length ? pool2 : [p2], i2 < 0 ? 0 : i2)); return; }
   if (audio.paused) {
-    wantPlay = true;
-    audio.play().catch(err => {
+    audio.play().then(() => armStallWatch()).catch(err => {
       // 直接 play 被拒（浏览器策略/源过期）：不要悄悄失败，转成"重新解析当前歌"的动作
       if (err && err.name === 'AbortError') return;
       const sNow = current;
       if (sNow && sNow.id) withGesture(() => playSong(sNow, queue.length ? queue.slice() : [sNow], qIndex >= 0 ? qIndex : 0));
     });
-  } else { wantPlay = false; audio.pause(); }
+  }
 }
 let radioBusy = false;
 /* 「随便听听」的音源策略，可在设置里改：
@@ -1589,6 +1744,8 @@ function ensureQueueFromPreset() {
 async function next(manual = true) {
   // 用户点的下一首 -> 切歌后要出声；播完自动下一首 -> 只准备、不出声
   userWantsPlay = manual;
+  // 用户点的下一首/上一首 = 明确要出声，自动播完切下一首不算（交给 wantOn 维持原状）
+  if (manual) wantOn = true;
   if (!queue.length) { if (!ensureQueueFromPreset()) return; }
   else if (!current && presetSong) ensureQueueFromPreset();
   // 正在看 MV 时切歌：必须把视频停掉，否则旧 MV 会一直在后台播。
@@ -1664,6 +1821,7 @@ function playInsert(song) {
 }
 function prev() {
   userWantsPlay = true;
+  wantOn = true;   // 用户点上一首 = 明确要出声
   if (!queue.length) ensureQueueFromPreset();
   if (!queue.length) return;
   const wasMv = view === 'mv';
@@ -1705,23 +1863,43 @@ function mvBusy() { return !!(mvState && mvState.opening); }
 audio.addEventListener('play', () => {
   pendingPlay = null;
   resolvingPlay = false;
+  wasPlaying = true;
   const bp0 = $('#btnPlay'); if (bp0) bp0.title = '';
   if (!mvActive() && !mvBusy()) setIco('#btnPlay', 'pause', 'fill');
   pushMediaState(true);
+  armStallWatch();          // 每次起播/续播都挂卡顿看门狗
   // 开始播放后采样响度（延迟一点，等开头静音过去）
   if (current && library.settings.loudnessNormalize !== false) {
     setTimeout(() => { analyzeLoudness(current).catch(() => {}); }, 1200);
   }
 });
+audio.addEventListener('playing', () => {
+  wasPlaying = true;
+  clearTimeout(stallTimer);
+  armStallWatch();
+});
+audio.addEventListener('waiting', () => { armStallWatch(); });   // 缓冲中：不额外处理，交给看门狗
+audio.addEventListener('stalled', () => { armStallWatch(); });
+let audioPauseAt = 0;
 audio.addEventListener('pause', () => {
+  const wasOn = wasPlaying; wasPlaying = false;
+  audioPauseAt = Date.now();
+  clearStallWatch();
   if (!mvActive() && !mvBusy()) {
-    setIco('#btnPlay', 'play', 'fill');
+    // 用户亲手点的暂停：播放键显示"播放"；其余情况按用户意图刷新（wantOn 时仍显示"暂停"）
+    if (!wantOn) setIco('#btnPlay', 'play', 'fill');
     const bp = $('#btnPlay');
-    if (bp) bp.title = (pendingPlay && current && pendingPlay.id === current.id) ? '点这里开始播放' : '';
+    if (bp) bp.title = (pendingPlay && current && current.id === pendingPlay.id) ? '点这里开始播放' : '';
+    if (wantOn && !pendingPlay) setIco('#btnPlay', 'pause', 'fill');
   }
   pushMediaState(true);
+  /* 用户意图总闸：用户没下过暂停指令却从"在放"掉到 paused，就是故障（被系统拦/源断/切走资源），
+   * 立刻走统一恢复，绝不停在那儿。短暂延时是为了让紧随其后的 play() 或换歌先落位。 */
+  if (wantOn && wasOn && !mvActive() && !mvBusy() && !resolvingPlay) {
+    setTimeout(() => { if (wantOn && !mvActive() && !resolvingPlay) ensurePlaying('kick'); }, 350);
+  }
 });
-audio.addEventListener('ended', () => { settleTrack(true); next(false); });
+audio.addEventListener('ended', () => { wasPlaying = false; clearStallWatch(); settleTrack(true); next(false); });
 /* MV 的视频事件：进度同步到底部播放条，播完按音频同一套逻辑切下一首 */
 (function bindMvVideo() {
   const v = $('#mvVideo');
@@ -1736,12 +1914,21 @@ audio.addEventListener('ended', () => { settleTrack(true); next(false); });
 })();
 audio.addEventListener('error', () => {
   if (!audio.src) return;
+  wasPlaying = false;
+  clearStallWatch();
   // 音源过期/拿不到：回到"没在播"，按钮给播放图标，并允许用户再点一次重试
   resolvingPlay = false;
   pendingPlay = current ? { id: current.id } : pendingPlay;
   refreshPlayBtn();
   pushMediaState(true);
   toast('音源播放失败，可能已过期，点播放键重试');
+  // 用户没要求暂停：过期/拿不到只是故障 → 自动重新解析当前歌（重走换源），不指望用户自己点
+  if (wantOn && current && current.id) {
+    setTimeout(() => {
+      if (!wantOn || mvActive() || resolvingPlay) return;
+      if (current && current.id && recoveryFailSongId !== current.id) ensurePlaying('source-error');
+    }, 600);
+  }
 });
 
 /* ---------- 逐字歌词 ---------- */
@@ -1835,7 +2022,7 @@ function onDlClosed() {
 window.__onDlClosed = onDlClosed;
 
 // 页面隐藏 / 关闭时把当前这首结算掉，否则最后听的歌不会被记住
-window.addEventListener('pagehide', () => { try { settleTrack(false); } catch (e) {} });
+window.addEventListener('pagehide', () => { try { settleTrack(false); } catch (e) { } clearStallWatch(); });
 
 // 托盘菜单 → 打开偏好设置
 window.__trayOpenSettings = function () {
@@ -1849,13 +2036,26 @@ window.__mediaKey = function (action) {
   armedGesture = false;
   try {
     if (action === 'toggle') {
-      // 全局快捷键 / 托盘「播放 / 暂停」：真切换（正在放就暂停，暂停中了就继续）
-      // 注意：若有"待播"歌曲（解析好但还没出声），点一次就应该让它真的响起来
-      togglePlay();
-    } else if (action === 'play' || action === 'pause') {
-      // 明确指定播放/暂停，而不是 toggle：按系统播放键时要确保是播放态
-      if (action === 'play' && audio.paused) togglePlay();
-      else if (action === 'pause' && !audio.paused) togglePlay();
+      /* 全局快捷键 / 托盘 / 系统媒体键「播放 / 暂停」：意图优先。
+       *   正在响，或用户意图=在放（解析中/被挡着准备重放）→ 这一下就是"用户要求暂停"；
+       *   其余情况（暂停中/待播/失败/还没放）→ 这一下是"用户要求出声"，立即放起来。 */
+      const nowPlaying = !audio.paused && !audio.ended && !mvActive() && !resolvingPlay;
+      const pendingWaiting = !!(pendingPlay && audio.src && wantPlay === false);
+      if (mvActive()) { togglePlay(); return; }
+      if (wantOn && !pendingWaiting && !nowPlaying && !audio.paused) { togglePlay(); return; }
+      if (nowPlaying && !pendingWaiting) { wantPlay = false; userPause(); clearStallWatch(); audio.pause(); pushMediaState(true); return; }
+      wantOn = true; wantPlay = true; togglePlay();
+    } else if (action === 'play') {
+      // 明确"播放"：系统/键盘发来的就是用户意图的"要出声"，不管当前状态都想办法放起来
+      wantOn = true; wantPlay = true;
+      if (mvActive()) { const v = $('#mvVideo'); if (v.paused) togglePlay(); return; }
+      if (audio.paused || resolvingPlay || pendingPlay || !audio.src) togglePlay();
+    } else if (action === 'pause') {
+      // 明确"暂停"：用户命令，立刻安静（哪怕此时还没出声，也压住自动恢复）
+      if (mvActive()) { togglePlay(); return; }
+      userPause(); wantPlay = false; clearStallWatch();
+      try { if (!audio.paused) audio.pause(); } catch (e) {}
+      pushMediaState(true);
     } else if (action === 'next') next();
     else if (action === 'prev') prev();
   } catch (e) {}
@@ -1871,7 +2071,9 @@ function pushMediaState(force) {
   const s = current || {};
   postToShell({
     type: 'mediaState',
-    playing: !(audio.paused) && !mvActive(),
+    // 用户意图=在放且没被 MV 接管 → 对系统媒体控件呈现"播放中"，
+    // 这样系统/键盘播放暂停键才会把它显示成"可暂停"，用户一句轻按就能停
+    playing: wantOn ? (!mvActive()) : (!(audio.paused) && !mvActive()),
     title: s.title || '',
     artist: s.author || '',
     cover: s.pic ? pic(s.pic) : '',
@@ -2171,11 +2373,11 @@ function stopVideo(silent) {
   }
   if (silent) { syncTransport(); return; }
   // 视频停了就回到听歌态：把音频接着 MV 的进度放，播放条交还给 audio
-  if (audio.src && audio.paused && wantPlay) {
+  if (audio.src && audio.paused && (wantPlay || wantOn)) {
     if (vTime > 0 && isFinite(audio.duration) && audio.duration > 0) {
       try { audio.currentTime = Math.min(vTime, audio.duration - 0.5); } catch (e) {}
     }
-    audio.play().catch(() => {});
+    audio.play().then(() => armStallWatch()).catch(() => { if (wantOn) ensurePlaying('kick'); });
   }
   syncTransport();
 }
@@ -2194,7 +2396,7 @@ function leaveMvStage() {
 
 /* MV 没拿到（无版权/解析失败）时，把音频原地接着放，不要让用户停在空白页还没声音 */
 function returnToAudioIfNeeded() {
-  if (audio.src && audio.paused && wantPlay) audio.play().catch(() => {});
+  if (audio.src && audio.paused && (wantPlay || wantOn)) audio.play().then(() => armStallWatch()).catch(() => { if (wantOn) ensurePlaying('kick'); });
   syncTransport();
 }
 
@@ -6206,6 +6408,9 @@ async function pickStartupSong() {
   presetSong = pick;
   presetPool = pool.slice();
   renderPresetBar();
+  // 启动预选只是"摆一首歌等你点"，不是用户要求出声：恢复引擎不该自动把它放出来。
+  // 只有用户按了播放键/下一首/点了歌，wantOn 才会变 true。
+  if (!wantOn) { clearStallWatch(); }
 }
 
 /* 把待播歌曲画到播放条上（不播放） */
@@ -6349,5 +6554,33 @@ async function init() {
   setInterval(() => { if (!altBusy && !document.hidden) syncLoginUI().catch(() => {}); }, 12000);
   // 响度归一化也需要音频图，所以播放时无条件建图（EQ 关闭时只是滤波器增益为 0）
   audio.addEventListener('play', () => { if (!audioCtx) { try { initAudioEq(); } catch (e) {} } });
+  /* 兜底：用户意图=在放但此刻音频没在放（且不是待播/解析中/MV），每 5 秒巡检一次自动拉起。 */
+  setInterval(() => {
+    if (!wantOn || mvActive() || mvBusy() || resolvingPlay) return;
+    if (pendingPlay && audio.src) return;
+    if (!audio.paused && !audio.ended) return;
+    ensurePlaying('periodic');
+  }, 5000);
+  /* 「没暂停就继续放」的兜底触发：切回窗口/恢复可见/重新联网时，
+   * 只要用户意图还在"放"（wantOn），而此刻没声音，就立刻想办法续上。 */
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && wantOn) setTimeout(() => { if (wantOn && !mvActive() && !resolvingPlay) ensurePlaying('visibility'); }, 300);
+  });
+  window.addEventListener('focus', () => {
+    if (wantOn) setTimeout(() => { if (wantOn && !mvActive() && !resolvingPlay) ensurePlaying('visibility'); }, 300);
+  });
+  window.addEventListener('pageshow', () => {
+    if (wantOn) setTimeout(() => { if (wantOn && !mvActive() && !resolvingPlay) ensurePlaying('visibility'); }, 300);
+  });
+  window.addEventListener('online', () => {
+    if (wantOn) setTimeout(() => { if (wantOn && !mvActive() && !resolvingPlay) ensurePlaying('visibility'); }, 500);
+  });
+  // 定时巡检（每 5 秒）：用户意图=在放，但既没在解析、也没在放、也没待播 → 自动拉起
+  setInterval(() => {
+    if (!wantOn || mvActive() || mvBusy() || resolvingPlay) return;
+    if (pendingPlay && audio.src) return;
+    if (!audio.paused && !audio.ended) { armStallWatch(); return; }
+    ensurePlaying('periodic');
+  }, 5000);
 }
 init();
