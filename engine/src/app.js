@@ -861,7 +861,8 @@ function songRow(s, i, listName) {
   const src = songSource(s);
   const alt = s._altBvid ? '<span class="src-tag alt" title="原平台放不了，已换到B站">换源</span>' : '';
   const tagText = src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ' : (src === 'catalog' ? '曲库' : ''));
-  const tag = tagText ? '<span class="src-tag">' + tagText + '</span>' : '';
+  const tagCls = src === 'netease' ? ' src-tag-nc' : (src === 'qq' ? ' src-tag-qq' : (src === 'catalog' ? ' src-tag-cat' : ''));
+  const tag = tagText ? '<span class="src-tag' + tagCls + '">' + tagText + '</span>' : '';
   return '<div class="song-row' + (playing ? ' playing' : '') + '" data-id="' + esc(s.id) + '" data-list="' + listName + '" data-i="' + i + '">' +
     '<div class="idx">' + (playing ? ico('music') : String(i + 1).padStart(2, '0')) + '</div>' +
     '<div class="thumb"><img src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"></div>' +

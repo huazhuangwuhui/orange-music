@@ -1739,10 +1739,9 @@ input[type=range]::-webkit-slider-thumb{width:13px;height:13px}
 /* 发现页三个榜单列表：整屏都是曲库歌，不再逐行显示「曲库」徽标（只留换源） */
 #hotList .src-tag:not(.alt),#newList .src-tag:not(.alt),#popularList .src-tag:not(.alt){display:none}
 
-/* 今日推荐完整列表：去绿色竖条；换源标签 hover 才显示 */
-.daily-rec .src-tag:not(.alt){display:none}
-.daily-rec .src-tag.alt{opacity:0;transition:opacity .15s}
-.daily-rec .song-row:hover .src-tag.alt{opacity:1}
+/* 今日推荐完整列表：每首歌常显来源标识（QQ / 网易云 / 曲库 / 换源），不再 hover 才出现 */
+.daily-rec .src-tag:not(.alt){display:inline-flex}
+.daily-rec .src-tag.alt{opacity:1}
 .daily-rec .name-reason{color:var(--text-3);opacity:1;font-size:11px}
 
 /* ---- 发现页：榜单矮卡 3×3 ---- */
@@ -1791,6 +1790,10 @@ input[type=range]::-webkit-slider-thumb{width:13px;height:13px}
   font-size:10px;font-weight:600;letter-spacing:.2px;vertical-align:middle;
   color:var(--sub);background:var(--surface-2);border:1px solid var(--line)}
 .src-tag.alt{color:var(--accent);background:var(--accent-soft);border-color:rgba(255,138,30,.32)}
+/* 来源区分色：QQ 蓝 / 网易云红 / 曲库绿 */
+.src-tag.src-tag-qq{color:#3b9dff;background:rgba(59,157,255,.14);border-color:rgba(59,157,255,.30)}
+.src-tag.src-tag-nc{color:#ff5b6e;background:rgba(255,91,110,.14);border-color:rgba(255,91,110,.30)}
+.src-tag.src-tag-cat{color:#31c27c;background:rgba(49,194,124,.14);border-color:rgba(49,194,124,.30)}
 #pdList .src-tag{display:none}
 @media (max-width:1100px){
   .song-row,.row-head{grid-template-columns:28px 40px minmax(100px,1fr) minmax(64px,.7fr) 0px 40px 32px;gap:10px}
