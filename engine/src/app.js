@@ -4096,7 +4096,11 @@ const CHART_EXTRA_MAP = {
   'ACG 榜': { qq: 26, nc: 3778678 },
   'ACG榜': { qq: 26, nc: 3778678 }
 };
-const CHART_EXTRA_PER_SRC = 15;   // 每个榜单页追加：QQ 15 + 网易云 15
+/* 每个榜单的目标配比（QQ 和网易云占大头，曲库占一小部分）：
+ *   QQ 30 + 网易云 30 = 60 首（75%），曲库 20 首（25%），合计 80 首。
+ *   QQ 榜只有 50 首，所以取 30；网易云榜 100 首，取 30。
+ *   某源取不够（接口挂/没数据）→ 其它源补齐，最后才用曲库补齐，榜单绝不空。 */
+const CHART_TARGET = { qq: 30, nc: 30, catalog: 20, total: 80 };
 /* 歌名+歌手 归一化 key（跨平台判「同一首歌」用：曲库歌是 cat- 前缀、网易云是 nc- 前缀，
  * 两边 id 不同但其实是同一首，只按 id 去重会把同一首歌重复放进来） */
 function chartSongKey(x) {
@@ -4104,45 +4108,70 @@ function chartSongKey(x) {
   const a = String((x && x.author) || '').toLowerCase().replace(/[\s/&、，,]/g, '');
   return t + '|' + a;
 }
-async function fetchChartExtras(chartName, baseList) {
+/* 从源列 arr 里挑歌：跳过 id 重复 + 歌名/歌手同歌的（seenIds/seenKeys 会被原地更新），最多 maxN 首 */
+function takeChartSongs(arr, src, maxN, seenIds, seenKeys, out) {
+  let n = 0;
+  for (const x of (arr || [])) {
+    if (n >= maxN) break;
+    if (!x || !x.id || seenIds.has(x.id)) continue;
+    const k = chartSongKey(x);
+    if (k.length > 2 && seenKeys.has(k)) continue;
+    seenIds.add(x.id); if (k.length > 2) seenKeys.add(k);
+    out.push(Object.assign({}, x, { _chartSrc: src }));
+    n++;
+  }
+  return n;
+}
+/* 拉某个曲库榜对应的 QQ/网易云榜歌（免登录接口），返回 { qq:[], nc:[] }（已互相去重，但未与曲库去重） */
+async function fetchChartPools(chartName) {
+  const empty = { qq: [], nc: [] };
   try {
     const m = CHART_EXTRA_MAP[String(chartName || '').trim()];
-    if (!m) return [];
-    const seenIds = new Set();
-    const seenKeys = new Set();
-    (baseList || []).forEach(x => { if (!x) return; if (x.id) seenIds.add(x.id); const k = chartSongKey(x); if (k.length > 2) seenKeys.add(k); });
+    if (!m) return empty;
     const [qqR, ncR] = await Promise.all([
-      fetchSafe(() => api('/api/qq/toplist?id=' + m.qq + '&n=' + CHART_EXTRA_PER_SRC)),
+      fetchSafe(() => api('/api/qq/toplist?id=' + m.qq + '&n=50')),
       fetchSafe(() => api('/api/nc/toplist?id=' + m.nc)),
     ]);
-    const out = [];
-    const take = (arr, src) => {
-      let n = 0;
-      for (const x of (arr || [])) {
-        if (n >= CHART_EXTRA_PER_SRC) break;
-        if (!x || !x.id || seenIds.has(x.id)) continue;
-        const k = chartSongKey(x);
-        if (k.length > 2 && seenKeys.has(k)) continue;   // 同一首歌（跨平台 id 不同）不重复进来
-        seenIds.add(x.id); if (k.length > 2) seenKeys.add(k);
-        out.push({ ...x, _extraSrc: src });
-        n++;
-      }
-    };
-    take((qqR && qqR.list) || [], 'qq');
-    take((ncR && (ncR.list || ncR.songs)) || [], 'nc');
-    return out;
-  } catch (e) { return []; }
+    const qqL = ((qqR && qqR.list) || []).filter(x => x && x.id);
+    const ncL = ((ncR && (ncR.list || ncR.songs)) || []).filter(x => x && x.id);
+    // QQ 与网易云互相去重（同一个 id 或同名同歌手只留一次）
+    const seenIds = new Set(), seenKeys = new Set();
+    const qq = [], nc = [];
+    takeChartSongs(qqL, 'qq', qqL.length, seenIds, seenKeys, qq);
+    takeChartSongs(ncL, 'nc', ncL.length, seenIds, seenKeys, nc);
+    return { qq, nc };
+  } catch (e) { return empty; }
 }
-/* 把追加的外部来源歌与曲库榜单正文混排：插在每 5 首后面（不打乱原榜单顺序，又能看到新歌） */
-function mixChartExtras(base, extras) {
-  if (!extras || !extras.length) return base;
-  const out = [];
-  let ei = 0;
-  for (let i = 0; i < base.length; i++) {
-    out.push(base[i]);
-    if ((i + 1) % 5 === 0 && ei < extras.length) out.push(extras[ei++]);
+/* 按配比拼榜单：QQ 30 + 网易云 30（交替）+ 曲库 20。任何一路不够由其它来源补，最后才用曲库补。 */
+function composeChartList(pools, catalogList) {
+  const qqPool = (pools && pools.qq) || [];
+  const ncPool = (pools && pools.nc) || [];
+  const catPool = (catalogList || []).filter(x => x && x.id);
+  const seenIds = new Set(), seenKeys = new Set();
+  const qq = [], nc = [], cat = [];
+  // 先取 QQ、网易云（互相去重），再取曲库（与前面去重）
+  takeChartSongs(qqPool, 'qq', CHART_TARGET.qq, seenIds, seenKeys, qq);
+  takeChartSongs(ncPool, 'nc', CHART_TARGET.nc, seenIds, seenKeys, nc);
+  takeChartSongs(catPool, 'catalog', CHART_TARGET.catalog, seenIds, seenKeys, cat);
+  // 还不够 80 首 → 放宽各源上限再补（还是先 QQ/网易云，再曲库）
+  let total = qq.length + nc.length + cat.length;
+  if (total < CHART_TARGET.total) {
+    if (qq.length < qqPool.length) total += takeChartSongs(qqPool, 'qq', CHART_TARGET.total - total, seenIds, seenKeys, qq);
+    if (total < CHART_TARGET.total) total += takeChartSongs(ncPool, 'nc', CHART_TARGET.total - total, seenIds, seenKeys, nc);
+    if (total < CHART_TARGET.total) total += takeChartSongs(catPool, 'catalog', CHART_TARGET.total - total, seenIds, seenKeys, cat);
   }
-  while (ei < extras.length) out.push(extras[ei++]);
+  // 混排：前半段 QQ/网易云交替（大头），曲库穿插在中后段
+  const out = [];
+  let qi = 0, ni = 0, ci = 0;
+  while (out.length < CHART_TARGET.total && (qi < qq.length || ni < nc.length || ci < cat.length)) {
+    // 每个 5 首里插 1 首曲库（保证「QQ/网易云占大头」而不是全挤前面）
+    const step = out.length;
+    const wantCatalog = (step % 5 === 4) && ci < cat.length;
+    if (wantCatalog) { out.push(cat[ci++]); continue; }
+    if (qi < qq.length) out.push(qq[qi++]);
+    if (ni < nc.length) out.push(nc[ni++]);
+    if (qi >= qq.length && ni >= nc.length && ci < cat.length) out.push(cat[ci++]);
+  }
   return out;
 }
 
@@ -4168,14 +4197,16 @@ async function openCatalogPlaylist(id, fallback) {
   renderPdHead();
   if (!baseList.length) { renderSimple($('#pdList'), baseList, r.message || '这个歌单还没有歌曲'); return; }
 
-  // 曲库榜单（有同名 QQ/网易云榜）→ 追加一些网易云 + QQ 的歌（免登录免费接口，失败就保持原样）
+  /* 曲库榜单（有同名 QQ/网易云榜）→ 按配比重组：QQ 30 + 网易云 30（大头）+ 曲库 20。
+   * QQ/网易云 都是免登录免费接口，拉不到（登录失效/接口挂）就退回纯曲库榜，榜单不会空。 */
   const isChart = (window._charts || []).some(c => String(c.id) === String(id))
     || /^pl-(hot|new|rising|original|trend|web-hot|guofeng-chart|rap|acg)$/.test(String(id));
   if (isChart) {
-    const extras = await fetchChartExtras(r.name || pdState.name || f.name, baseList);
+    const pools = await fetchChartPools(r.name || pdState.name || f.name);
+    const composed = composeChartList(pools, baseList);
     if (String(pdState.id) !== String(id)) return;   // 等接口的时候用户切走了
-    if (extras.length) {
-      pdState.list = mixChartExtras(baseList, extras);
+    if (composed.length) {
+      pdState.list = composed;
       renderPdHead();
     }
   }
