@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>index-cloud</AssemblyName>
+    <RootNamespace>CzIndexCloud</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <!-- 与桌面端共用同一份引擎源码：索引服务、HTTP 基座、运行时，保证接口与排序逻辑完全一致 -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Engine\CzHttpServer.cs" Link="Shared\CzHttpServer.cs" />
+    <Compile Include="..\..\src\Engine\CzHttpTypes.cs" Link="Shared\CzHttpTypes.cs" />
+    <Compile Include="..\..\src\Engine\CzRuntime.cs" Link="Shared\CzRuntime.cs" />
+    <Compile Include="..\..\src\Engine\Sources\CatalogModels.cs" Link="Shared\CatalogModels.cs" />
+    <Compile Include="..\..\src\Engine\Sources\CatalogSimpData.cs" Link="Shared\CatalogSimpData.cs" />
+    <Compile Include="..\..\src\Engine\Sources\TrackIndexService.cs" Link="Shared\TrackIndexService.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+
+</Project>

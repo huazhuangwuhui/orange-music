@@ -49,3 +49,7 @@ build/_ico256.png
 android/
 engine/src/m/
 src/Engine/IBrowserBridge.cs
+
+# ===== 调试临时产物与云端索引原型运行数据 =====
+Temp/
+tools/index-cloud/data/

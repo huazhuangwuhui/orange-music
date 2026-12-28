@@ -24,9 +24,15 @@ namespace OrangeJuiceMusic.Engine
         public int Port { get; private set; }
 
         public CzHttpServer(int port, Func<CzRequest, CzResponse, Task> handler)
+            : this(port, handler, false)
+        {
+        }
+
+        /// <param name="anyAddress">true 时监听 0.0.0.0（云端独立部署用）；默认仅本机回环</param>
+        public CzHttpServer(int port, Func<CzRequest, CzResponse, Task> handler, bool anyAddress)
         {
             _handler = handler;
-            _listener = new TcpListener(IPAddress.Loopback, port);
+            _listener = new TcpListener(anyAddress ? IPAddress.Any : IPAddress.Loopback, port);
         }
 
         public void Start()
