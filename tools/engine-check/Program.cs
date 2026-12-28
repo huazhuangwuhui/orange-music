@@ -823,6 +823,17 @@ namespace OrangeJuiceMusic.Engine
                     && hit > 0;
             });
 
+            await Check("索引：搜索返回热度字段，heat=1 排序接口可用", async () =>
+            {
+                var p = await GetJson(http, baseUrl + "api/index/search?keyword="
+                    + Uri.EscapeDataString("晴天") + "&n=5&heat=1");
+                var list = p?["list"] as JsonArray;
+                var first = list != null && list.Count > 0 ? list[0] : null;
+                bool hasHeat = first?["heat"] != null;
+                Console.WriteLine("    首条=" + first?["title"] + " - " + first?["author"] + " heat=" + first?["heat"]);
+                return p?["ok"]?.GetValue<bool>() == true && list != null && list.Count > 0 && hasHeat;
+            });
+
             Console.WriteLine();
             Console.WriteLine($"通过 {_pass} / {_pass + _fail}");
             return _fail == 0 ? 0 : 1;

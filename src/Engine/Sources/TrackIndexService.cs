@@ -30,6 +30,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             public string Title, Author, Album;
             public int Sec;
+            public int Heat;   // 离线合成的热度（第 5 列）：榜单 / 歌手热度 / 曲库规模 - 版本降权
             public string NT, NA, NL, NAll;
             public string[] NAParts;
             public bool Live;
@@ -147,10 +148,12 @@ namespace OrangeJuiceMusic.Engine.Sources
             var album = p.Length > 2 ? Clean(p[2]) : "";
             int sec = 0;
             if (p.Length > 3) int.TryParse(p[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out sec);
+            int heat = 0;
+            if (p.Length > 4) int.TryParse(p[4].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out heat);
             if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(author) || sec < 10 || sec > 3600) return null;
             var r = new Row
             {
-                Title = title, Author = author, Album = album, Sec = sec,
+                Title = title, Author = author, Album = album, Sec = sec, Heat = Math.Max(0, heat),
                 NT = Norm(title), NA = Norm(author), NL = Norm(album), Live = live
             };
             r.NAll = r.NT + " " + r.NA + " " + r.NL;
@@ -213,6 +216,9 @@ namespace OrangeJuiceMusic.Engine.Sources
                     list.Add(r);
                 }
             }
+            // 歌手页按热度降序：打开歌手先看到代表作，而不是索引里的入库顺序
+            foreach (var kv in _artistRows)
+                kv.Value.Sort((x, y) => y.Heat.CompareTo(x.Heat));
             _artistBuilt = true;
         }
 
@@ -257,17 +263,31 @@ namespace OrangeJuiceMusic.Engine.Sources
             return field.Contains(token, StringComparison.Ordinal);
         }
 
-        private List<Row> SearchLocked(string[] tokens, string scope, string mode, int limit, int skip = 0)
+        private List<Row> SearchLocked(string[] tokens, string scope, string mode, int limit, int skip = 0,
+            Dictionary<string, int> boost = null)
         {
             if (tokens.Length == 0) return new List<Row>();
-            var scored = new List<(int Score, Row Row)>();
+            var scored = new List<(int Score, Row Row, int Heat)>();
             foreach (var r in _rows)
             {
                 int s = Score(r, tokens, scope, mode);
-                if (s >= 0) scored.Add((s, r));
+                if (s >= 0) scored.Add((s, r, r.Heat + BoostOf(r, boost)));
             }
-            // 只排前若干高分，避免 31 万行全量排序的开销
-            return scored.OrderByDescending(x => x.Score).Skip(Math.Max(0, skip)).Take(limit).Select(x => x.Row).ToList();
+            // 匹配分优先（精确 > 前缀 > 包含），同分按热度降序（榜单/歌手/曲库规模 - 版本降权，外加搜索时的实时排名加权）
+            return scored.OrderByDescending(x => x.Score).ThenByDescending(x => x.Heat)
+                .Skip(Math.Max(0, skip)).Take(limit).Select(x => x.Row).ToList();
+        }
+
+        /// <summary>实时排名加权：QQ 搜索结果里同名同歌手的条目前 20 名按名次加分（越大越靠前），用于纠正离线热度对同名翻唱的误判</summary>
+        private static int BoostOf(Row r, Dictionary<string, int> boost)
+        {
+            if (boost == null || boost.Count == 0) return 0;
+            int best = 0;
+            foreach (var a in r.NAParts)
+            {
+                if (boost.TryGetValue(r.NT + "|" + a, out int b) && b > best) best = b;
+            }
+            return best;
         }
 
         private static JsonObject RowJson(Row r)
@@ -279,6 +299,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 ["author"] = r.Author,
                 ["album"] = r.Album,
                 ["sec"] = r.Sec,
+                ["heat"] = r.Heat,
                 ["source"] = r.Live ? "live" : "index"
             };
         }
@@ -469,6 +490,69 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
         }
 
+        /* ================= 搜索时的实时排名校正 =================
+         * 离线热度只有「歌手级」信号，遇到同名翻唱偶尔会排反（例如 TC 的《叹》压过黄龄）。
+         * 正式搜索（heat=1）时顺带拉一次 QQ 搜索前 20 条，把「同名同歌手」的名次折成加分，
+         * 只加在排序的热度值上（不动匹配分 Score）。按关键词缓存 10 分钟，失败静默回退离线热度。 */
+        private readonly ConcurrentDictionary<string, (DateTime At, Dictionary<string, int> Map)> _qqRankCache = new(StringComparer.Ordinal);
+        private static readonly HttpClient RankHttp = new() { Timeout = TimeSpan.FromSeconds(2.5) };
+
+        private async Task<Dictionary<string, int>> QqRankMapAsync(string kw)
+        {
+            var cacheKey = kw.Trim().ToLowerInvariant();
+            if (cacheKey.Length == 0) return new Dictionary<string, int>();
+            if (_qqRankCache.TryGetValue(cacheKey, out var hit) && (DateTime.UtcNow - hit.At).TotalMinutes < 10)
+                return hit.Map;
+            var map = new Dictionary<string, int>(StringComparer.Ordinal);
+            try
+            {
+                var url = "https://c.y.qq.com/soso/fcgi-bin/search_cp?w=" + Uri.EscapeDataString(kw.Trim())
+                          + "&format=json&n=20&p=1";
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
+                req.Headers.TryAddWithoutValidation("Referer", "https://y.qq.com/");
+                using var resp = await RankHttp.SendAsync(req).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    var j = JsonNode.Parse(txt) as JsonObject;
+                    if (j?["data"]?["song"]?["list"] is JsonArray list)
+                    {
+                        int rank = 0;
+                        foreach (var node in list)
+                        {
+                            if (node is JsonObject s)
+                            {
+                                var tn = CatalogKeys.TitleNorm(StripHtml(s["songname"]?.ToString() ?? ""));
+                                if (tn.Length > 0 && s["singer"] is JsonArray singers)
+                                {
+                                    foreach (var sn in singers)
+                                    {
+                                        var nm = CatalogKeys.Loose(sn?["name"]?.ToString() ?? "");
+                                        if (nm.Length == 0) continue;
+                                        var k = tn + "|" + nm;
+                                        if (!map.ContainsKey(k)) map[k] = Math.Max(0, 800 - rank * 35);
+                                    }
+                                }
+                            }
+                            rank++;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "实时排名校正失败（回退离线热度）：" + ex.Message);
+            }
+            if (map.Count > 0)
+            {
+                if (_qqRankCache.Count > 400) _qqRankCache.Clear();
+                _qqRankCache[cacheKey] = (DateTime.UtcNow, map);
+            }
+            return map;
+        }
+
         public async Task<bool> HandleAsync(CzRequest req, string path, CzResponse res)
         {
             if (!path.StartsWith("/api/index/", StringComparison.Ordinal)) return false;
@@ -555,8 +639,12 @@ namespace OrangeJuiceMusic.Engine.Sources
                 // page 仅对 /search 生效（搜索页触底加载）；/fallback 始终从头取
                 int page = Math.Clamp(req.QInt("page", 1), 1, 500);
                 int skip = sub == "search" ? (page - 1) * limit : 0;
+                // 正式搜索（heat=1）额外拉一次 QQ 排名做同名纠偏；联想下拉不带 heat，保持纯离线毫秒级
+                Dictionary<string, int> boost = null;
+                if (sub == "search" && req.Q("heat", "0") == "1" && tokens.Length > 0)
+                    boost = await QqRankMapAsync(kw);
                 List<Row> local;
-                lock (_lock) local = SearchLocked(tokens, scope, mode, sub == "fallback" ? Math.Max(limit * 3, 300) : limit, skip);
+                lock (_lock) local = SearchLocked(tokens, scope, mode, sub == "fallback" ? Math.Max(limit * 3, 300) : limit, skip, boost);
 
                 if (sub == "search" || (sub == "fallback" && tokens.Length > 0 && req.Q("live", "1") != "0"))
                 {
@@ -595,6 +683,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                     }
                     var merged = local.Concat(freshAll)
                         .OrderByDescending(r => Score(r, tokens, scope, mode))
+                        .ThenByDescending(r => r.Heat + BoostOf(r, boost))
                         .Take(limit).ToList();
                     var arr = new JsonArray();
                     foreach (var r in merged) arr.Add(RowJson(r));

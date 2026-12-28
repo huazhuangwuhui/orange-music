@@ -5129,6 +5129,7 @@ let mixState = { catalog: [], qq: [], nc: [], bili: [], more: { catalog: true, q
  * 数据仍按来源累积在 mixState 里；索引统一指向 window._searchResults，
  * 这样点击/右键/收藏沿用原有委托逻辑（data-list="searchList" + data-i）。 */
 let mixFilter = 'all';
+let mixReqSeq = 0;   // 并发保护：回车与「边打字边搜」同时触发两次搜索时，丢弃先发后到的旧响应，避免结果重复一倍
 const SEARCH_SRC_META = {
   catalog: { name: '索引曲库', short: '索引' },
   qq: { name: 'QQ 音乐', short: 'QQ 音乐' },
@@ -5267,6 +5268,7 @@ async function doSearchMix(kw, isFirst, page) {
   if (plGrid) plGrid.style.display = 'none';
   if (listEl) listEl.style.display = '';
   const pg = page || 1;
+  const mySeq = ++mixReqSeq;
 
   if (isFirst || pg <= 1) {
     window._searchResults = [];
@@ -5280,11 +5282,13 @@ async function doSearchMix(kw, isFirst, page) {
   }
 
   const [catalog, qq, nc, bili] = await Promise.all([
-    mixState.more.catalog ? fetchSafe(() => api('/api/index/search?keyword=' + kw + '&page=' + pg + '&n=20')) : null,
+    mixState.more.catalog ? fetchSafe(() => api('/api/index/search?keyword=' + kw + '&page=' + pg + '&n=20&heat=1')) : null,
     mixState.more.qq ? fetchSafe(() => api('/api/qq/search?keyword=' + kw + '&page=' + pg)) : null,
     mixState.more.nc ? fetchSafe(() => api('/api/nc/search?keyword=' + kw + '&page=' + pg)) : null,
     mixState.more.bili ? fetchSafe(() => api('/api/search?keyword=' + kw + '&page=' + pg)) : null
   ]);
+
+  if (mySeq !== mixReqSeq) return;   // 期间已有更新的搜索请求，丢弃这次旧响应（否则结果会重复叠加）
 
   const got = {
     // 本地这一路已换成 31 万首离线索引（歌名/歌手干净、覆盖全）；点播仍走 B 站换源匹配
