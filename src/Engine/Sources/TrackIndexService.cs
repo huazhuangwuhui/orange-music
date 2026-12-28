@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -40,6 +41,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         private readonly string _seedFile;
         private readonly string _fallbackFile;
         private readonly string _coversFile;
+        private readonly string _artistFilledFile;
         private readonly object _lock = new();
         private readonly List<Row> _rows = new();
         private readonly HashSet<string> _keys = new(StringComparer.Ordinal);
@@ -70,7 +72,9 @@ namespace OrangeJuiceMusic.Engine.Sources
             _seedFile = Path.Combine(CzPaths.DataDir, "index-tracks.txt");
             _fallbackFile = Path.Combine(CzPaths.DataDir, "index-fallback.txt");
             _coversFile = Path.Combine(CzPaths.DataDir, "index-covers.txt");
+            _artistFilledFile = Path.Combine(CzPaths.DataDir, "index-artist-filled.txt");
             LoadCovers();
+            LoadArtistFilled();
 
             // 开发/独立引擎模式下 SeedData 未必跑过，这里兜底从随包种子目录拷一份
             if (!File.Exists(_seedFile))
@@ -605,6 +609,349 @@ namespace OrangeJuiceMusic.Engine.Sources
             return info;
         }
 
+        /* ================= 歌手按需补全 =================
+         * 索引只对「歌手名单 / 榜单」覆盖到的人做了完整采集，长尾歌手常常只有 1~2 首
+         * （例如只有一首上榜歌）。点开这类歌手的索引页时，按需从公开免登录专辑接口
+         * 把她名下全部专辑的曲目拉回来，并入内存索引并沉淀到 index-fallback.txt：
+         *   - 之后搜索/歌手页都直接命中，不用再联网；
+         *   - 已补全过的歌手记在 index-artist-filled.txt（30 天内不重复抓）。 */
+        private sealed class ArtistFillMark { public int Total; public DateTime At; }
+        private sealed class ArtistFillResult
+        {
+            public int Added;
+            public int Total;
+            public bool Cached;
+            public string SingerName = "";
+            public string SingerPic = "";
+            public string Error = "";
+        }
+
+        private readonly ConcurrentDictionary<string, ArtistFillMark> _artistFilled = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, Task<ArtistFillResult>> _fillTasks = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _artistPics = new(StringComparer.Ordinal);
+        private static readonly object FillFileLock = new();
+        private static readonly HttpClient FillHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
+        private const string QqFcgCommon = "&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq&needNewCode=0";
+        private const string QqUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        // 歌手补全时的噪音剔除（伴奏/纯音乐/铃声/制作模板等衍生品），与主索引清洗口径一致
+        private static readonly Regex FillNoiseRe = new(
+            @"伴奏|纯音乐|instrumental|karaoke|和声伴奏|伴唱|off\s*vocal|acappella|铃声|片段|剪辑版|type\s*beat|prod\s*by",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        // 版本后缀：同名曲目里正式版优先（没有正式版才留一个 Live/Remix 版）
+        private static readonly Regex FillVersionRe = new(
+            @"[（(\[【]\s*(?:live|现场版|演唱会|音乐会|remix|mashup|cover|翻唱|伴奏|instrumental|demo|剪辑版|升调|降调|加速|减速|extended|radio\s*edit|acoustic|不插电|纯音乐|和声|无和声伴奏|stripped|piano\s*version)[^）)\]】]*[）)\]】]",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private void LoadArtistFilled()
+        {
+            try
+            {
+                if (!File.Exists(_artistFilledFile)) return;
+                foreach (var line in File.ReadLines(_artistFilledFile, Encoding.UTF8))
+                {
+                    var p = line.Split('|');
+                    if (p.Length < 3) continue;
+                    var k = p[0].Trim();
+                    if (k.Length == 0) continue;
+                    if (!int.TryParse(p[1].Trim(), out int total)) continue;
+                    if (!long.TryParse(p[2].Trim(), out long unix)) continue;
+                    _artistFilled[k] = new ArtistFillMark
+                    {
+                        Total = total,
+                        At = DateTimeOffset.FromUnixTimeSeconds(unix).UtcDateTime
+                    };
+                    if (p.Length > 3)
+                    {
+                        var pic = p[3].Trim();
+                        if (pic.Length > 0) _artistPics[k] = pic;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "读取歌手补全记录失败：" + ex.Message);
+            }
+        }
+
+        private void AppendArtistFilled(string k, int total, string pic)
+        {
+            try
+            {
+                lock (FillFileLock)
+                {
+                    CzPaths.EnsureDir();
+                    File.AppendAllText(_artistFilledFile,
+                        k + "|" + total.ToString(CultureInfo.InvariantCulture) + "|"
+                        + DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)
+                        + "|" + (pic ?? "") + "\n",
+                        new UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "写入歌手补全记录失败：" + ex.Message);
+            }
+        }
+
+        private static async Task<JsonObject> QqGetJsonAsync(string url)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("User-Agent", QqUa);
+                req.Headers.TryAddWithoutValidation("Referer", "https://y.qq.com/");
+                using var resp = await FillHttp.SendAsync(req).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return null;
+                var txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                return JsonNode.Parse(txt.Trim()) as JsonObject;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>按歌手名在公开音源里找同名歌手（只认归一化后完全同名，避免张冠李戴）</summary>
+        private static async Task<(string Id, string Name, string Pic)?> QqFindSingerAsync(string k, string name)
+        {
+            var j = await QqGetJsonAsync("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key="
+                + Uri.EscapeDataString(name) + "&format=json&inCharset=utf-8&outCharset=utf-8").ConfigureAwait(false);
+            if (j?["data"]?["singer"]?["itemlist"] is not JsonArray list) return null;
+            foreach (var node in list)
+            {
+                if (node is not JsonObject it) continue;
+                var nm = it["name"]?.ToString() ?? "";
+                if (Norm(nm) != k) continue;
+                var id = it["id"]?.ToString() ?? "";
+                if (id.Length == 0) continue;
+                var pic = it["pic"]?.ToString() ?? "";
+                if (pic.StartsWith("http://", StringComparison.Ordinal)) pic = "https://" + pic.Substring(7);
+                return (id, nm, pic);
+            }
+            return null;
+        }
+
+        /// <summary>歌手名下全部专辑（最多 300 张，翻页拉取）</summary>
+        private static async Task<List<(string Mid, string Name)>> QqSingerAlbumsAsync(string singerId)
+        {
+            var all = new List<(string, string)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int begin = 0; begin < 300; begin += 30)
+            {
+                var j = await QqGetJsonAsync("https://c.y.qq.com/v8/fcg-bin/fcg_v8_singer_album.fcg?format=json&singerid="
+                    + Uri.EscapeDataString(singerId) + "&order=1&begin=" + begin + "&num=30" + QqFcgCommon).ConfigureAwait(false);
+                var data = j?["data"];
+                if (data == null || data["list"] is not JsonArray list || list.Count == 0) break;
+                foreach (var node in list)
+                {
+                    if (node is not JsonObject a) continue;
+                    var mid = a["albumMID"]?.ToString() ?? "";
+                    if (mid.Length == 0 || !seen.Add(mid)) continue;
+                    all.Add((mid, Clean(a["albumName"]?.ToString() ?? "")));
+                }
+                int total = 0;
+                int.TryParse(data["total"]?.ToString(), out total);
+                if (total <= 0 || begin + 30 >= total) break;
+            }
+            return all;
+        }
+
+        private static async Task<JsonArray> QqAlbumSongsAsync(string albumMid)
+        {
+            var j = await QqGetJsonAsync("https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid="
+                + Uri.EscapeDataString(albumMid) + "&format=json" + QqFcgCommon).ConfigureAwait(false);
+            return j?["data"]?["list"] as JsonArray;
+        }
+
+        /// <summary>公开搜索前 20 条里「同名歌手」的曲目名次 → 折算热度，让新补进来的歌也能按热门排前面</summary>
+        private static async Task<Dictionary<string, int>> QqArtistPopularAsync(string name, string k)
+        {
+            var map = new Dictionary<string, int>(StringComparer.Ordinal);
+            var j = await QqGetJsonAsync("https://c.y.qq.com/soso/fcgi-bin/search_cp?w="
+                + Uri.EscapeDataString(name) + "&format=json&n=20&p=1").ConfigureAwait(false);
+            if (j?["data"]?["song"]?["list"] is not JsonArray list) return map;
+            int rank = 0;
+            foreach (var node in list)
+            {
+                if (node is JsonObject s)
+                {
+                    var tn = CatalogKeys.TitleNorm(StripHtml(s["songname"]?.ToString() ?? ""));
+                    if (tn.Length > 0 && s["singer"] is JsonArray singers)
+                    {
+                        foreach (var sn in singers)
+                        {
+                            if (Norm(sn?["name"]?.ToString() ?? "") != k) continue;
+                            if (!map.ContainsKey(tn)) map[tn] = Math.Max(600, 1600 - rank * 40);
+                            break;
+                        }
+                    }
+                }
+                rank++;
+            }
+            return map;
+        }
+
+        private async Task<ArtistFillResult> FillArtistCoreAsync(string k, string name, bool force)
+        {
+            var result = new ArtistFillResult();
+            if (!force && _artistFilled.TryGetValue(k, out var mark)
+                && (DateTime.UtcNow - mark.At).TotalDays < 30)
+            {
+                result.Cached = true;
+                lock (_lock)
+                {
+                    EnsureArtistIndexLocked();
+                    if (_artistRows.TryGetValue(k, out var cur)) result.Total = cur.Count;
+                }
+                if (_artistPics.TryGetValue(k, out var pic0)) result.SingerPic = pic0;
+                return result;
+            }
+
+            var singer = await QqFindSingerAsync(k, name).ConfigureAwait(false);
+            if (singer == null)
+            {
+                result.Error = "公开音源里没有找到这位歌手";
+                return result;
+            }
+            result.SingerName = singer.Value.Name;
+            result.SingerPic = singer.Value.Pic;
+            if (result.SingerPic.Length > 0) _artistPics[k] = result.SingerPic;
+
+            var albums = await QqSingerAlbumsAsync(singer.Value.Id).ConfigureAwait(false);
+            if (albums.Count == 0)
+            {
+                result.Error = "这位歌手在公开音源里没有可读取的专辑";
+                return result;
+            }
+
+            // 并发抓专辑曲目：6 路并发 + 总预算 8 秒，宁可少几首也不让页面干等
+            var lists = new JsonArray[albums.Count];
+            var sw = Stopwatch.StartNew();
+            int next = -1;
+            int workers = Math.Min(6, albums.Count);
+            var tasks = new List<Task>(workers);
+            for (int w = 0; w < workers; w++)
+            {
+                tasks.Add(Task.Run(async () =>
+                {
+                    while (true)
+                    {
+                        int i = Interlocked.Increment(ref next);
+                        if (i >= albums.Count || sw.ElapsedMilliseconds > 8000) break;
+                        lists[i] = await QqAlbumSongsAsync(albums[i].Mid).ConfigureAwait(false);
+                    }
+                }));
+            }
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            var pop = await QqArtistPopularAsync(name, k).ConfigureAwait(false);
+
+            var candidates = new List<Row>();
+            var byTitle = new Dictionary<string, int>(StringComparer.Ordinal);
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < albums.Count; i++)
+            {
+                var list = lists[i];
+                if (list == null) continue;
+                foreach (var node in list)
+                {
+                    if (node is not JsonObject s) continue;
+                    var title = Clean(StripHtml(s["songname"]?.ToString() ?? s["songorig"]?.ToString() ?? ""));
+                    if (title.Length == 0 || !Regex.IsMatch(title, @"[\p{L}\p{N}]")) continue;
+                    if (FillNoiseRe.IsMatch(title)) continue;
+                    int sec = 0;
+                    int.TryParse(s["interval"]?.ToString(), out sec);
+                    if (sec < 10 || sec > 3600) continue;
+                    var names = new List<string>();
+                    if (s["singer"] is JsonArray singers)
+                    {
+                        foreach (var sn in singers)
+                        {
+                            var nm = Clean(sn?["name"]?.ToString() ?? "");
+                            if (nm.Length > 0) names.Add(nm);
+                        }
+                    }
+                    if (names.Count == 0) continue;
+                    bool mine = false;
+                    foreach (var nm in names) if (Norm(nm) == k) { mine = true; break; }
+                    if (!mine) continue;
+                    var author = string.Join(" / ", names);
+                    var album = Clean(s["albumname"]?.ToString() ?? "");
+                    if (album.Length == 0) album = albums[i].Name;
+                    int heat = 500;
+                    var tn = CatalogKeys.TitleNorm(title);
+                    if (tn.Length == 0) continue;
+                    if (pop.TryGetValue(tn, out int ph) && ph > heat) heat = ph;
+                    var line = string.Join('|', title, author, album,
+                        sec.ToString(CultureInfo.InvariantCulture), heat.ToString(CultureInfo.InvariantCulture));
+                    var row = Parse(line, true);
+                    if (row == null) continue;
+                    // 同一位歌手同名曲目只留一条：正式版优先，版本版仅在没有正式版时保留
+                    if (byTitle.TryGetValue(tn, out int ci))
+                    {
+                        var kept = candidates[ci];
+                        if (!FillVersionRe.IsMatch(title) && FillVersionRe.IsMatch(kept.Title)) candidates[ci] = row;
+                        continue;
+                    }
+                    var key = row.NT + "|" + (row.NAParts.Length > 0 ? row.NAParts[0] : row.NA);
+                    if (!seenKeys.Add(key)) continue;
+                    byTitle[tn] = candidates.Count;
+                    candidates.Add(row);
+                }
+            }
+
+            var addedRows = new List<Row>();
+            int total = 0;
+            lock (_lock)
+            {
+                foreach (var row in candidates)
+                {
+                    bool exists = false;
+                    foreach (var a in row.NAParts)
+                    {
+                        if (_keys.Contains(row.NT + "|" + a)) { exists = true; break; }
+                    }
+                    if (exists) continue;
+                    if (AddLocked(row)) addedRows.Add(row);
+                }
+                if (addedRows.Count > 0)
+                {
+                    _artistBuilt = false;
+                    _artistRows.Clear();
+                    _artistNames.Clear();
+                    _idBuilt = false;
+                    _byId.Clear();
+                }
+                EnsureArtistIndexLocked();
+                if (_artistRows.TryGetValue(k, out var cur)) total = cur.Count;
+            }
+            if (addedRows.Count > 0) PersistFallback(addedRows);
+
+            result.Added = addedRows.Count;
+            result.Total = total;
+            _artistFilled[k] = new ArtistFillMark { Total = total, At = DateTime.UtcNow };
+            AppendArtistFilled(k, total, result.SingerPic);
+            return result;
+        }
+
+        private Task<ArtistFillResult> FillArtistAsync(string k, string name, bool force)
+        {
+            var task = _fillTasks.GetOrAdd(k, _ => FillArtistCoreAsync(k, name, force));
+            return AwaitFillAsync(k, task);
+        }
+
+        private async Task<ArtistFillResult> AwaitFillAsync(string k, Task<ArtistFillResult> task)
+        {
+            try
+            {
+                return await task.ConfigureAwait(false);
+            }
+            finally
+            {
+                _fillTasks.TryRemove(new KeyValuePair<string, Task<ArtistFillResult>>(k, task));
+            }
+        }
+
         public async Task<bool> HandleAsync(CzRequest req, string path, CzResponse res)
         {
             if (!path.StartsWith("/api/index/", StringComparison.Ordinal)) return false;
@@ -802,6 +1149,51 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
                 return true;
             }
+            if (sub == "artist-fill")
+            {
+                var name = req.Q("name", "").Trim();
+                var k = Norm(name);
+                if (k.Length == 0)
+                {
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = false, ["code"] = -1, ["message"] = "缺少歌手名"
+                    }.ToJsonString(JsonOpts));
+                    return true;
+                }
+                var force = req.Q("force", "0") == "1";
+                ArtistFillResult fr;
+                try
+                {
+                    fr = await FillArtistAsync(k, name, force).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    CzLog.Error("warn", "index", "歌手补全失败：" + name + "：" + ex.Message);
+                    fr = new ArtistFillResult { Error = ex.Message };
+                }
+                if (fr.Error.Length > 0 && fr.Total == 0 && fr.Added == 0)
+                {
+                    res.SetJson(new JsonObject
+                    {
+                        ["ok"] = false, ["code"] = -1,
+                        ["message"] = fr.Error, ["name"] = name, ["added"] = 0
+                    }.ToJsonString(JsonOpts));
+                    return true;
+                }
+                res.SetJson(new JsonObject
+                {
+                    ["ok"] = true, ["code"] = 0,
+                    ["name"] = name,
+                    ["singerName"] = fr.SingerName,
+                    ["cover"] = fr.SingerPic,
+                    ["added"] = fr.Added,
+                    ["total"] = fr.Total,
+                    ["cached"] = fr.Cached,
+                    ["message"] = fr.Error
+                }.ToJsonString(JsonOpts));
+                return true;
+            }
             if (sub == "artists")
             {
                 var kw = req.Q("keyword", "").Trim();
@@ -874,10 +1266,12 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
                 else
                 {
+                    var pic = _artistPics.TryGetValue(Norm(name), out var pc) ? pc : "";
                     res.SetJson(new JsonObject
                     {
                         ["ok"] = true, ["code"] = 0,
                         ["id"] = name, ["name"] = disp,
+                        ["cover"] = pic,
                         ["total"] = total, ["offset"] = offset,
                         ["list"] = arr, ["source"] = "index"
                     }.ToJsonString(JsonOpts));

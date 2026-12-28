@@ -846,6 +846,26 @@ namespace OrangeJuiceMusic.Engine
                     && (first["title"]?.ToString() ?? "").Contains("烦恼歌") && author.Contains("张学友");
             });
 
+            await Check("索引：稀疏歌手按需补全全部作品（薇小薇 → 全部专辑曲目）", async () =>
+            {
+                var name = Uri.EscapeDataString("薇小薇");
+                var before = await GetJson(http, baseUrl + "api/index/artist-songs?name=" + name + "&n=500");
+                var fill = await GetJson(http, baseUrl + "api/index/artist-fill?name=" + name);
+                var after = await GetJson(http, baseUrl + "api/index/artist-songs?name=" + name + "&n=500");
+                var list = after?["list"] as JsonArray;
+                var n = list?.Count ?? 0;
+                bool hasNoise = false;
+                if (list != null)
+                    foreach (var x in list)
+                        if ((x?["title"]?.ToString() ?? "").Contains("伴奏")) hasNoise = true;
+                Console.WriteLine("    补全前=" + (before?["total"] ?? 0) + " 补全后=" + n
+                    + " added=" + fill?["added"] + " cached=" + fill?["cached"]
+                    + " 封面=" + ((after?["cover"]?.ToString() ?? "").Length > 0));
+                return fill?["ok"]?.GetValue<bool>() == true
+                    && after?["ok"]?.GetValue<bool>() == true
+                    && n >= 5 && !hasNoise;
+            });
+
             Console.WriteLine();
             Console.WriteLine($"通过 {_pass} / {_pass + _fail}");
             return _fail == 0 ? 0 : 1;

@@ -5745,6 +5745,39 @@ async function openArtist(src, id, fallback) {
   if (pdState.list.length) pdState.count = pdState.list.length;
   renderPdHead();
   renderSimple($('#pdList'), pdState.list, r.message || '这个歌手暂时没有可播放的歌曲');
+  // 索引里只有零星几首的歌手（长尾/只有一首上榜歌）：按需从公开音源补全名下全部专辑曲目，
+  // 补完自动刷新列表；结果后端缓存 30 天，二次打开直接带全量列表回来。
+  if (src === 'catalog' && r && r.ok !== false && (r.total || 0) < 80) fillIndexArtist(id);
+}
+
+/* 索引歌手页按需补全：把该歌手在公开音源里的全部曲目并进索引（后端 /api/index/artist-fill） */
+let fillSeq = 0;
+async function fillIndexArtist(name) {
+  const mySeq = ++fillSeq;
+  const before = (pdState.list || []).length;
+  const alive = () => mySeq === fillSeq && pdState.kind === 'artist' && String(pdState.id) === String(name);
+  pdState.desc = '索引里只有 ' + before + ' 首，正在从公开音源补全该歌手全部歌曲…';
+  renderPdHead();
+  const r = await api('/api/index/artist-fill?name=' + encodeURIComponent(name)).catch(() => null);
+  if (!alive()) return;
+  if (!r || !r.ok) { pdState.desc = ''; renderPdHead(); return; }
+  if (r.cover && !pdState.cover) pdState.cover = r.cover;
+  if (r.added > 0 || (r.total || 0) > before) {
+    const r2 = await api('/api/index/artist-songs?n=500&name=' + encodeURIComponent(name)).catch(() => null);
+    if (!alive()) return;
+    if (r2 && r2.ok) {
+      pdState.list = (r2.list || []).map(indexSong);
+      pdState.count = pdState.list.length;
+      pdState.desc = pdState.list.length > before
+        ? '已从公开音源补全至 ' + pdState.list.length + ' 首'
+        : '';
+      renderPdHead();
+      renderSimple($('#pdList'), pdState.list, '这个歌手暂时没有可播放的歌曲');
+      return;
+    }
+  }
+  pdState.desc = '';
+  renderPdHead();
 }
 
 /* 收藏 / 取消收藏搜索出来的歌单（按来源归到「网易云歌单」或「QQ 音乐歌单」分类） */
