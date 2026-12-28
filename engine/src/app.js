@@ -4142,29 +4142,30 @@ async function fetchChartPools(chartName) {
     return { qq, nc };
   } catch (e) { return empty; }
 }
-/* 按配比拼榜单：QQ 30 + 网易云 30（交替）+ 曲库 20。任何一路不够由其它来源补，最后才用曲库补。 */
-function composeChartList(pools, catalogList) {
+/* 按配比拼榜单：QQ 30 + 网易云 30（交替）+ 曲库 20。任何一路不够由其它来源补，最后才用曲库补。
+ * target 可传（例如发现页「榜单歌曲」三个小列表只要 20 首）。 */
+function composeChartList(pools, catalogList, target) {
+  const T = target || CHART_TARGET;
   const qqPool = (pools && pools.qq) || [];
   const ncPool = (pools && pools.nc) || [];
   const catPool = (catalogList || []).filter(x => x && x.id);
   const seenIds = new Set(), seenKeys = new Set();
   const qq = [], nc = [], cat = [];
   // 先取 QQ、网易云（互相去重），再取曲库（与前面去重）
-  takeChartSongs(qqPool, 'qq', CHART_TARGET.qq, seenIds, seenKeys, qq);
-  takeChartSongs(ncPool, 'nc', CHART_TARGET.nc, seenIds, seenKeys, nc);
-  takeChartSongs(catPool, 'catalog', CHART_TARGET.catalog, seenIds, seenKeys, cat);
-  // 还不够 80 首 → 放宽各源上限再补（还是先 QQ/网易云，再曲库）
+  takeChartSongs(qqPool, 'qq', T.qq, seenIds, seenKeys, qq);
+  takeChartSongs(ncPool, 'nc', T.nc, seenIds, seenKeys, nc);
+  takeChartSongs(catPool, 'catalog', T.catalog, seenIds, seenKeys, cat);
+  // 还不够总数 → 放宽各源上限再补（还是先 QQ/网易云，再曲库）
   let total = qq.length + nc.length + cat.length;
-  if (total < CHART_TARGET.total) {
-    if (qq.length < qqPool.length) total += takeChartSongs(qqPool, 'qq', CHART_TARGET.total - total, seenIds, seenKeys, qq);
-    if (total < CHART_TARGET.total) total += takeChartSongs(ncPool, 'nc', CHART_TARGET.total - total, seenIds, seenKeys, nc);
-    if (total < CHART_TARGET.total) total += takeChartSongs(catPool, 'catalog', CHART_TARGET.total - total, seenIds, seenKeys, cat);
+  if (total < T.total) {
+    if (qq.length < qqPool.length) total += takeChartSongs(qqPool, 'qq', T.total - total, seenIds, seenKeys, qq);
+    if (total < T.total) total += takeChartSongs(ncPool, 'nc', T.total - total, seenIds, seenKeys, nc);
+    if (total < T.total) total += takeChartSongs(catPool, 'catalog', T.total - total, seenIds, seenKeys, cat);
   }
-  // 混排：前半段 QQ/网易云交替（大头），曲库穿插在中后段
+  // 混排：QQ/网易云交替在前，每 5 首里插 1 首曲库（保证「QQ/网易云占大头」而不是全挤前面）
   const out = [];
   let qi = 0, ni = 0, ci = 0;
-  while (out.length < CHART_TARGET.total && (qi < qq.length || ni < nc.length || ci < cat.length)) {
-    // 每个 5 首里插 1 首曲库（保证「QQ/网易云占大头」而不是全挤前面）
+  while (out.length < T.total && (qi < qq.length || ni < nc.length || ci < cat.length)) {
     const step = out.length;
     const wantCatalog = (step % 5 === 4) && ci < cat.length;
     if (wantCatalog) { out.push(cat[ci++]); continue; }
@@ -4174,6 +4175,9 @@ function composeChartList(pools, catalogList) {
   }
   return out;
 }
+/* 发现页「榜单歌曲」三个小列表（热歌榜/新歌榜/飙升榜）的配比：每列 20 首，
+ * QQ 8 + 网易云 8（大头 80%）+ 曲库 4。 */
+const DISC_PANE_TARGET = { qq: 8, nc: 8, catalog: 4, total: 20 };
 
 async function openCatalogPlaylist(id, fallback) {
   const f = fallback || {};
@@ -4942,11 +4946,23 @@ async function loadDiscoverMix() {
     if (charts.length || hotList.length || newList.length || riseList.length) {
       _discCatTries = 0;
       window._charts = charts;
-      window._hot = hotList; window._newlist = newList; window._popular = riseList;
       renderChartCards(rank, charts);
-      if (hot) { if (hotList.length) renderSimple(hot, hotList.slice(0, 20), '暂无歌曲'); else hot.innerHTML = '<div class="empty">暂无歌曲</div>'; }
-      if (newList.length) renderSimple(nw, newList.slice(0, 20), '暂无新歌'); else nw.innerHTML = '<div class="empty">暂无新歌</div>';
-      if (riseList.length) renderSimple(pop, riseList.slice(0, 20), '暂无飙升歌曲'); else pop.innerHTML = '<div class="empty">暂无飙升歌曲</div>';
+      /* 「榜单歌曲」三个 tab 也按「QQ 8 + 网易云 8（大头）+ 曲库 4」重组（跟榜单详情页同一套逻辑）。
+       * 免登录榜单接口拉不到就退回纯曲库 20 首，列表不空。 */
+      const [hotPools, newPools, risePools] = await Promise.all([
+        hotList.length ? fetchChartPools('热歌榜') : null,
+        newList.length ? fetchChartPools('新歌榜') : null,
+        riseList.length ? fetchChartPools('飙升榜') : null,
+      ]);
+      const hotMix = hotList.length ? composeChartList(hotPools, hotList, DISC_PANE_TARGET) : [];
+      const newMix = newList.length ? composeChartList(newPools, newList, DISC_PANE_TARGET) : [];
+      const riseMix = riseList.length ? composeChartList(risePools, riseList, DISC_PANE_TARGET) : [];
+      window._hot = hotMix.length ? hotMix : hotList;
+      window._newlist = newMix.length ? newMix : newList;
+      window._popular = riseMix.length ? riseMix : riseList;
+      if (hot) { if (window._hot.length) renderSimple(hot, window._hot.slice(0, 20), '暂无歌曲'); else hot.innerHTML = '<div class="empty">暂无歌曲</div>'; }
+      if (window._newlist.length) renderSimple(nw, window._newlist.slice(0, 20), '暂无新歌'); else nw.innerHTML = '<div class="empty">暂无新歌</div>';
+      if (window._popular.length) renderSimple(pop, window._popular.slice(0, 20), '暂无飙升歌曲'); else pop.innerHTML = '<div class="empty">暂无飙升歌曲</div>';
       setDiscTab(discTab);
       return;
     }
