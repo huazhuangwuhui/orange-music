@@ -250,7 +250,9 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (r.NA == first) score += 80;
             else if (r.NAParts.Any(a => a == first)) score += 60;
             else if (r.NA.Contains(first, StringComparison.Ordinal)) score += 15;
-            if (r.NL.Contains(first, StringComparison.Ordinal)) score += 4;
+            // 专辑名加分只在「歌名/歌手都没命中」时才算，否则「专辑名恰好等于歌名」的翻唱会凭这 4 分压过原唱（如《吻得太逼真》半吨兄弟压张敬轩）
+            if (!r.NT.Contains(first, StringComparison.Ordinal) && !r.NA.Contains(first, StringComparison.Ordinal)
+                && r.NL.Contains(first, StringComparison.Ordinal)) score += 4;
             if (r.NT.Contains("串烧") || r.NL.Contains("COVER合集") || r.NL.Contains("cover合集")) score -= 30;
             if (r.Live) score += 2; // 同分下让刚实时补回的正式版本优先露出
             return score;

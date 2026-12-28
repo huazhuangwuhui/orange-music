@@ -7,7 +7,7 @@
 
   <Identity Name="OrangeJuiceMusic.ChengzhiMusic"
             Publisher="CN=Orange Juice Music"
-            Version="1.12.0.52"
+            Version="1.12.0.53"
             ProcessorArchitecture="x64" />
 
   <Properties>
