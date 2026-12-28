@@ -1436,7 +1436,10 @@ namespace OrangeJuiceMusic.Engine.Sources
             foreach (var t in allTracks)
             {
                 if (t == null) continue;
-                if (!HasAsianText(t.Title, t.Artist)) continue;   // 中文用户：纯英文歌（旧海外榜残留）不进推荐
+                /* 纯英文/外语歌不再一刀切砍掉（Adele、Linkin Park 这类热门英文歌完全该推）。
+                 * 改成「必须有热度/上过榜才进推荐」——把没有热度数据的冷门外语残留挡在外面，
+                 * 又不会把真正火的英文歌误伤。 */
+                if (!HasAsianText(t.Title, t.Artist) && !(t.Heat > 0) && !(t.ChartRank > 0)) continue;
                 if (t.DurationMs > 0 && t.DurationMs < 45000) continue;   // 过滤片段/试听版
                 var nt = CatalogKeys.TitleNorm(t.Title);
                 var key = !string.IsNullOrEmpty(t.Key) ? t.Key : CatalogKeys.TrackKey(t.Title, t.Artist);
