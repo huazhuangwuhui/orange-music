@@ -4079,6 +4079,73 @@ function openLocalPlaylist(p) {
   renderSimple($('#pdList'), pdState.list, '这个歌单还没有歌曲');
 }
 /* 曲库歌单 / 榜单详情：数据来自本地曲库（免登录快照），播放自动匹配B 站音源 */
+/* 排行榜（曲库榜单）追加「网易云 + QQ」的免费榜单歌：
+ * 榜单接口本身免登录（登录失效/没登录也能拉到歌），登录失效只影响能不能原平台播放
+ * （放不了会自动换源到 B 站）。拉取失败/为空就什么都不做 —— 榜单始终以曲库快照打底，不会空。
+ * 返回 Promise<Array>：成功返回外部来源的歌，失败返回 []。 */
+const CHART_EXTRA_MAP = {
+  '热歌榜': { qq: 26, nc: 3778678 },
+  '新歌榜': { qq: 27, nc: 3779629 },
+  '飙升榜': { qq: 62, nc: 19723756 },
+  // 其他曲库榜（原创榜/潮流风向榜/网络热歌榜/国风榜/中文说唱榜/ACG 榜）没有同名对外榜 → 用热歌榜补
+  '原创榜': { qq: 26, nc: 3778678 },
+  '潮流风向榜': { qq: 26, nc: 3778678 },
+  '网络热歌榜': { qq: 26, nc: 3778678 },
+  '国风榜': { qq: 26, nc: 3778678 },
+  '中文说唱榜': { qq: 26, nc: 3778678 },
+  'ACG 榜': { qq: 26, nc: 3778678 },
+  'ACG榜': { qq: 26, nc: 3778678 }
+};
+const CHART_EXTRA_PER_SRC = 15;   // 每个榜单页追加：QQ 15 + 网易云 15
+/* 歌名+歌手 归一化 key（跨平台判「同一首歌」用：曲库歌是 cat- 前缀、网易云是 nc- 前缀，
+ * 两边 id 不同但其实是同一首，只按 id 去重会把同一首歌重复放进来） */
+function chartSongKey(x) {
+  const t = String((x && x.title) || '').toLowerCase().replace(/[\s（）()【】\[\]·・\-—~!！?？'"“”‘’,，。、:：]/g, '');
+  const a = String((x && x.author) || '').toLowerCase().replace(/[\s/&、，,]/g, '');
+  return t + '|' + a;
+}
+async function fetchChartExtras(chartName, baseList) {
+  try {
+    const m = CHART_EXTRA_MAP[String(chartName || '').trim()];
+    if (!m) return [];
+    const seenIds = new Set();
+    const seenKeys = new Set();
+    (baseList || []).forEach(x => { if (!x) return; if (x.id) seenIds.add(x.id); const k = chartSongKey(x); if (k.length > 2) seenKeys.add(k); });
+    const [qqR, ncR] = await Promise.all([
+      fetchSafe(() => api('/api/qq/toplist?id=' + m.qq + '&n=' + CHART_EXTRA_PER_SRC)),
+      fetchSafe(() => api('/api/nc/toplist?id=' + m.nc)),
+    ]);
+    const out = [];
+    const take = (arr, src) => {
+      let n = 0;
+      for (const x of (arr || [])) {
+        if (n >= CHART_EXTRA_PER_SRC) break;
+        if (!x || !x.id || seenIds.has(x.id)) continue;
+        const k = chartSongKey(x);
+        if (k.length > 2 && seenKeys.has(k)) continue;   // 同一首歌（跨平台 id 不同）不重复进来
+        seenIds.add(x.id); if (k.length > 2) seenKeys.add(k);
+        out.push({ ...x, _extraSrc: src });
+        n++;
+      }
+    };
+    take((qqR && qqR.list) || [], 'qq');
+    take((ncR && (ncR.list || ncR.songs)) || [], 'nc');
+    return out;
+  } catch (e) { return []; }
+}
+/* 把追加的外部来源歌与曲库榜单正文混排：插在每 5 首后面（不打乱原榜单顺序，又能看到新歌） */
+function mixChartExtras(base, extras) {
+  if (!extras || !extras.length) return base;
+  const out = [];
+  let ei = 0;
+  for (let i = 0; i < base.length; i++) {
+    out.push(base[i]);
+    if ((i + 1) % 5 === 0 && ei < extras.length) out.push(extras[ei++]);
+  }
+  while (ei < extras.length) out.push(extras[ei++]);
+  return out;
+}
+
 async function openCatalogPlaylist(id, fallback) {
   const f = fallback || {};
   pdState = {
@@ -4091,13 +4158,27 @@ async function openCatalogPlaylist(id, fallback) {
   const r = await api('/api/catalog/playlist?id=' + encodeURIComponent(id))
     .catch(e => ({ code: -1, message: '加载失败：' + (e.message || ''), list: [] }));
   if (String(pdState.id) !== String(id)) return;   // 期间已切到别的歌单
-  pdState.list = r.list || [];
+  const baseList = r.list || [];
+  pdState.list = baseList;
   if (r.name) pdState.name = r.name;
   if (r.cover) pdState.cover = r.cover;
   if (r.desc) pdState.desc = r.desc;
   if (r.creator) pdState.creator = r.creator;
   if (r.total || r.count) pdState.count = r.total || r.count;
   renderPdHead();
+  if (!baseList.length) { renderSimple($('#pdList'), baseList, r.message || '这个歌单还没有歌曲'); return; }
+
+  // 曲库榜单（有同名 QQ/网易云榜）→ 追加一些网易云 + QQ 的歌（免登录免费接口，失败就保持原样）
+  const isChart = (window._charts || []).some(c => String(c.id) === String(id))
+    || /^pl-(hot|new|rising|original|trend|web-hot|guofeng-chart|rap|acg)$/.test(String(id));
+  if (isChart) {
+    const extras = await fetchChartExtras(r.name || pdState.name || f.name, baseList);
+    if (String(pdState.id) !== String(id)) return;   // 等接口的时候用户切走了
+    if (extras.length) {
+      pdState.list = mixChartExtras(baseList, extras);
+      renderPdHead();
+    }
+  }
   renderSimple($('#pdList'), pdState.list, r.message || '这个歌单还没有歌曲');
 }
 /* ---------- 版本显示与更新检查（GitHub Releases）---------- */
