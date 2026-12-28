@@ -363,7 +363,11 @@ namespace OrangeJuiceMusic.Engine.Sources
                 CzPaths.EnsureDir();
                 using var sw = new StreamWriter(_fallbackFile, true, new UTF8Encoding(false));
                 foreach (var r in rows)
-                    sw.WriteLine(string.Join('|', new[] { r.Title, r.Author, r.Album, r.Sec.ToString(CultureInfo.InvariantCulture) }));
+                {
+                    var cols = new List<string> { r.Title, r.Author, r.Album, r.Sec.ToString(CultureInfo.InvariantCulture) };
+                    if (r.Heat > 0) cols.Add(r.Heat.ToString(CultureInfo.InvariantCulture));
+                    sw.WriteLine(string.Join('|', cols));
+                }
                 return 1;
             }
             catch (Exception ex)
@@ -494,18 +498,31 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ================= 搜索时的实时排名校正 =================
          * 离线热度只有「歌手级」信号，遇到同名翻唱偶尔会排反（例如 TC 的《叹》压过黄龄）。
-         * 正式搜索（heat=1）时顺带拉一次 QQ 搜索前 20 条，把「同名同歌手」的名次折成加分，
-         * 只加在排序的热度值上（不动匹配分 Score）。按关键词缓存 10 分钟，失败静默回退离线热度。 */
-        private readonly ConcurrentDictionary<string, (DateTime At, Dictionary<string, int> Map)> _qqRankCache = new(StringComparer.Ordinal);
+         * 正式搜索（heat=1）时顺带拉一次 QQ 搜索前 20 条：
+         *   ① 把「同名同歌手」的名次折成加分加在排序热度上（只有第 1 名有绝对优先权，
+         *      用来压过歌手口碑分——如《下完这场雨》原唱后弦被热度高的翻唱压住）；
+         *   ② 如果 QQ 第 1 名是「歌名完全一致」的条目、但本地索引里根本没有这首歌
+         *      （如张学友《烦恼歌》：名单漏了他，索引里只有 8 首合唱），就把它补成候选并沉淀，
+         *      否则搜索只会剩下一堆翻唱（半吨兄弟/李宇春 Live 等）。
+         * 按关键词缓存 10 分钟，失败静默回退离线热度。 */
+        private sealed class QqRankInfo
+        {
+            public Dictionary<string, int> Map = new(StringComparer.Ordinal);
+            public Row Top;   // QQ 第 1 名且歌名与查询词一致（索引缺失时用于补缺）
+        }
+
+        private readonly ConcurrentDictionary<string, (DateTime At, QqRankInfo Info)> _qqRankCache = new(StringComparer.Ordinal);
         private static readonly HttpClient RankHttp = new() { Timeout = TimeSpan.FromSeconds(2.5) };
 
-        private async Task<Dictionary<string, int>> QqRankMapAsync(string kw)
+        private async Task<QqRankInfo> QqRankAsync(string kw, string[] tokens)
         {
+            var info = new QqRankInfo();
             var cacheKey = kw.Trim().ToLowerInvariant();
-            if (cacheKey.Length == 0) return new Dictionary<string, int>();
+            if (cacheKey.Length == 0) return info;
             if (_qqRankCache.TryGetValue(cacheKey, out var hit) && (DateTime.UtcNow - hit.At).TotalMinutes < 10)
-                return hit.Map;
-            var map = new Dictionary<string, int>(StringComparer.Ordinal);
+                return hit.Info;
+            var map = info.Map;
+            var wantTitles = new HashSet<string>(tokens.Select(Norm), StringComparer.Ordinal);
             try
             {
                 var url = "https://c.y.qq.com/soso/fcgi-bin/search_cp?w=" + Uri.EscapeDataString(kw.Trim())
@@ -526,19 +543,52 @@ namespace OrangeJuiceMusic.Engine.Sources
                         {
                             if (node is JsonObject s)
                             {
-                                var tn = CatalogKeys.TitleNorm(StripHtml(s["songname"]?.ToString() ?? ""));
-                                if (tn.Length > 0 && s["singer"] is JsonArray singers)
+                                var rawTitle = StripHtml(s["songname"]?.ToString() ?? "");
+                                var tn = CatalogKeys.TitleNorm(rawTitle);
+                                var singerNames = new List<string>();
+                                if (s["singer"] is JsonArray singers)
                                 {
                                     foreach (var sn in singers)
                                     {
-                                        var nm = CatalogKeys.Loose(sn?["name"]?.ToString() ?? "");
-                                        if (nm.Length == 0) continue;
+                                        var rawName = sn?["name"]?.ToString() ?? "";
+                                        if (rawName.Trim().Length > 0) singerNames.Add(Clean(rawName));
+                                        var nm = CatalogKeys.Loose(rawName);
+                                        if (nm.Length == 0 || tn.Length == 0) continue;
                                         var k = tn + "|" + nm;
                                         if (!map.ContainsKey(k)) map[k] = Math.Max(0, 800 - rank * 35);
                                     }
                                 }
+                                // 第 1 名有绝对优先权：原唱/权威版本 > 一切翻唱（含离线歌手口碑分造成的误判）
+                                if (rank == 0 && tn.Length > 0 && wantTitles.Contains(tn) && singerNames.Count > 0
+                                    && info.Top == null)
+                                {
+                                    int sec = 0;
+                                    int.TryParse(s["interval"]?.ToString(), out sec);
+                                    var album = Clean(s["albumname"]?.ToString() ?? "");
+                                    if (sec >= 10 && sec <= 3600)
+                                    {
+                                        var line = string.Join('|', Clean(rawTitle), string.Join(" / ", singerNames),
+                                            album, sec.ToString(CultureInfo.InvariantCulture));
+                                        var row = Parse(line, false);
+                                        if (row != null) info.Top = row;
+                                    }
+                                }
                             }
                             rank++;
+                        }
+                        // 第 1 名的加分改为固定高档：确保它压过任何靠歌手口碑/曲库规模攒出来的离线热度
+                        var first = list.Count > 0 ? list[0] as JsonObject : null;
+                        if (first != null && first["singer"] is JsonArray firstSingers)
+                        {
+                            var ftn = CatalogKeys.TitleNorm(StripHtml(first["songname"]?.ToString() ?? ""));
+                            if (ftn.Length > 0)
+                            {
+                                foreach (var sn in firstSingers)
+                                {
+                                    var nm = CatalogKeys.Loose(sn?["name"]?.ToString() ?? "");
+                                    if (nm.Length > 0) map[ftn + "|" + nm] = 3200;
+                                }
+                            }
                         }
                     }
                 }
@@ -550,9 +600,9 @@ namespace OrangeJuiceMusic.Engine.Sources
             if (map.Count > 0)
             {
                 if (_qqRankCache.Count > 400) _qqRankCache.Clear();
-                _qqRankCache[cacheKey] = (DateTime.UtcNow, map);
+                _qqRankCache[cacheKey] = (DateTime.UtcNow, info);
             }
-            return map;
+            return info;
         }
 
         public async Task<bool> HandleAsync(CzRequest req, string path, CzResponse res)
@@ -642,11 +692,44 @@ namespace OrangeJuiceMusic.Engine.Sources
                 int page = Math.Clamp(req.QInt("page", 1), 1, 500);
                 int skip = sub == "search" ? (page - 1) * limit : 0;
                 // 正式搜索（heat=1）额外拉一次 QQ 排名做同名纠偏；联想下拉不带 heat，保持纯离线毫秒级
-                Dictionary<string, int> boost = null;
+                QqRankInfo qrank = null;
                 if (sub == "search" && req.Q("heat", "0") == "1" && tokens.Length > 0)
-                    boost = await QqRankMapAsync(kw);
+                    qrank = await QqRankAsync(kw, tokens);
+                var boost = qrank?.Map;
                 List<Row> local;
                 lock (_lock) local = SearchLocked(tokens, scope, mode, sub == "fallback" ? Math.Max(limit * 3, 300) : limit, skip, boost);
+
+                // 索引缺失的原唱补缺：QQ 第 1 名是同名条目但本地索引里没有（如张学友《烦恼歌》）→ 补进候选并沉淀
+                if (qrank?.Top != null && sub == "search" && skip == 0)
+                {
+                    var top = qrank.Top;
+                    var key = top.NT + "|" + (top.NAParts.Length > 0 ? top.NAParts[0] : top.NA);
+                    bool added = false;
+                    lock (_lock)
+                    {
+                        if (!_keys.Contains(key))
+                        {
+                            top.Heat = Math.Max(top.Heat, 1500);   // 基准热度：之后离线也压得住同名翻唱
+                            added = AddLocked(top);
+                            if (added)
+                            {
+                                _artistBuilt = false;
+                                _artistRows.Clear();
+                                _artistNames.Clear();
+                                _idBuilt = false;
+                                _byId.Clear();
+                            }
+                        }
+                    }
+                    if (added)
+                    {
+                        PersistFallback(new[] { top });
+                        local = local.Concat(new[] { top })
+                            .OrderByDescending(r => Score(r, tokens, scope, mode))
+                            .ThenByDescending(r => r.Heat + BoostOf(r, boost))
+                            .Take(limit).ToList();
+                    }
+                }
 
                 if (sub == "search" || (sub == "fallback" && tokens.Length > 0 && req.Q("live", "1") != "0"))
                 {

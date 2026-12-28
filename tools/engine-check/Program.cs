@@ -834,6 +834,18 @@ namespace OrangeJuiceMusic.Engine
                 return p?["ok"]?.GetValue<bool>() == true && list != null && list.Count > 0 && hasHeat;
             });
 
+            await Check("索引：原唱缺失时按实时第 1 名补缺（烦恼歌 → 张学友排第一）", async () =>
+            {
+                var p = await GetJson(http, baseUrl + "api/index/search?keyword="
+                    + Uri.EscapeDataString("烦恼歌") + "&n=5&heat=1");
+                var list = p?["list"] as JsonArray;
+                var first = list != null && list.Count > 0 ? list[0] as JsonObject : null;
+                var author = first?["author"]?.ToString() ?? "";
+                Console.WriteLine("    首条=" + first?["title"] + " - " + author + " heat=" + first?["heat"]);
+                return p?["ok"]?.GetValue<bool>() == true && first != null
+                    && (first["title"]?.ToString() ?? "").Contains("烦恼歌") && author.Contains("张学友");
+            });
+
             Console.WriteLine();
             Console.WriteLine($"通过 {_pass} / {_pass + _fail}");
             return _fail == 0 ? 0 : 1;
