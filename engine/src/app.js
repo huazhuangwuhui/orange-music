@@ -4721,6 +4721,12 @@ function discoverMode() {
 async function fetchSafe(fn) {
   try { const r = await fn(); return r || null; } catch (e) { return null; }
 }
+/* 带超时的 fetchSafe：传入 signal 给 api()，超时就中止，避免某个慢源把整轮搜索拖到好几秒 */
+function fetchWithTimeout(fn, ms = 8000) {
+  const ctl = new AbortController();
+  const tid = setTimeout(() => { try { ctl.abort(); } catch (_) {} }, ms);
+  return fetchSafe(() => fn(ctl.signal)).then(r => { clearTimeout(tid); return r; }, () => { clearTimeout(tid); return null; });
+}
 
 /* ============ 每日推荐：渲染与交互 ============ */
 let _dailyRecList = [];   // 当前渲染在页面上的推荐列表（供点击播放取列表）
@@ -5281,27 +5287,42 @@ async function doSearchMix(kw, isFirst, page) {
     updateLoadMore('#searchMore', (window._searchResults || []).length, '条');
   }
 
-  const [catalog, qq, nc, bili] = await Promise.all([
-    mixState.more.catalog ? fetchSafe(() => api('/api/index/search?keyword=' + kw + '&page=' + pg + '&n=20&heat=1')) : null,
-    mixState.more.qq ? fetchSafe(() => api('/api/qq/search?keyword=' + kw + '&page=' + pg)) : null,
-    mixState.more.nc ? fetchSafe(() => api('/api/nc/search?keyword=' + kw + '&page=' + pg)) : null,
-    mixState.more.bili ? fetchSafe(() => api('/api/search?keyword=' + kw + '&page=' + pg)) : null
-  ]);
+  // 四路各自回来就并入并重绘：索引（毫秒级）先出，不再被网易云（偶尔 2s+）/QQ/B 站拖住整页
+  const SRC_LABEL = { catalog: '索引曲库', qq: 'QQ 音乐', nc: '网易云', bili: 'B 站' };
+  const done = { catalog: false, qq: false, nc: false, bili: false };
+  const paint = () => {
+    if (mySeq !== mixReqSeq) return;
+    const total = (mixState.catalog || []).length + (mixState.qq || []).length
+      + (mixState.nc || []).length + (mixState.bili || []).length;
+    if (!total) return;
+    if (!renderMixColumns()) return;
+    const pending = ['catalog', 'qq', 'nc', 'bili'].filter(k => !done[k]);
+    $('#searchSub').textContent = pending.length
+      ? '搜索「' + (searchKeyword || '') + '」· 已出 ' + total + ' 首，正在补充 ' + pending.map(k => SRC_LABEL[k]).join(' / ') + '…'
+      : '搜索「' + (searchKeyword || '') + '」· 共 ' + total + ' 首（索引曲库 '
+        + mixState.catalog.length + ' / QQ 音乐 ' + mixState.qq.length + ' / 网易云 ' + mixState.nc.length
+        + ' / B 站 ' + mixState.bili.length + '）';
+  };
+  await Promise.all([
+    ['catalog', sig => api('/api/index/search?keyword=' + kw + '&page=' + pg + '&n=20&heat=1', { signal: sig })],
+    ['qq', sig => api('/api/qq/search?keyword=' + kw + '&page=' + pg, { signal: sig })],
+    ['nc', sig => api('/api/nc/search?keyword=' + kw + '&page=' + pg, { signal: sig })],
+    ['bili', sig => api('/api/search?keyword=' + kw + '&page=' + pg, { signal: sig })]
+  ].map(([k, fn]) => {
+    if (!mixState.more[k]) { done[k] = true; return Promise.resolve(); }
+    return fetchWithTimeout(fn, 8000).then(r => {
+      if (mySeq !== mixReqSeq) return;
+      done[k] = true;
+      const list = k === 'catalog' ? (((r && r.list) || []).map(indexSong))
+        : k === 'qq' ? ((r && (r.list || r.songs)) || [])
+        : ((r && r.list) || []);
+      if (list.length) mixState[k] = mixState[k].concat(list);
+      else mixState.more[k] = false;   // 本页没返回数据 → 该源不再有更多
+      paint();
+    });
+  }));
 
   if (mySeq !== mixReqSeq) return;   // 期间已有更新的搜索请求，丢弃这次旧响应（否则结果会重复叠加）
-
-  const got = {
-    // 本地这一路已换成 31 万首离线索引（歌名/歌手干净、覆盖全）；点播仍走 B 站换源匹配
-    catalog: ((catalog && catalog.list) || []).map(indexSong),
-    qq: (qq && (qq.list || qq.songs)) || [],
-    nc: (nc && nc.list) || [],
-    bili: (bili && bili.list) || []
-  };
-  // 每个源本页没返回数据 → 该源不再有更多
-  ['catalog', 'qq', 'nc', 'bili'].forEach(k => {
-    if (got[k].length) mixState[k] = mixState[k].concat(got[k]);
-    else mixState.more[k] = false;
-  });
   srchMore = mixState.more.catalog || mixState.more.qq || mixState.more.nc || mixState.more.bili;
 
   if (!renderMixColumns()) {
@@ -5922,6 +5943,9 @@ function leaveForSearch() {
 function runSearch(kw, closePanel = true) {
   kw = String(kw || '').trim();
   if (!kw) return;
+  // 取消「边打字边刷新」与联想的防抖，避免回车后 450ms 又整轮重搜一次（4 路请求翻倍）
+  clearTimeout(sgLiveTimer);
+  clearTimeout(sgTimer);
   $('#searchInput').value = kw;
   searchKeyword = kw;
   addSearchHistory(kw);

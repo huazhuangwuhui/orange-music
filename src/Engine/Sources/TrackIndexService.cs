@@ -512,7 +512,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         }
 
         private readonly ConcurrentDictionary<string, (DateTime At, QqRankInfo Info)> _qqRankCache = new(StringComparer.Ordinal);
-        private static readonly HttpClient RankHttp = new() { Timeout = TimeSpan.FromSeconds(2.5) };
+        private static readonly HttpClient RankHttp = new() { Timeout = TimeSpan.FromSeconds(1.2) };
 
         private async Task<QqRankInfo> QqRankAsync(string kw, string[] tokens)
         {
