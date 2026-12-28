@@ -1328,8 +1328,13 @@ async function playSong(song, list, index) {
   // 立刻离开 MV 页，避免新歌解析的那几百毫秒里还盯着旧 MV 画面
   // 注意：首页视图名是 'discover'，不是 'home'（写错会导致 go() 直接 return，页面卡在 MV）
   if (fromMv) go('discover', false);
+  // 记下"传进来的这张列表"是不是跟当前队列同一批歌（同一批 = 只是切歌，不算换队列）
+  const sameList = !!(list && list.length && list.length === queue.length &&
+    list.every((s, k) => s && queue[k] && s.id === queue[k].id));
   if (list && list.length) { queue = Array.prototype.slice.call(list); qIndex = index == null ? queue.findIndex(s => s.id === song.id) : index; }
   else if (qIndex < 0 || !queue[qIndex] || queue[qIndex].id !== song.id) { queue = [song]; qIndex = 0; }
+  // 换了一张完全不同的列表（换歌单/换榜单）→ 旧的随机历史不再对应这条时间线，清掉
+  if (!sameList && list && list.length) clearShuffleHistory();
   // 切歌前先把上一首的播放结果结算掉，否则"听到一半切掉"这条信号会丢
   settleTrack(false);
   /* 换歌：先把上一首的声音停下来、把它的地址清掉。
@@ -1760,6 +1765,8 @@ async function next(manual = true) {
   if (wasMv) mvFollow = true;              // 在 MV 页切歌：新歌有 MV 就跟过去
   let i = qIndex + 1;
   if (mode === 2) {
+    // 随机跳转前先把"当前这首"记进历史栈，这样「上一首」能回到它
+    if (current && current.id) pushShuffleHistory(current, qIndex);
     i = Math.floor(Math.random() * queue.length);
     // 随机模式下列表第 2 项(队列短时)：绝不能随机到当前这首，否则「点了下一首却没反应」
     if (queue.length > 1) {
@@ -1827,13 +1834,51 @@ function prev() {
   const wasMv = view === 'mv';
   mvFollow = wasMv;                        // 在 MV 页切上一首：同样跟着跳
   stopVideo(true);
-  let i = qIndex - 1; if (i < 0) i = queue.length - 1;
+  let i;
+  if (mode === 2) {
+    // 随机模式：上一首 = 刚才正在播放的那首（从历史栈弹回），不是队列里它前面那首
+    i = popShuffleHistory();
+    if (i < 0) {
+      // 没有历史（刚进随机模式 / 被清过）：退回按顺序上一条，保证按钮总能切
+      i = qIndex - 1; if (i < 0) i = queue.length - 1;
+    }
+  } else {
+    i = qIndex - 1; if (i < 0) i = queue.length - 1;
+  }
   playSong(queue[i], queue, i);
 }
 /* 播放模式：0 列表循环 / 1 单曲循环 / 2 随机播放。
  * 必须落盘到 library.settings.playMode —— 以前只存在 mode 这个内存变量里，
  * 重启后回到列表循环，用户每次都得重设一遍（用户反馈过这个问题）。 */
 const MODE_NAMES = ['列表循环', '单曲循环', '随机播放'];
+
+/* ---------- 随机播放历史栈 ----------
+ * 随机模式下「下一首」是随机的，但「上一首」应该是**刚才正在播放的那首**。
+ * 之前 prev() 只会 qIndex-1（队列里它前面那首），跟播过的完全对不上。
+ * 这里记一条随机跳转的历史：随机 next 时把当前歌压栈，prev 时弹栈回去。
+ * 用 { id, index } 记，队列被改动（插播/删除）后也能按 id 找回来；
+ * 记录上限 100 条，防止无限增长。 */
+let shuffleHistory = [];   // 栈顶是"上一首"，栈底更早
+const SHUFFLE_HISTORY_MAX = 100;
+
+function pushShuffleHistory(song, idx) {
+  if (!song || !song.id) return;
+  shuffleHistory.push({ id: song.id, index: typeof idx === 'number' ? idx : -1 });
+  if (shuffleHistory.length > SHUFFLE_HISTORY_MAX) shuffleHistory.shift();
+}
+function popShuffleHistory() {
+  // 找到栈里最后一个还在队列里的歌（队列被换过的话，旧的记录作废）
+  while (shuffleHistory.length) {
+    const e = shuffleHistory.pop();
+    if (!e) continue;
+    let idx = -1;
+    if (e.index >= 0 && queue[e.index] && queue[e.index].id === e.id) idx = e.index;
+    if (idx < 0) idx = queue.findIndex(x => x && x.id === e.id);
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
+function clearShuffleHistory() { shuffleHistory = []; }
 function applyMode(next, persist) {
   mode = ((Number(next) || 0) % 3 + 3) % 3;
   setIco('#btnMode', ['repeat', 'repeat1', 'shuffle'][mode]);
