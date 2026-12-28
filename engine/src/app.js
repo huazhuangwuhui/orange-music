@@ -5714,6 +5714,7 @@ let sgTimer = null, sgSeq = 0, sgIndex = -1, sgKw = '', sgHover = false;
 let sgLiveTimer = null;        // 边打字边刷新搜索结果的防抖计时器
 let lastSearchedKw = '';       // 上一次真正执行过搜索的关键词（空则表示还没搜过）
 const sgSongs = new Map();
+const sgIdxRows = [];          // 索引联想行（data-sgidx 下标取用，点一下转成正式搜索）
 
 function searchHistory() { return Array.isArray(library.searchHistory) ? library.searchHistory : []; }
 function addSearchHistory(kw) {
@@ -5748,8 +5749,9 @@ function localMatches(kw) {
   return out.slice(0, 4);
 }
 function closeSuggest() { const p = $('#suggestPanel'); if (p) p.classList.remove('show'); sgIndex = -1; }
-function renderSuggest(kw, local, online, loading) {
+function renderSuggest(kw, local, online, loading, idx) {
   sgSongs.clear();
+  sgIdxRows.length = 0;
   let h = '';
   if (local && local.length) {
     h += '<div class="sg-head"><span>我的音乐</span></div>';
@@ -5760,6 +5762,19 @@ function renderSuggest(kw, local, online, loading) {
         '<div class="sg-main"><div class="sg-t">' + markKw(m.song.title, kw) +
         ' <span style="color:var(--sub);font-size:12px">- ' + esc(m.song.author || '') + '</span></div></div>' +
         '<span class="sg-tag">' + esc(m.tag) + '</span><span class="sg-play">▶</span></div>';
+    }).join('');
+  }
+  // 本地索引（离线 31 万首，毫秒级出，零网络请求）；点一行转成正式搜索去匹配可播放源
+  if (idx && idx.list && idx.list.length) {
+    idx.list.forEach(it => sgIdxRows.push(it));
+    h += '<div class="sg-head"><span>索引曲库</span><span class="sg-tag gray">离线 · 毫秒级</span></div>';
+    h += idx.list.map((it, i) => {
+      const meta = [it.author, it.sec ? secStr(it.sec) : ''].filter(Boolean).join(' · ');
+      return '<div class="sg-item" data-sgidx="' + i + '">' +
+        '<span class="sg-ico">♪</span>' +
+        '<div class="sg-main"><div class="sg-t">' + markKw(it.title || '', kw) +
+        (meta ? ' <span style="color:var(--sub);font-size:12px">- ' + esc(meta) + '</span>' : '') +
+        '</div></div><span class="sg-tag gray">索引</span><span class="sg-play">⌕</span></div>';
     }).join('');
   }
   h += '<div class="sg-head"><span>在线音乐</span><span class="sg-tag gray">' + (SRC_NAME[source] || 'B 站') + '</span></div>';
@@ -5805,9 +5820,19 @@ async function openSuggest() {
   // 弹出的是B 站歌曲，点进去播放的是 bvid，和 QQ 搜索结果对不上。
   const sgUrl = source === 'netease' ? '/api/nc/suggest'
     : (source === 'qq' ? '/api/qq/search' : '/api/suggest');
-  const r = await api(sgUrl + '?keyword=' + encodeURIComponent(kw));
+  // 本地索引（离线，毫秒级）与在线联想并行：索引先回来就先把「索引曲库」画出来，
+  // 不用等在线那一路；在线回来后再补上在线结果。
+  let idx = null, onR = null;
+  const pIdx = api('/api/index/search?keyword=' + encodeURIComponent(kw) + '&n=6')
+    .then(r => { if (r && r.ok && r.list && r.list.length) idx = r; });
+  const pOn = api(sgUrl + '?keyword=' + encodeURIComponent(kw))
+    .then(r => { onR = r; });
+  await Promise.race([pIdx, pOn]);
   if (seq !== sgSeq) return;
-  panel.innerHTML = renderSuggest(kw, local, ((r && r.list) || []).slice(0, 6), false);
+  if (idx) { panel.innerHTML = renderSuggest(kw, local, null, true, idx); sgIndex = -1; }
+  await Promise.all([pIdx, pOn]);
+  if (seq !== sgSeq) return;
+  panel.innerHTML = renderSuggest(kw, local, ((onR && onR.list) || []).slice(0, 6), false, idx);
   sgIndex = -1;
 }
 /* 搜索优先：把全屏歌词、MV、评论、歌单详情这些「盖在内容区上的层」全部收起，
@@ -6087,6 +6112,16 @@ function bind() {
     if (hist) { runSearch(hist.dataset.sghist); return; }
     const go2 = e.target.closest('[data-sgsearch]');
     if (go2) { runSearch(go2.dataset.sgsearch); return; }
+    const ix = e.target.closest('[data-sgidx]');
+    if (ix) {
+      const it = sgIdxRows[+ix.dataset.sgidx];
+      if (it) {
+        // 多歌手用「/、,&」串在一起，取第一位做搜索词，结果更准、搜索历史也干净
+        const first = String(it.author || '').split(/\s*[\/、,，&]\s*/).filter(Boolean)[0] || '';
+        runSearch(((it.title || '') + (first ? ' ' + first : '')).trim());
+      }
+      return;
+    }
     const row = e.target.closest('[data-sgsong]');
     if (row) {
       const s = sgSongs.get(row.dataset.sgsong);
