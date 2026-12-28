@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -37,10 +38,19 @@ namespace OrangeJuiceMusic.Engine.Sources
         private readonly Func<string> _baseUrl;
         private readonly string _seedFile;
         private readonly string _fallbackFile;
+        private readonly string _coversFile;
         private readonly object _lock = new();
         private readonly List<Row> _rows = new();
         private readonly HashSet<string> _keys = new(StringComparer.Ordinal);
         private int _builtinCount;
+        // 索引封面缓存：idx-id → 封面 URL（磁盘 index-covers.txt 持久化，空串表示本次会话已确认没有）
+        private readonly ConcurrentDictionary<string, string> _covers = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Row> _byId = new(StringComparer.Ordinal);
+        private bool _idBuilt;
+        private readonly SemaphoreSlim _coverGate = new(6);
+        private static readonly HttpClient CoverHttp = new() { Timeout = TimeSpan.FromSeconds(4) };
+        private static readonly Regex HtmlTagRe = new(@"<[^>]+>", RegexOptions.Compiled);
+        private static readonly object CoverFileLock = new();
         // 歌手反查（懒加载）：归一化歌手名 → 曲目列表 / 展示名（首次用到 /api/index/artists 或 artist-songs 时构建）
         private readonly Dictionary<string, List<Row>> _artistRows = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _artistNames = new(StringComparer.Ordinal);
@@ -58,6 +68,8 @@ namespace OrangeJuiceMusic.Engine.Sources
             CzPaths.EnsureDir();
             _seedFile = Path.Combine(CzPaths.DataDir, "index-tracks.txt");
             _fallbackFile = Path.Combine(CzPaths.DataDir, "index-fallback.txt");
+            _coversFile = Path.Combine(CzPaths.DataDir, "index-covers.txt");
+            LoadCovers();
 
             // 开发/独立引擎模式下 SeedData 未必跑过，这里兜底从随包种子目录拷一份
             if (!File.Exists(_seedFile))
@@ -110,6 +122,8 @@ namespace OrangeJuiceMusic.Engine.Sources
                 _artistBuilt = false;
                 _artistRows.Clear();
                 _artistNames.Clear();
+                _idBuilt = false;
+                _byId.Clear();
                 if (File.Exists(_fallbackFile))
                 {
                     // 实时沉淀文件较大时只保留最近 50000 行，避免无限膨胀
@@ -336,6 +350,125 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
         }
 
+        /* ================= 索引封面（按需补全 + 本地缓存） =================
+         * 索引本身只有 歌名|歌手|专辑|秒，没有封面。这里按「歌名 + 主歌手」去公开
+         * 搜索接口找同名同歌手的专辑封面（专辑 mid 拼 gtimg 封面地址），结果落盘到
+         * index-covers.txt，之后秒回，不再联网。查不到的在本次会话内也记住（空串），
+         * 避免每次渲染都重复请求。 */
+        private void LoadCovers()
+        {
+            try
+            {
+                if (!File.Exists(_coversFile)) return;
+                foreach (var line in File.ReadLines(_coversFile, Encoding.UTF8))
+                {
+                    int i = line.IndexOf('|');
+                    if (i <= 4) continue;
+                    var id = line.Substring(0, i).Trim();
+                    var url = line.Substring(i + 1).Trim();
+                    if (id.Length > 0 && url.Length > 0) _covers[id] = url;
+                }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "读取封面缓存失败：" + ex.Message);
+            }
+        }
+
+        private static void AppendCovers(IEnumerable<string> lines)
+        {
+            try
+            {
+                lock (CoverFileLock)
+                {
+                    CzPaths.EnsureDir();
+                    var file = Path.Combine(CzPaths.DataDir, "index-covers.txt");
+                    File.AppendAllLines(file, lines, new UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "写入封面缓存失败：" + ex.Message);
+            }
+        }
+
+        private void EnsureIdIndexLocked()
+        {
+            if (_idBuilt) return;
+            _byId.Clear();
+            foreach (var r in _rows) _byId[RowId(r)] = r;
+            _idBuilt = true;
+        }
+
+        private static string StripHtml(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return HtmlTagRe.Replace(s, "").Trim();
+        }
+
+        /// <summary>按歌名 + 主歌手匹配公开搜索结果的专辑封面；未匹配到返回空串</summary>
+        private async Task<string> ResolveCoverAsync(Row r)
+        {
+            var artist = CatalogKeys.PrimaryArtist(r.Author);
+            if (artist.Length == 0) artist = r.Author;
+            var kw = (r.Title + " " + artist).Trim();
+            var url = "https://c.y.qq.com/soso/fcgi-bin/search_cp?w=" + Uri.EscapeDataString(kw)
+                      + "&format=json&n=6&p=1";
+            await _coverGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
+                req.Headers.TryAddWithoutValidation("Referer", "https://y.qq.com/");
+                using var resp = await CoverHttp.SendAsync(req).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return "";
+                var txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var j = JsonNode.Parse(txt) as JsonObject;
+                var list = j?["data"]?["song"]?["list"] as JsonArray;
+                if (list == null) return "";
+                foreach (var node in list)
+                {
+                    if (node is not JsonObject s) continue;
+                    var title = StripHtml(s["songname"]?.ToString() ?? s["name"]?.ToString() ?? "");
+                    if (title.Length == 0) continue;
+                    var tn = CatalogKeys.TitleNorm(title);
+                    if (tn.Length == 0) continue;
+                    // 歌名必须同名（允许一方带后缀版本词），否则宁可不要封面也不张冠李戴
+                    if (!(tn == r.NT || tn.Contains(r.NT) || r.NT.Contains(tn))) continue;
+                    var albumMid = s["albummid"]?.ToString() ?? "";
+                    if (albumMid.Length == 0) continue;
+
+                    bool artistOk = false;
+                    if (s["singer"] is JsonArray singers)
+                    {
+                        foreach (var sn in singers)
+                        {
+                            var name = CatalogKeys.Loose(sn?["name"]?.ToString() ?? "");
+                            if (name.Length == 0) continue;
+                            foreach (var ap in r.NAParts)
+                            {
+                                if (ap.Length >= 2 && (name.Contains(ap) || ap.Contains(name))) { artistOk = true; break; }
+                            }
+                            if (artistOk) break;
+                        }
+                    }
+                    if (!artistOk) continue;
+                    return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albumMid + ".jpg";
+                }
+                return "";
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "封面补全失败：" + r.Title + " - " + r.Author + "：" + ex.Message);
+                return "";
+            }
+            finally
+            {
+                _coverGate.Release();
+            }
+        }
+
         public async Task<bool> HandleAsync(CzRequest req, string path, CzResponse res)
         {
             if (!path.StartsWith("/api/index/", StringComparison.Ordinal)) return false;
@@ -363,6 +496,53 @@ namespace OrangeJuiceMusic.Engine.Sources
                         ["fallbackFile"] = File.Exists(_fallbackFile)
                     });
                 }
+                return true;
+            }
+            if (sub == "covers")
+            {
+                var raw = req.Q("ids", "");
+                var ids = raw.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(x => x.Trim()).Where(x => x.Length > 0).Distinct().Take(40).ToList();
+                var map = new JsonObject();
+                List<Row> missing = new();
+                lock (_lock)
+                {
+                    EnsureIdIndexLocked();
+                    foreach (var id in ids)
+                    {
+                        if (_covers.TryGetValue(id, out var c))
+                        {
+                            if (!string.IsNullOrEmpty(c)) map[id] = c;
+                            continue;
+                        }
+                        if (_byId.TryGetValue(id, out var row)) missing.Add(row);
+                    }
+                }
+                if (missing.Count > 0)
+                {
+                    var results = await Task.WhenAll(
+                        missing.Select(async r => (row: r, url: await ResolveCoverAsync(r).ConfigureAwait(false))))
+                        .ConfigureAwait(false);
+                    var fresh = new List<string>();
+                    foreach (var (row, url) in results)
+                    {
+                        var id = RowId(row);
+                        if (string.IsNullOrEmpty(url))
+                        {
+                            _covers.TryAdd(id, "");   // 本次会话记住「没有封面」，不重复查
+                            continue;
+                        }
+                        _covers[id] = url;
+                        map[id] = url;
+                        fresh.Add(id + "|" + url);
+                    }
+                    if (fresh.Count > 0) AppendCovers(fresh);
+                }
+                res.SetJson(new JsonObject
+                {
+                    ["ok"] = true,
+                    ["covers"] = map
+                }.ToJsonString(JsonOpts));
                 return true;
             }
             if (sub == "search" || sub == "fallback")

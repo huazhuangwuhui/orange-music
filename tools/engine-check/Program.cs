@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Text;
@@ -802,6 +803,24 @@ namespace OrangeJuiceMusic.Engine
                     && (a1?["id"]?.ToString() ?? "").StartsWith("idx-")
                     && a1?["id"]?.ToString() != a2?["id"]?.ToString()
                     && name.Length > 0 && n > 0 && songs?["total"]?.GetValue<int>() >= n;
+            });
+
+            await Check("索引：封面补全接口可用并缓存", async () =>
+            {
+                var p = await GetJson(http, baseUrl + "api/index/search?keyword=" + Uri.EscapeDataString("晴天") + "&n=8");
+                var ids = new List<string>();
+                if (p?["list"] is JsonArray arr)
+                    foreach (var x in arr) { var id = x?["id"]?.ToString() ?? ""; if (id.Length > 0) ids.Add(id); }
+                var first = await GetJson(http, baseUrl + "api/index/covers?ids=" + Uri.EscapeDataString(string.Join(",", ids)));
+                var second = await GetJson(http, baseUrl + "api/index/covers?ids=" + Uri.EscapeDataString(string.Join(",", ids)));
+                int hit = 0;
+                if (first?["covers"] is JsonObject map)
+                    foreach (var kv in map) if (!string.IsNullOrEmpty(kv.Value?.ToString())) hit++;
+                Console.WriteLine("    取回 " + hit + "/" + ids.Count + " 张封面");
+                return p?["ok"]?.GetValue<bool>() == true && ids.Count > 0
+                    && first?["ok"]?.GetValue<bool>() == true
+                    && second?["ok"]?.GetValue<bool>() == true
+                    && hit > 0;
             });
 
             Console.WriteLine();

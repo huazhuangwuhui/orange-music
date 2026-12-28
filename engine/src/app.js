@@ -863,9 +863,10 @@ function songRow(s, i, listName) {
   const tagText = src === 'netease' ? '网易云' : (src === 'qq' ? 'QQ' : (src === 'catalog' ? (String(s.id || '').startsWith('idx-') ? '索引' : '曲库') : ''));
   const tagCls = src === 'netease' ? ' src-tag-nc' : (src === 'qq' ? ' src-tag-qq' : (src === 'catalog' ? ' src-tag-cat' : ''));
   const tag = tagText ? '<span class="src-tag' + tagCls + '">' + tagText + '</span>' : '';
+  const icAttr = (!s.pic && String(s.id || '').startsWith('idx-')) ? ' data-ic="' + esc(s.id) + '"' : '';
   return '<div class="song-row' + (playing ? ' playing' : '') + '" data-id="' + esc(s.id) + '" data-list="' + listName + '" data-i="' + i + '">' +
     '<div class="idx">' + (playing ? ico('music') : String(i + 1).padStart(2, '0')) + '</div>' +
-    '<div class="thumb"><img src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"></div>' +
+    '<div class="thumb"><img' + icAttr + ' src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"></div>' +
     '<div class="name"><span class="txt">' + esc(s.title) + '</span>' + tag + alt + '</div>' +
     '<div class="artist">' + esc(s.author) + '</div>' +
     '<div class="playnum">' + (s.play && s.play > 1000 ? fmtNum(s.play) + ' 次播放' : '') + '</div>' +
@@ -881,14 +882,16 @@ function renderSimple(el, list, emptyText) {
     + '<span class="rh-name">标题</span><span class="rh-artist">歌手</span>'
     + '<span class="rh-play"></span><span class="rh-dur">时长</span><span></span>'
     + '</div>' + list.map((s, i) => songRow(s, i, key)).join('');
+  hydrateIndexCovers(el);
 }
 function renderSongCards(el, list) {
   if (!el) return;
   if (!list || !list.length) { el.innerHTML = '<div class="empty">暂时没有内容，稍后重试</div>'; return; }
   el.innerHTML = list.slice(0, 12).map((s, i) =>
     '<div class="song-card" data-id="' + esc(s.id) + '" data-list="' + el.id + '" data-i="' + i + '">' +
-    '<div class="song-cover"><img src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"><span class="rank-badge">' + (i + 1) + '</span><span class="play-overlay">▶</span></div>' +
+    '<div class="song-cover"><img' + ((!s.pic && String(s.id || '').startsWith('idx-')) ? ' data-ic="' + esc(s.id) + '"' : '') + ' src="' + esc(pic(s.pic)) + '" onerror="this.style.opacity=0"><span class="rank-badge">' + (i + 1) + '</span><span class="play-overlay">▶</span></div>' +
     '<div class="t">' + esc(s.title) + '</div><div class="a">' + esc(s.author) + '</div></div>').join('');
+  hydrateIndexCovers(el);
 }
 
 /* 发现页「排行榜」卡片：矮卡（52px 封面 + 榜名 + 一句话描述 + 曲数），点进完整榜单 */
@@ -5138,9 +5141,10 @@ function searchRowHtml(s, gi, playingId) {
   const srcKey = s._mixSrc || 'bili';
   const meta = SEARCH_SRC_META[srcKey] || SEARCH_SRC_META.bili;
   const album = s.album || '';
+  const icAttr = (!s.pic && String(s.id || '').startsWith('idx-')) ? ' data-ic="' + esc(s.id) + '"' : '';
   return '<div class="song-row sr-row' + (playing ? ' playing' : '') + '" data-id="' + esc(s.id) + '" data-list="searchList" data-i="' + gi + '">'
     + '<div class="idx">' + (playing ? ico('music') : String(gi + 1).padStart(2, '0')) + '</div>'
-    + '<div class="thumb"><img src="' + esc(pic(s.pic)) + '" alt="" onerror="this.style.opacity=0"></div>'
+    + '<div class="thumb"><img' + icAttr + ' src="' + esc(pic(s.pic)) + '" alt="" onerror="this.style.opacity=0"></div>'
     + '<div class="name"><span class="txt">' + esc(s.title || '') + '</span>'
     + '<span class="sub-artist">' + esc(s.author || '') + '</span></div>'
     + '<div class="sr-album">' + (album ? esc(album) : '<span class="cell-empty">—</span>') + '</div>'
@@ -5188,6 +5192,7 @@ function renderMixColumns() {
 
   listEl.innerHTML = '<div class="sr-filter" role="tablist" aria-label="按来源筛选">' + chips.join('') + '</div>'
     + '<div class="sr-table">' + head + rows + '</div>';
+  hydrateIndexCovers(listEl);
   return true;
 }
 
@@ -5200,6 +5205,51 @@ document.addEventListener('click', e => {
   renderMixColumns();
 });
 
+/* 索引封面：索引只有 歌名|歌手|专辑|秒。首屏先上占位图，渲染后按 idx-id 批量向引擎要封面
+ * （引擎按「歌名+歌手」匹配并缓存到 index-covers.txt）；同一会话内缺封面不再重复请求。 */
+const idxCoverCache = new Map();     // idx-id -> 封面 URL（'' = 无）
+const idxCoverPending = new Set();
+function applyIdxCover(id, url) {
+  if (!url) return;
+  document.querySelectorAll('img[data-ic="' + id + '"]').forEach(img => {
+    img.dataset.icDone = '1';
+    img.onerror = null;
+    img.src = pic(url);
+    img.style.opacity = '1';
+  });
+}
+function hydrateIndexCovers(root) {
+  if (!root || !root.querySelectorAll) return;
+  const imgs = root.querySelectorAll('img[data-ic]');
+  if (!imgs.length) return;
+  const need = [];
+  imgs.forEach(img => {
+    const id = img.dataset.ic;
+    if (idxCoverCache.has(id)) {
+      const u = idxCoverCache.get(id);
+      if (u && !img.dataset.icDone) applyIdxCover(id, u);
+    } else if (!idxCoverPending.has(id) && need.indexOf(id) < 0) {
+      need.push(id);
+    }
+  });
+  const ids = need.slice(0, 40);
+  if (!ids.length) return;
+  ids.forEach(id => idxCoverPending.add(id));
+  api('/api/index/covers?ids=' + ids.map(encodeURIComponent).join(',')).then(r => {
+    ids.forEach(id => idxCoverPending.delete(id));
+    const covers = (r && r.covers) || {};
+    ids.forEach(id => {
+      const u = covers[id] || '';
+      idxCoverCache.set(id, u);
+      if (u) applyIdxCover(id, u);
+    });
+    // 还有没缓存的（歌手页几百首 / 滚动加载），下一批接着取
+    if (root.querySelector && root.querySelector('img[data-ic]:not([data-ic-done])')) {
+      setTimeout(() => hydrateIndexCovers(root), 40);
+    }
+  }).catch(() => { ids.forEach(id => idxCoverPending.delete(id)); });
+}
+
 /* 索引曲目（/api/index/*）→ 播放器通用的 song 对象。
  * 索引只有 歌名|歌手|专辑|秒：没有封面与平台音源 id，id 用后端派生的 idx- 前缀；
  * songSource 按 catalog 处理，点播时按「干净歌名 + 歌手 + 时长」去 B 站换源匹配。 */
@@ -5207,7 +5257,7 @@ function indexSong(it) {
   return {
     id: it.id || ('idx-' + (it.title || '') + '|' + (it.author || '')),
     title: it.title || '', author: it.author || '', album: it.album || '',
-    pic: '', duration: it.sec ? secStr(it.sec) : '', durationSec: it.sec || 0,
+    pic: idxCoverCache.get(it.id || '') || '', duration: it.sec ? secStr(it.sec) : '', durationSec: it.sec || 0,
     source: 'catalog'
   };
 }
