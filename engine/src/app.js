@@ -5854,30 +5854,33 @@ function songLink(s) {
 }
 function ctxMainHtml(s) {
   const liked = isLiked(s.id);
-  return '<div class="ctx-item" data-ctx="play"><span class="ci">▶</span>播放</div>' +
-    '<div class="ctx-item" data-ctx="next"><span class="ci">⏭</span>下一首播放</div>' +
+  const isQueue = ctxTarget && ctxTarget.listName === 'queue';
+  const isPl = ctxTarget && String(ctxTarget.listName || '').startsWith('pl-');
+  return '<div class="ctx-item ctx-primary" data-ctx="play"><span class="ci">' + ico('play', 'fill') + '</span><span class="ct">播放</span></div>' +
+    '<div class="ctx-item" data-ctx="next"><span class="ci">' + ico('queue-add') + '</span><span class="ct">下一首播放</span></div>' +
     '<div class="ctx-sep"></div>' +
-    '<div class="ctx-item" data-ctx="like"><span class="ci">' + (liked ? '♥' : '♡') + '</span>' + (liked ? '取消收藏' : '收藏到我喜欢的') + '</div>' +
-    '<div class="ctx-item" data-ctx="addpl"><span class="ci">▤</span>添加到歌单<span class="ck">›</span></div>' +
-    '<div class="ctx-item" data-ctx="download"><span class="ci">⇩</span>下载这首</div>' +
+    '<div class="ctx-item" data-ctx="like"><span class="ci">' + ico('heart', liked ? 'fill' : '') + '</span><span class="ct">' + (liked ? '取消收藏' : '收藏到我喜欢的') + '</span></div>' +
+    '<div class="ctx-item" data-ctx="addpl"><span class="ci">' + ico('listmusic') + '</span><span class="ct">添加到歌单</span><span class="ck">' + ico('fwd') + '</span></div>' +
+    '<div class="ctx-item" data-ctx="download"><span class="ci">' + ico('download') + '</span><span class="ct">下载这首</span></div>' +
     '<div class="ctx-sep"></div>' +
-    '<div class="ctx-item" data-ctx="copy"><span class="ci">⧉</span>复制歌名</div>' +
-    '<div class="ctx-item" data-ctx="copyurl"><span class="ci">⚯</span>复制链接</div>' +
-    (ctxTarget && ctxTarget.listName === 'queue' ? '<div class="ctx-sep"></div><div class="ctx-item" data-ctx="qdel"><span class="ci">×</span>从播放队列移除</div>' : '') +
-    (ctxTarget && String(ctxTarget.listName || '').startsWith('pl-') ? '<div class="ctx-sep"></div><div class="ctx-item" data-ctx="pldel"><span class="ci">×</span>从该歌单移除</div>' : '');
+    '<div class="ctx-item" data-ctx="copy"><span class="ci">' + ico('copy') + '</span><span class="ct">复制歌名</span></div>' +
+    '<div class="ctx-item" data-ctx="copyurl"><span class="ci">' + ico('link') + '</span><span class="ct">复制链接</span></div>' +
+    (isQueue ? '<div class="ctx-sep"></div><div class="ctx-item ctx-danger" data-ctx="qdel"><span class="ci">' + ico('trash') + '</span><span class="ct">从播放队列移除</span></div>' : '') +
+    (isPl ? '<div class="ctx-sep"></div><div class="ctx-item ctx-danger" data-ctx="pldel"><span class="ci">' + ico('trash') + '</span><span class="ct">从该歌单移除</span></div>' : '');
 }
 function ctxPlaylistHtml() {
   const list = library.playlists || [];
   const head = '<div class="ctx-head">添加到歌单</div>';
-  const back = '<div class="ctx-sep"></div><div class="ctx-item" data-ctx="back"><span class="ci">‹</span>返回</div>';
+  const back = '<div class="ctx-sep"></div><div class="ctx-item" data-ctx="back"><span class="ci">' + ico('back') + '</span><span class="ct">返回</span></div>';
   if (!list.length) {
     return head + '<div class="ctx-empty">还没有歌单</div>' +
-      '<div class="ctx-item" data-ctxnew="1"><span class="ci">＋</span>新建歌单并加入</div>' + back;
+      '<div class="ctx-item" data-ctxnew="1"><span class="ci">' + ico('plus') + '</span><span class="ct">新建歌单并加入</span></div>' + back;
   }
   return head +
-    list.map(p => '<div class="ctx-item" data-ctxpl="' + esc(p.id) + '"><span class="ci">♫</span>' + esc(p.name) +
+    list.map(p => '<div class="ctx-item" data-ctxpl="' + esc(p.id) + '"><span class="ci">' + ico('music') + '</span><span class="ct">' + esc(p.name) + '</span>' +
       '<span class="ck">' + p.songs.length + ' 首</span></div>').join('') +
-    '<div class="ctx-item" data-ctxnew="1"><span class="ci">＋</span>新建歌单并加入</div>' + back;
+    '<div class="ctx-sep"></div>' +
+    '<div class="ctx-item" data-ctxnew="1"><span class="ci">' + ico('plus') + '</span><span class="ct">新建歌单并加入</span></div>' + back;
 }
 function placeCtx(x, y) {
   const menu = $('#ctxMenu');

@@ -1929,3 +1929,40 @@ input[type=range]::-webkit-slider-thumb{width:13px;height:13px}
 .cloud-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:16px}
 .cloud-head .sub{margin-top:4px}
 .cloud-tabs{flex:none}
+
+/* ---- 右键菜单 v2（统一线性图标 + 卡片分层 + 强调色） ---- */
+.ctx-menu{
+  min-width:208px;padding:7px;border-radius:14px;
+  background:var(--panel);border:1px solid var(--line);
+  box-shadow:0 18px 46px rgba(0,0,0,.38),0 2px 8px rgba(0,0,0,.18);
+  backdrop-filter:blur(10px);
+  font-size:13px;color:var(--text);
+  animation:ctxIn .12s ease-out;
+}
+@keyframes ctxIn{from{opacity:0;transform:translateY(-3px) scale(.98)}to{opacity:1;transform:none}}
+[data-theme="light"] .ctx-menu{box-shadow:0 18px 40px rgba(120,80,40,.16),0 2px 8px rgba(120,80,40,.08)}
+.ctx-item{
+  display:flex;align-items:center;gap:10px;height:36px;padding:0 10px;border-radius:9px;
+  cursor:pointer;color:var(--text);white-space:nowrap;transition:background .12s,color .12s;
+}
+.ctx-item:hover{background:var(--accent-soft);color:var(--accent)}
+.ctx-item .ci{width:18px;height:18px;display:flex;align-items:center;justify-content:center;color:var(--sub);flex:0 0 18px}
+.ctx-item .ci .ico{width:16px;height:16px}
+.ctx-item:hover .ci{color:var(--accent)}
+.ctx-item .ct{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ctx-item .ck{margin-left:auto;color:var(--sub);font-size:11px;display:flex;align-items:center;gap:2px}
+.ctx-item .ck .ico{width:14px;height:14px}
+.ctx-item:hover .ck{color:var(--accent)}
+/* 首项「播放」用强调底，一眼看到主操作 */
+.ctx-item.ctx-primary{color:var(--accent);font-weight:600;background:var(--accent-soft)}
+.ctx-item.ctx-primary .ci{color:var(--accent)}
+.ctx-item.ctx-primary:hover{background:rgba(255,138,30,.2)}
+/* 危险项（移除类）hover 用红色 */
+.ctx-item.ctx-danger:hover{background:rgba(255,91,110,.14);color:#ff5b6e}
+.ctx-item.ctx-danger:hover .ci{color:#ff5b6e}
+.ctx-item.disabled{opacity:.42;pointer-events:none}
+.ctx-sep{height:1px;background:var(--line);margin:5px 8px}
+.ctx-head{padding:6px 10px 4px;font-size:11px;font-weight:600;letter-spacing:.3px;color:var(--text-3)}
+.ctx-empty{padding:8px 10px;color:var(--sub);font-size:12px}
+.ctx-back{color:var(--sub);font-size:11px;padding:6px 10px;cursor:pointer}
+.ctx-back:hover{color:var(--accent)}
