@@ -248,19 +248,47 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
             int score = 0;
             var first = tokens[0];
-            if (r.NT == first) score += 100;
-            else if (r.NT.StartsWith(first, StringComparison.Ordinal)) score += 50;
-            else if (r.NT.Contains(first, StringComparison.Ordinal)) score += 25;
-            if (r.NA == first) score += 80;
-            else if (r.NAParts.Any(a => a == first)) score += 60;
-            else if (r.NA.Contains(first, StringComparison.Ordinal)) score += 15;
+            // 歌手名命中分三档：整串等于 200 / 多歌手之一 180 / 艺名里包含（≥2 字）90。
+            // 关键是歌名精确（100）必须高于「别人歌名里包含」的 90：否则《圆 (…利晴天…)》这种合唱里混着一个
+            // 名字带「晴天」的歌手，会凭歌手分压过歌名精确的《晴天》。
+            if (r.NA == first) score += 200;
+            else if (r.NAParts.Any(a => a == first)) score += 180;
+            else if (first.Length >= 2 && r.NA.Contains(first, StringComparison.Ordinal)) score += 90;   // 艺名里包含（「邓紫棋」→ G.E.M.邓紫棋）
+            else
+            {
+                // 歌名里带关键词的其他人的歌：精确 > 前缀 > 包含
+                if (r.NT == first) score += 100;
+                else if (r.NT.StartsWith(first, StringComparison.Ordinal)) score += 50;
+                else if (r.NT.Contains(first, StringComparison.Ordinal)) score += 25;
+                if (r.NA.Contains(first, StringComparison.Ordinal)) score += 15;
+            }
+            // 多词查询（歌手 + 歌名，如「周杰伦 晴天」）：后续词同样按歌名/歌手命中折半加分，保证先出点名那首
+            for (int i = 1; i < tokens.Length; i++)
+            {
+                var t = tokens[i];
+                bool own = ArtistHitText(r, t);
+                if (!own)
+                {
+                    if (r.NT == t) score += 50;
+                    else if (r.NT.StartsWith(t, StringComparison.Ordinal)) score += 25;
+                    else if (r.NT.Contains(t, StringComparison.Ordinal)) score += 12;
+                }
+                if (r.NA == t) score += 30;
+                else if (r.NAParts.Any(a => a == t)) score += 22;
+            }
             // 专辑名加分只在「歌名/歌手都没命中」时才算，否则「专辑名恰好等于歌名」的翻唱会凭这 4 分压过原唱（如《吻得太逼真》半吨兄弟压张敬轩）
             if (!r.NT.Contains(first, StringComparison.Ordinal) && !r.NA.Contains(first, StringComparison.Ordinal)
                 && r.NL.Contains(first, StringComparison.Ordinal)) score += 4;
             if (r.NT.Contains("串烧") || r.NL.Contains("COVER合集") || r.NL.Contains("cover合集")) score -= 30;
-            if (r.Live) score += 2; // 同分下让刚实时补回的正式版本优先露出
+            // 同分按热度降序的稳定排序已经由 SearchLocked 的 OrderByDescending 链保证（LINQ 是稳定排序），
+            // 这里不再给 Live 行全局 +2：那会让在线兜底抓回的翻唱在同名同分时整体压过索引里的原唱。
             return score;
         }
+
+        /// <summary>该 token 是否就是本行的歌手名（精确/多歌手之一/艺名里包含，至少 2 字）——
+        /// 用于避免「歌手名」与「歌名含歌手名」重复加权</summary>
+        private static bool ArtistHitText(Row r, string token)
+            => token.Length >= 2 && (r.NA == token || r.NAParts.Any(a => a == token));
 
         private static bool Match(string field, string token, string mode)
         {
@@ -269,18 +297,29 @@ namespace OrangeJuiceMusic.Engine.Sources
             return field.Contains(token, StringComparison.Ordinal);
         }
 
+        /// <summary>搜的是一位歌手（某 token 与某首曲目的歌手名完全相等）</summary>
+        private static bool IsArtistOfQuery(Row r, string[] tokens)
+        {
+            foreach (var t in tokens)
+                foreach (var a in r.NAParts)
+                    if (a.Length >= 2 && a == t) return true;
+            return false;
+        }
+
         private List<Row> SearchLocked(string[] tokens, string scope, string mode, int limit, int skip = 0,
             Dictionary<string, int> boost = null)
         {
             if (tokens.Length == 0) return new List<Row>();
-            var scored = new List<(int Score, Row Row, int Heat)>();
+            var scored = new List<(int Score, Row Row, int Heat, int ArtistHit)>();
             foreach (var r in _rows)
             {
                 int s = Score(r, tokens, scope, mode);
-                if (s >= 0) scored.Add((s, r, r.Heat + BoostOf(r, boost)));
+                if (s >= 0) scored.Add((s, r, r.Heat + BoostOf(r, boost), IsArtistOfQuery(r, tokens) ? 1 : 0));
             }
-            // 匹配分优先（精确 > 前缀 > 包含），同分按热度降序（榜单/歌手/曲库规模 - 版本降权，外加搜索时的实时排名加权）
-            return scored.OrderByDescending(x => x.Score).ThenByDescending(x => x.Heat)
+            // 先按匹配分（精确 > 前缀 > 包含；歌手名本身 200 分，歌名精确 100 分）。
+            // ArtistHit 只在**同分**时起作用（防止「五月天」被 S.H.E 的《五月天》抢位），
+            // 不能整体优先——否则搜「晴天」时专辑/标题里带「晴天」的杂项会盖过歌名精确的《晴天》。
+            return scored.OrderByDescending(x => x.Score).ThenByDescending(x => x.ArtistHit).ThenByDescending(x => x.Heat)
                 .Skip(Math.Max(0, skip)).Take(limit).Select(x => x.Row).ToList();
         }
 
