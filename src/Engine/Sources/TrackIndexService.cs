@@ -32,10 +32,14 @@ namespace OrangeJuiceMusic.Engine.Sources
             public string Title, Author, Album;
             public int Sec;
             public int Heat;   // 离线合成的热度（第 5 列）：榜单 / 歌手热度 / 曲库规模 - 版本降权
-            public string NT, NA, NL, NAll;
+            public string NT, NA, NL;
+            // 多歌手拆分后的归一化艺名；单歌手曲目（约 77%）留 null，直接用 NA 当作唯一分部（省一份数组+字符串）
             public string[] NAParts;
             public bool Live;
         }
+
+        // 启动时同步预载的行数（种子按热度降序排好，先载最热的一批，其余后台补齐）
+        private const int PreloadLines = 80000;
 
         private readonly Func<string> _baseUrl;
         private readonly string _seedFile;
@@ -46,6 +50,8 @@ namespace OrangeJuiceMusic.Engine.Sources
         private readonly List<Row> _rows = new();
         private readonly HashSet<string> _keys = new(StringComparer.Ordinal);
         private int _builtinCount;
+        private bool _loading;   // 种子剩余部分正在后台补载（/api/index/status 可查）
+        private int _loadGen;    // reload 时递增，旧的后台加载线程看到代号变了就退出
         // 索引封面缓存：idx-id → 封面 URL（磁盘 index-covers.txt 持久化，空串表示本次会话已确认没有）
         private readonly ConcurrentDictionary<string, string> _covers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Row> _byId = new(StringComparer.Ordinal);
@@ -99,36 +105,109 @@ namespace OrangeJuiceMusic.Engine.Sources
             Load();
         }
 
+        /// <summary>清洗单行字段：'|'→空格、[\r\n\t]+ 折叠成空格、Trim、去掉尾部 [\s;/、,，&]+。
+        /// 热路径（索引每行 3 个字段）手写扫描，不走正则；无变化时直接返回原串实例（零分配）</summary>
         private static string Clean(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            var t = Regex.Replace(s.Replace('|', ' '), @"[\r\n\t]+", " ").Trim();
-            return Regex.Replace(t, @"[\s;/、,，&]+$", "").Trim();
+            int n = s.Length;
+            bool maybe = false;
+            for (int i = 0; i < n; i++)
+            {
+                char c0 = s[i];
+                if (c0 == '|' || c0 == '\r' || c0 == '\n' || c0 == '\t' || c0 == ';' || c0 == '/' || c0 == '、' || c0 == ',' || c0 == '，' || c0 == '&' || char.IsWhiteSpace(c0))
+                {
+                    maybe = true; break;
+                }
+            }
+            if (!maybe) return s;
+
+            var buf = new char[n];
+            int len = 0;
+            bool prevCtrl = false;
+            for (int i = 0; i < n; i++)
+            {
+                char c = s[i];
+                if (c == '\r' || c == '\n' || c == '\t')
+                {
+                    if (prevCtrl) continue;
+                    buf[len++] = ' ';
+                    prevCtrl = true;
+                    continue;
+                }
+                prevCtrl = false;
+                buf[len++] = c == '|' ? ' ' : c;
+            }
+            int st = 0, en = len;
+            while (st < en && char.IsWhiteSpace(buf[st])) st++;
+            while (en > st && char.IsWhiteSpace(buf[en - 1])) en--;
+            while (en > st)
+            {
+                char c = buf[en - 1];
+                if (char.IsWhiteSpace(c) || c == ';' || c == '/' || c == '、' || c == ',' || c == '，' || c == '&') en--;
+                else break;
+            }
+            if (en - st == n)
+            {
+                bool same = true;
+                for (int i = 0; i < n; i++) if (s[i] != buf[st + i]) { same = false; break; }
+                if (same) return s;
+            }
+            return en > st ? new string(buf, st, en - st) : "";
         }
 
         private static string Norm(string s) => CatalogKeys.Loose(s);
 
         private void Load()
         {
+            int gen;
             lock (_lock)
             {
+                gen = ++_loadGen;
                 _rows.Clear();
                 _keys.Clear();
                 _builtinCount = 0;
-                if (File.Exists(_seedFile))
-                {
-                    foreach (var line in File.ReadLines(_seedFile, Encoding.UTF8))
-                    {
-                        var r = Parse(line, false);
-                        if (r == null) continue;
-                        if (AddLocked(r)) _builtinCount++;
-                    }
-                }
+                _loading = false;
                 _artistBuilt = false;
                 _artistRows.Clear();
                 _artistNames.Clear();
                 _idBuilt = false;
                 _byId.Clear();
+                if (File.Exists(_seedFile))
+                {
+                    FileStream fs = null;
+                    StreamReader sr = null;
+                    try
+                    {
+                        fs = new FileStream(_seedFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
+                        sr = new StreamReader(fs, Encoding.UTF8, true, 1 << 16);
+                        // 种子按热度降序排好：先同步预载头部热歌，保证启动/首搜够快；剩余部分交给后台线程补齐
+                        int read = 0;
+                        string line;
+                        while (read < PreloadLines && (line = sr.ReadLine()) != null)
+                        {
+                            read++;
+                            var r = Parse(line, false);
+                            if (r == null) continue;
+                            if (AddLocked(r)) _builtinCount++;
+                        }
+                        var next = sr.ReadLine();
+                        if (next != null)
+                        {
+                            _loading = true;
+                            var reader = sr;
+                            var stream = fs;
+                            sr = null;
+                            fs = null;   // 所有权交给后台线程，由它负责释放
+                            Task.Run(() => LoadRest(gen, next, reader, stream));
+                        }
+                    }
+                    finally
+                    {
+                        if (sr != null) sr.Dispose();
+                        if (fs != null) fs.Dispose();
+                    }
+                }
                 if (File.Exists(_fallbackFile))
                 {
                     // 实时沉淀文件较大时只保留最近 50000 行，避免无限膨胀
@@ -139,6 +218,52 @@ namespace OrangeJuiceMusic.Engine.Sources
                         if (r != null) AddLocked(r);
                     }
                 }
+            }
+        }
+
+        /// <summary>后台补齐种子剩余部分：每 4000 行成批加锁合并一次，期间搜索照常响应；/reload 换代后自动退出</summary>
+        private void LoadRest(int gen, string firstLine, StreamReader sr, FileStream fs)
+        {
+            try
+            {
+                const int Batch = 4000;
+                var batch = new List<Row>(Batch);
+                string line = firstLine;
+                while (true)
+                {
+                    batch.Clear();
+                    while (batch.Count < Batch && line != null)
+                    {
+                        var r = Parse(line, false);
+                        if (r != null) batch.Add(r);
+                        line = sr.ReadLine();
+                    }
+                    if (batch.Count > 0)
+                    {
+                        lock (_lock)
+                        {
+                            if (gen != _loadGen) return;
+                            foreach (var r in batch)
+                                if (AddLocked(r)) _builtinCount++;
+                            // 歌手反查 / 封面 id 索引是按已载入行懒构建的：数据变多后作废，下次用到时按最新全量重建
+                            if (_artistBuilt) { _artistBuilt = false; _artistRows.Clear(); _artistNames.Clear(); }
+                            if (_idBuilt) { _idBuilt = false; _byId.Clear(); }
+                        }
+                    }
+                    if (line == null) break;
+                    Thread.Sleep(0);   // 让出时间片，别和搜索请求抢 CPU
+                }
+                lock (_lock) { if (gen == _loadGen) _loading = false; }
+            }
+            catch (Exception ex)
+            {
+                CzLog.Error("warn", "index", "后台补载索引失败：" + ex.Message);
+                lock (_lock) { if (gen == _loadGen) _loading = false; }
+            }
+            finally
+            {
+                try { sr.Dispose(); } catch { }
+                try { fs.Dispose(); } catch { }
             }
         }
 
@@ -160,14 +285,39 @@ namespace OrangeJuiceMusic.Engine.Sources
                 Title = title, Author = author, Album = album, Sec = sec, Heat = Math.Max(0, heat),
                 NT = Norm(title), NA = Norm(author), NL = Norm(album), Live = live
             };
-            r.NAll = r.NT + " " + r.NA + " " + r.NL;
-            r.NAParts = CatalogKeys.ArtistParts(r.Author).Select(Norm).ToArray();
+            // 多歌手才拆数组；单歌手不分配数组和归一化串，读的时候把 NA 当唯一分部（见 FirstPart / HasPart）
+            var rawParts = CatalogKeys.ArtistParts(author);
+            if (rawParts.Length > 1)
+            {
+                var np = new string[rawParts.Length];
+                var pc = 0;
+                foreach (var part in rawParts)
+                {
+                    var nm = Norm(part);
+                    if (nm.Length > 0) np[pc++] = nm;
+                }
+                if (pc > 1)
+                {
+                    if (pc != np.Length) Array.Resize(ref np, pc);
+                    r.NAParts = np;
+                }
+            }
             return r;
+        }
+
+        /// <summary>歌手拆分后的第一分部：多歌手取首个艺名，单歌手直接是 NA</summary>
+        private static string FirstPart(Row r) => r.NAParts != null && r.NAParts.Length > 0 ? r.NAParts[0] : r.NA;
+
+        private static bool HasPart(Row r, string token)
+        {
+            if (r.NAParts == null || r.NAParts.Length == 0) return r.NA == token;
+            foreach (var a in r.NAParts) if (a == token) return true;
+            return false;
         }
 
         private bool AddLocked(Row r)
         {
-            string key = r.NT + "|" + (r.NAParts.Length > 0 ? r.NAParts[0] : r.NA);
+            string key = r.NT + "|" + FirstPart(r);
             if (_keys.Contains(key)) return false;
             _keys.Add(key);
             _rows.Add(r);
@@ -177,7 +327,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>曲目稳定 ID：由去重键派生的 idx- 前缀（前端据此走「曲库元数据 → B 站换源播放」路径）</summary>
         private static string RowId(Row r)
         {
-            var key = r.NT + "|" + (r.NAParts.Length > 0 ? r.NAParts[0] : r.NA);
+            var key = r.NT + "|" + FirstPart(r);
             return "idx-" + CatalogKeys.Hash(key, 12);
         }
 
@@ -252,7 +402,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             // 关键是歌名精确（100）必须高于「别人歌名里包含」的 90：否则《圆 (…利晴天…)》这种合唱里混着一个
             // 名字带「晴天」的歌手，会凭歌手分压过歌名精确的《晴天》。
             if (r.NA == first) score += 200;
-            else if (r.NAParts.Any(a => a == first)) score += 180;
+            else if (HasPart(r, first)) score += 180;
             else if (first.Length >= 2 && r.NA.Contains(first, StringComparison.Ordinal)) score += 90;   // 艺名里包含（「邓紫棋」→ G.E.M.邓紫棋）
             else
             {
@@ -274,7 +424,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                     else if (r.NT.Contains(t, StringComparison.Ordinal)) score += 12;
                 }
                 if (r.NA == t) score += 30;
-                else if (r.NAParts.Any(a => a == t)) score += 22;
+                else if (HasPart(r, t)) score += 22;
             }
             // 专辑名加分只在「歌名/歌手都没命中」时才算，否则「专辑名恰好等于歌名」的翻唱会凭这 4 分压过原唱（如《吻得太逼真》半吨兄弟压张敬轩）
             if (!r.NT.Contains(first, StringComparison.Ordinal) && !r.NA.Contains(first, StringComparison.Ordinal)
@@ -288,7 +438,7 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>该 token 是否就是本行的歌手名（精确/多歌手之一/艺名里包含，至少 2 字）——
         /// 用于避免「歌手名」与「歌名含歌手名」重复加权</summary>
         private static bool ArtistHitText(Row r, string token)
-            => token.Length >= 2 && (r.NA == token || r.NAParts.Any(a => a == token));
+            => token.Length >= 2 && (r.NA == token || HasPart(r, token));
 
         private static bool Match(string field, string token, string mode)
         {
@@ -301,8 +451,18 @@ namespace OrangeJuiceMusic.Engine.Sources
         private static bool IsArtistOfQuery(Row r, string[] tokens)
         {
             foreach (var t in tokens)
-                foreach (var a in r.NAParts)
-                    if (a.Length >= 2 && a == t) return true;
+            {
+                if (t.Length < 2) continue;
+                if (r.NAParts == null || r.NAParts.Length == 0)
+                {
+                    if (r.NA == t) return true;
+                }
+                else
+                {
+                    foreach (var a in r.NAParts)
+                        if (a.Length >= 2 && a == t) return true;
+                }
+            }
             return false;
         }
 
@@ -328,6 +488,11 @@ namespace OrangeJuiceMusic.Engine.Sources
         {
             if (boost == null || boost.Count == 0) return 0;
             int best = 0;
+            if (r.NAParts == null || r.NAParts.Length == 0)
+            {
+                if (boost.TryGetValue(r.NT + "|" + r.NA, out int b0) && b0 > best) best = b0;
+                return best;
+            }
             foreach (var a in r.NAParts)
             {
                 if (boost.TryGetValue(r.NT + "|" + a, out int b) && b > best) best = b;
@@ -516,9 +681,16 @@ namespace OrangeJuiceMusic.Engine.Sources
                         {
                             var name = CatalogKeys.Loose(sn?["name"]?.ToString() ?? "");
                             if (name.Length == 0) continue;
-                            foreach (var ap in r.NAParts)
+                            if (r.NAParts == null || r.NAParts.Length == 0)
                             {
-                                if (ap.Length >= 2 && (name.Contains(ap) || ap.Contains(name))) { artistOk = true; break; }
+                                if (r.NA.Length >= 2 && (name.Contains(r.NA) || r.NA.Contains(name))) artistOk = true;
+                            }
+                            else
+                            {
+                                foreach (var ap in r.NAParts)
+                                {
+                                    if (ap.Length >= 2 && (name.Contains(ap) || ap.Contains(name))) { artistOk = true; break; }
+                                }
                             }
                             if (artistOk) break;
                         }
@@ -932,7 +1104,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                         if (!FillVersionRe.IsMatch(title) && FillVersionRe.IsMatch(kept.Title)) candidates[ci] = row;
                         continue;
                     }
-                    var key = row.NT + "|" + (row.NAParts.Length > 0 ? row.NAParts[0] : row.NA);
+                    var key = row.NT + "|" + FirstPart(row);
                     if (!seenKeys.Add(key)) continue;
                     byTitle[tn] = candidates.Count;
                     candidates.Add(row);
@@ -945,10 +1117,18 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 foreach (var row in candidates)
                 {
-                    bool exists = false;
-                    foreach (var a in row.NAParts)
+                    bool exists;
+                    if (row.NAParts == null || row.NAParts.Length == 0)
                     {
-                        if (_keys.Contains(row.NT + "|" + a)) { exists = true; break; }
+                        exists = _keys.Contains(row.NT + "|" + row.NA);
+                    }
+                    else
+                    {
+                        exists = false;
+                        foreach (var a in row.NAParts)
+                        {
+                            if (_keys.Contains(row.NT + "|" + a)) { exists = true; break; }
+                        }
                     }
                     if (exists) continue;
                     if (AddLocked(row)) addedRows.Add(row);
@@ -1015,6 +1195,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                         ["total"] = _rows.Count,
                         ["builtin"] = _builtinCount,
                         ["fallback"] = _rows.Count - _builtinCount,
+                        ["loading"] = _loading,
                         ["fallbackFile"] = File.Exists(_fallbackFile)
                     });
                 }
@@ -1089,7 +1270,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 if (qrank?.Top != null && sub == "search" && skip == 0)
                 {
                     var top = qrank.Top;
-                    var key = top.NT + "|" + (top.NAParts.Length > 0 ? top.NAParts[0] : top.NA);
+                    var key = top.NT + "|" + FirstPart(top);
                     bool added = false;
                     lock (_lock)
                     {
@@ -1129,14 +1310,16 @@ namespace OrangeJuiceMusic.Engine.Sources
                             LiveSearchAsync("nc", kw, pages)).ConfigureAwait(false);
                         var seenLocal = new HashSet<string>(StringComparer.Ordinal);
                         foreach (var r in local)
-                            foreach (var a in r.NAParts)
-                                seenLocal.Add(r.NT + "|" + a);
+                        {
+                            if (r.NAParts == null || r.NAParts.Length == 0) seenLocal.Add(r.NT + "|" + r.NA);
+                            else foreach (var a in r.NAParts) seenLocal.Add(r.NT + "|" + a);
+                        }
                         foreach (var batch in live)
                         {
                             foreach (var r in batch)
                             {
                                 liveCount++;
-                                var key = r.NT + "|" + (r.NAParts.Length > 0 ? r.NAParts[0] : r.NA);
+                                var key = r.NT + "|" + FirstPart(r);
                                 if (seenLocal.Contains(key)) continue;
                                 if (!tokens.Any(t => r.NT.Contains(t, StringComparison.Ordinal)
                                     || r.NA.Contains(t, StringComparison.Ordinal)

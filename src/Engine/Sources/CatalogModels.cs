@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -121,10 +122,27 @@ namespace OrangeJuiceMusic.Engine.Sources
         }
 
         /// <summary>去掉空白与所有标点、符号，繁转简后转小写（保留中日韩文字与数字）</summary>
+        /// <remarks>热路径（索引加载每行都要调 3 次）：手写逐字扫描，不走正则；没改动时直接返回原串实例（省内存）</remarks>
         public static string Loose(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return Regex.Replace(ToSimp(s).ToLowerInvariant(), @"[\s\p{P}\p{S}]+", "");
+            var simp = ToSimp(s);
+            char[] buf = null;
+            int len = 0;
+            for (int i = 0; i < simp.Length; i++)
+            {
+                char c = simp[i];
+                char lc = char.ToLowerInvariant(c);
+                bool skip = char.IsWhiteSpace(lc) || char.IsPunctuation(lc) || char.IsSymbol(lc);
+                if (buf == null)
+                {
+                    if (!skip && lc == c) continue;
+                    buf = new char[simp.Length];
+                    for (int j = 0; j < i; j++) buf[len++] = simp[j];
+                }
+                if (!skip) buf[len++] = lc;
+            }
+            return buf == null ? simp : new string(buf, 0, len);
         }
 
         /// <summary>歌名归一：去掉括号补充说明、繁转简、去掉所有标点</summary>
@@ -138,25 +156,63 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>主歌手（多歌手取第一位），用于匹配与限流</summary>
         public static string PrimaryArtist(string artist)
         {
-            var parts = Regex.Split(artist ?? "", @"\s*/\s*|\s*&\s*|、|,|\bfeat\.?\b|\bft\.?\b", RegexOptions.IgnoreCase);
-            foreach (var p in parts)
-            {
-                var t = p.Trim();
-                if (t.Length > 0) return t;
-            }
-            return "";
+            var parts = ArtistParts(artist);
+            return parts.Length > 0 ? parts[0] : "";
         }
 
+        /// <summary>拆分多歌手串（'/' '&amp;' '、' ',' 以及 feat/ft 标记）；手写扫描等价于旧正则，索引加载时每行都要调</summary>
         public static string[] ArtistParts(string artist)
         {
-            var parts = Regex.Split(artist ?? "", @"\s*/\s*|\s*&\s*|、|,|\bfeat\.?\b|\bft\.?\b", RegexOptions.IgnoreCase);
-            var list = new List<string>();
-            foreach (var p in parts)
+            if (string.IsNullOrEmpty(artist)) return Array.Empty<string>();
+            var list = new List<string>(2);
+            int start = 0, n = artist.Length;
+            for (int i = 0; i < n; i++)
             {
-                var t = p.Trim();
-                if (t.Length > 0) list.Add(t);
+                char c = artist[i];
+                int sepLen = 0;
+                if (c == '/' || c == '&' || c == '、' || c == ',') sepLen = 1;
+                else if (IsFeatAt(artist, i, out int fl)) sepLen = fl;
+                if (sepLen == 0) continue;
+                if (i > start)
+                {
+                    var t0 = artist.Substring(start, i - start).Trim();
+                    if (t0.Length > 0) list.Add(t0);
+                }
+                i += sepLen - 1;
+                start = i + 1;
             }
-            return list.ToArray();
+            if (n > start)
+            {
+                var t1 = artist.Substring(start, n - start).Trim();
+                if (t1.Length > 0) list.Add(t1);
+            }
+            return list.Count == 0 ? Array.Empty<string>() : list.ToArray();
+        }
+
+        private static bool IsWordChar(char c)
+            => char.IsLetterOrDigit(c) || c == '_' || CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark;
+
+        /// <summary>position 处是否是一个独立成词的 feat/ft（可带一个 '.'，左右需满足词边界）</summary>
+        private static bool IsFeatAt(string s, int i, out int len)
+        {
+            len = 0;
+            char c = s[i];
+            if (c != 'f' && c != 'F') return false;
+            if (i > 0 && IsWordChar(s[i - 1])) return false;
+            int j = i + 1;
+            if (j < s.Length && (s[j] == 'e' || s[j] == 'E'))
+            {
+                if (j + 2 < s.Length && (s[j + 1] == 'a' || s[j + 1] == 'A') && (s[j + 2] == 't' || s[j + 2] == 'T')) j += 3;
+                else return false;
+            }
+            else if (j < s.Length && (s[j] == 't' || s[j] == 'T')) j += 1;
+            else return false;
+            // 正则里 `\.?` 后面跟的 \b 决定点能不能被吃掉：只有点后紧跟单词字符时才算「词尾边界」；
+            // 否则回溯不吃点（点会留在下一段里，如 "A feat. B" → ["A", ". B"]），与旧实现逐字一致
+            if (j + 1 < s.Length && s[j] == '.' && IsWordChar(s[j + 1])) j++;
+            else if (j < s.Length && IsWordChar(s[j])) return false;
+            len = j - i;
+            return true;
         }
 
         public static string ArtistKey(string name) => Loose(PrimaryArtist(name));
