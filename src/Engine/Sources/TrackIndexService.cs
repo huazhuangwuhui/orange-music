@@ -63,6 +63,11 @@ namespace OrangeJuiceMusic.Engine.Sources
         // 歌手反查（懒加载）：归一化歌手名 → 曲目列表 / 展示名（首次用到 /api/index/artists 或 artist-songs 时构建）
         private readonly Dictionary<string, List<Row>> _artistRows = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _artistNames = new(StringComparer.Ordinal);
+        // 艺人简称 → 规范化全名（1.20.12.0）：「邓紫棋」→「g.e.m.邓紫棋」。补全按简称成功抓到歌后记下来，
+        // 歌手反查表会把同一批曲目同时挂到简称名下，搜索/歌手页按简称也能找到这位歌手。
+        private readonly Dictionary<string, string> _artistAlias = new(StringComparer.Ordinal);
+        // 别名的展示名（用户原来写的那个串，如「邓紫棋」）——反查表里没记录时用它当 display name
+        private readonly Dictionary<string, string> _artistAliasDisplay = new(StringComparer.Ordinal);
         private bool _artistBuilt;
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(9) };
 
@@ -215,7 +220,10 @@ namespace OrangeJuiceMusic.Engine.Sources
                     foreach (var line in lines.Skip(Math.Max(0, lines.Length - 50000)))
                     {
                         var r = Parse(line, true);
-                        if (r != null) AddLocked(r);
+                        if (r == null) continue;
+                        // 与补全过滤一致：伴奏/纯音乐/铃声等噪音类不读回（旧版本已落盘的也能被这次挡掉）
+                        if (FillNoiseRe.IsMatch(r.Title)) continue;
+                        AddLocked(r);
                     }
                 }
             }
@@ -373,6 +381,28 @@ namespace OrangeJuiceMusic.Engine.Sources
             // 歌手页按热度降序：打开歌手先看到代表作，而不是索引里的入库顺序
             foreach (var kv in _artistRows)
                 kv.Value.Sort((x, y) => y.Heat.CompareTo(x.Heat));
+            // 1.20.12.0 简称别名：「邓紫棋」→「g.e.m.邓紫棋」：把全名歌手的曲目也挂一份到简称名下
+            // （只挂简称自己名下还没有的，避免重复；之后按简称搜歌手/进歌手页都能直接命中）
+            if (_artistAlias.Count > 0)
+            {
+                foreach (var kv in _artistAlias)
+                {
+                    var aliasKey = kv.Key;
+                    var canonKey = kv.Value;
+                    if (aliasKey.Length == 0 || canonKey.Length == 0 || aliasKey == canonKey) continue;
+                    if (!_artistRows.TryGetValue(canonKey, out var canonRows) || canonRows.Count == 0) continue;
+                    if (!_artistRows.TryGetValue(aliasKey, out var aliasRows))
+                    {
+                        _artistRows[aliasKey] = aliasRows = new List<Row>();
+                    }
+                    var have = new HashSet<string>(aliasRows.Select(RowId), StringComparer.Ordinal);
+                    foreach (var r in canonRows)
+                        if (have.Add(RowId(r))) aliasRows.Add(r);
+                    aliasRows.Sort((x, y) => y.Heat.CompareTo(x.Heat));
+                    if (string.IsNullOrEmpty(_artistNames.GetValueOrDefault(aliasKey, "")))
+                        _artistNames[aliasKey] = _artistAliasDisplay.TryGetValue(aliasKey, out var dn) ? dn : aliasKey;
+                }
+            }
             _artistBuilt = true;
         }
 
@@ -1019,6 +1049,35 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
 
             var singer = await QqFindSingerAsync(k, name).ConfigureAwait(false);
+            // 1.20.12.0：用户写的是艺名的简称（「邓紫棋」而公开音源/索引里登记的是「G.E.M.邓紫棋」），
+            // 精确同名找不到 → 退而取 smartbox 第一位全名包含查询词的歌手；
+            // 同时把结果登记到用户写的那个简称的歌手反查表里，这样搜索/歌手页都能按简称找到她。
+            bool isAlias = false;
+            if (singer == null && name.Length >= 2)
+            {
+                static string StripDot(string s) => s.Replace(".", "").Replace("．", "");
+                var qj = await QqGetJsonAsync("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key="
+                    + Uri.EscapeDataString(name) + "&format=json&inCharset=utf-8&outCharset=utf-8").ConfigureAwait(false);
+                if (qj?["data"]?["singer"]?["itemlist"] is JsonArray sm)
+                {
+                    foreach (var node in sm)
+                    {
+                        if (node is not JsonObject it) continue;
+                        var nm = it["name"]?.ToString() ?? "";
+                        var id = it["id"]?.ToString() ?? "";
+                        if (nm.Length == 0 || id.Length == 0) continue;
+                        // 全名归一化后要包含查询词（忽略英文名里的点：「G.E.M.邓紫棋」也认「邓紫棋」）
+                        if (Norm(nm).Contains(k, StringComparison.Ordinal) || StripDot(Norm(nm)).Contains(StripDot(k), StringComparison.Ordinal))
+                        {
+                            var pic2 = it["pic"]?.ToString() ?? "";
+                            if (pic2.StartsWith("http://", StringComparison.Ordinal)) pic2 = "https://" + pic2.Substring(7);
+                            singer = (id, nm, pic2);
+                            isAlias = Norm(nm) != k;
+                            break;
+                        }
+                    }
+                }
+            }
             if (singer == null)
             {
                 result.Error = "公开音源里没有找到这位歌手";
@@ -1033,6 +1092,17 @@ namespace OrangeJuiceMusic.Engine.Sources
             {
                 result.Error = "这位歌手在公开音源里没有可读取的专辑";
                 return result;
+            }
+            // 简称别名：补全完成后把补进来的曲目也挂到「简称」这个歌手名下（歌手反查表 + artist-songs 能按简称找到）
+            string singerNorm = Norm(singer.Value.Name);
+            if (isAlias && k.Length > 0 && singerNorm.Length > 0)
+            {
+                lock (_lock)
+                {
+                    _artistAlias[k] = singerNorm;
+                    _artistAliasDisplay[k] = name;
+                    _artistBuilt = false;
+                }
             }
 
             // 并发抓专辑曲目：6 路并发 + 总预算 8 秒，宁可少几首也不让页面干等
@@ -1141,10 +1211,17 @@ namespace OrangeJuiceMusic.Engine.Sources
                     _idBuilt = false;
                     _byId.Clear();
                 }
+                // 简称别名：补全完成后的「别名 → 全名」映射交给 EnsureArtistIndexLocked 统一挂到反查表
+                if (isAlias && k.Length > 0 && singerNorm.Length > 0) _artistAlias[k] = singerNorm;
                 EnsureArtistIndexLocked();
                 if (_artistRows.TryGetValue(k, out var cur)) total = cur.Count;
             }
-            if (addedRows.Count > 0) PersistFallback(addedRows);
+            if (addedRows.Count > 0)
+            {
+                // 落盘只写非噪音曲目（伴奏/纯音乐/铃声/片段等不进 fallback 沉淀，避免下次启动读回来）
+                var clean = addedRows.Where(r => !FillNoiseRe.IsMatch(r.Title)).ToList();
+                if (clean.Count > 0) PersistFallback(clean);
+            }
 
             result.Added = addedRows.Count;
             result.Total = total;

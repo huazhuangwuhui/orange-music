@@ -39,7 +39,7 @@ namespace OrangeJuiceMusic.Engine
             engine.Register(video);
             engine.Register(cloud);
             engine.Register(licensed);
-            var catalog = new CatalogService();
+            var catalog = new CatalogService(() => engine.BaseUrl);
             engine.Register(catalog);
             if (Environment.GetEnvironmentVariable("CZ_CATALOG_AUTOSYNC") != "0") catalog.EnsureSync();
             engine.Register(new TrackIndexService(() => engine.BaseUrl));

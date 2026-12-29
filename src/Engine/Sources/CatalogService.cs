@@ -24,6 +24,7 @@ namespace OrangeJuiceMusic.Engine.Sources
     internal sealed class CatalogService : ICzSource
     {
         private readonly string _file;
+        private readonly Func<string> _baseUrl;
         private readonly object _lock = new();
         private readonly object _syncLock = new();
         private CatalogData _data = new();
@@ -48,9 +49,10 @@ namespace OrangeJuiceMusic.Engine.Sources
         /// <summary>整个曲库的软上限：防止无限增长（只限制新增，已有曲目仍可更新）</summary>
         private const int MaxTracks = 50000;
 
-        public CatalogService()
+        public CatalogService(Func<string> baseUrl = null)
         {
             _file = Path.Combine(CzPaths.DataDir, "catalog.json");
+            _baseUrl = baseUrl ?? (() => "");
             Load();
         }
 
@@ -265,7 +267,7 @@ namespace OrangeJuiceMusic.Engine.Sources
                 }
 
                 case "search":
-                    res.SetJson(await SearchAsync(req.Q("type", "song"), req.Q("keyword", ""), req.QInt("page", 1), req.QInt("n", 20)));
+                    res.SetJson(await SearchAsync(req.Q("type", "song"), req.Q("keyword", ""), req.QInt("page", 1), req.QInt("n", 20), req.Q("ensure", "0") == "1"));
                     return true;
 
                 case "artist":
@@ -371,12 +373,35 @@ namespace OrangeJuiceMusic.Engine.Sources
             }
         }
 
+        /// <summary>
+        /// 手机端用户数据真源在 files/store/cz_library.json（window.czStore 写，字段与 PC 一致），
+        /// 优先读它；手机端 data/library.json 只存 dailyRec 等杂项，读错了画像必为空。
+        /// </summary>
+        private static string ProfileFile()
+        {
+            try
+            {
+                var parent = Path.GetDirectoryName(CzPaths.DataDir);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    var store = Path.Combine(parent, "store", "cz_library.json");
+                    if (File.Exists(store)) return store;
+                }
+            }
+            catch { }
+            return CzPaths.LibraryFile;
+        }
+
         private static JsonNode ReadLibraryNode()
         {
             try
             {
-                var f = CzPaths.LibraryFile;
+                var f = ProfileFile();
                 if (File.Exists(f)) return JsonNode.Parse(File.ReadAllText(f, Encoding.UTF8));
+                // store 里还没有（刚装好 / 还没写过）：退回 data/library.json
+                var fb = CzPaths.LibraryFile;
+                if (!string.Equals(f, fb, StringComparison.OrdinalIgnoreCase) && File.Exists(fb))
+                    return JsonNode.Parse(File.ReadAllText(fb, Encoding.UTF8));
             }
             catch { }
             return null;
@@ -923,14 +948,14 @@ namespace OrangeJuiceMusic.Engine.Sources
 
         /* ==================== 搜索 ==================== */
 
-        private async Task<JsonObject> SearchAsync(string type, string keyword, int page, int n)
+        private async Task<JsonObject> SearchAsync(string type, string keyword, int page, int n, bool ensure = false)
         {
             keyword = (keyword ?? "").Trim();
             var kwLoose = CatalogKeys.Loose(keyword);
             n = Math.Clamp(n, 1, 50);
             if (page < 1) page = 1;
 
-            if (type == "artist") return await SearchArtistsAsync(keyword, kwLoose, n);
+            if (type == "artist") return await SearchArtistsAsync(keyword, kwLoose, n, ensure);
             if (type == "playlist") return SearchPlaylistsJson(keyword, kwLoose, n);
             return await SearchSongsAsync(keyword, kwLoose, page, n);
         }
@@ -1061,71 +1086,60 @@ namespace OrangeJuiceMusic.Engine.Sources
             };
         }
 
-        private async Task<JsonObject> SearchArtistsAsync(string keyword, string kwLoose, int n)
+        private async Task<JsonObject> SearchArtistsAsync(string keyword, string kwLoose, int n, bool ensure = false)
         {
-            var resultIds = new List<string>();
-            lock (_lock)
+            /* 1.20.12.0：曲库自己的歌手只有种子 20 个，搜歌手基本搜不到，且只要曲库没被同步就全是空档案。
+             * 搜索引擎（手机端搜索页「歌手」分类）走的是离线曲库索引（/api/index/artists，33 万条，带歌数）。
+             * 这里直接转给索引；没命中时允许 ensure=1 对关键词做一次公开音源补全（/api/index/artist-fill）。 */
+            var baseUrl = (_baseUrl?.Invoke() ?? "").TrimEnd('/');
+            if (baseUrl.Length == 0) return new JsonObject { ["code"] = 0, ["type"] = "artist", ["list"] = new JsonArray(), ["total"] = 0, ["source"] = "catalog" };
+            async Task<JsonArray> QueryIndexAsync()
             {
-                foreach (var a in _data.Artists.Values)
+                try
                 {
-                    if (kwLoose.Length == 0 || CatalogKeys.Loose(a.Name).Contains(kwLoose, StringComparison.Ordinal)
-                        || (a.Key ?? "").Contains(kwLoose, StringComparison.Ordinal))
-                        resultIds.Add(a.Id);
+                    using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+                    var url = baseUrl + "/api/index/artists?keyword=" + Uri.EscapeDataString(keyword) + "&n=" + n;
+                    var txt = await http.GetStringAsync(url).ConfigureAwait(false);
+                    return (JsonNode.Parse(txt) as JsonObject)?["list"] as JsonArray ?? new JsonArray();
                 }
+                catch { return new JsonArray(); }
             }
-
-            if (kwLoose.Length > 0 && resultIds.Count < 5)
+            var arr = await QueryIndexAsync().ConfigureAwait(false);
+            if (arr.Count == 0 && ensure && kwLoose.Length >= 2)
             {
-                var arr = await CatalogProviders.SearchArtistsAsync(keyword, 6);
-                bool added = false;
-                foreach (var it in arr)
+                try
                 {
-                    var name = J.Str(it, "artistName");
-                    if (name.Length == 0) continue;
-                    var genre = J.Str(it, "primaryGenreName");
-                    // 没有曲风分类的多半是用户自己上传的爱好者条目（"XX战队""XX子(微唱)"），过滤掉
-                    if (genre.Length == 0) continue;
-                    // 只收名字与关键词对得上的（iTunes 会把合作歌手/相似歌手一并带出来）
-                    var normName = CatalogKeys.Loose(name);
-                    if (normName.Length == 0) continue;
-                    if (!(normName.Contains(kwLoose, StringComparison.Ordinal) || kwLoose.Contains(normName, StringComparison.Ordinal))) continue;
-                    var id = UpsertArtist(name).Id;
-                    var itunesId = J.Str(it, "artistId");
-                    lock (_lock)
-                    {
-                        if (_data.Artists.TryGetValue(id, out var a))
-                        {
-                            if (itunesId.Length > 0 && a.ItunesId.Length == 0) { a.ItunesId = itunesId; added = true; }
-                            if (genre.Length > 0 && a.Genre.Length == 0) { a.Genre = genre; added = true; }
-                            a.UpdatedAt = NowMs();
-                        }
-                    }
-                    if (!resultIds.Contains(id)) resultIds.Add(id);
-                    if (resultIds.Count >= n + 6) break;
+                    using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+                    await http.GetStringAsync(baseUrl + "/api/index/artist-fill?name=" + Uri.EscapeDataString(keyword) + "&detail=0").ConfigureAwait(false);
                 }
-                if (added) Save();
+                catch { }
+                arr = await QueryIndexAsync().ConfigureAwait(false);
             }
-
+            // 输出沿用搜索页歌手卡的字段约定（name/alias/songCount/cover）
             var list = new JsonArray();
-            lock (_lock)
+            foreach (var node in arr)
             {
-                foreach (var id in resultIds.Take(n))
+                if (node is not JsonObject it) continue;
+                var o = new JsonObject
                 {
-                    if (!_data.Artists.TryGetValue(id, out var a)) continue;
-                    var o = new JsonObject
-                    {
-                        ["id"] = a.Id,
-                        ["name"] = a.Name,
-                        ["cover"] = a.Artwork ?? "",
-                        ["alias"] = string.Join(" · ", new[] { a.Genre }.Concat(a.Tags ?? new List<string>()).Where(x => !string.IsNullOrWhiteSpace(x)).Take(2)),
-                        ["source"] = "catalog"
-                    };
-                    if (a.TrackIds != null && a.TrackIds.Count > 0) o["songCount"] = a.TrackIds.Count;
-                    list.Add(o);
-                }
+                    ["id"] = it["name"]?.ToString() ?? "",
+                    ["name"] = it["name"]?.ToString() ?? "",
+                    ["cover"] = it["cover"]?.ToString() ?? "",
+                    ["alias"] = "",
+                    ["songCount"] = it["songCount"]?.GetValue<int>() ?? 0,
+                    ["source"] = "index"
+                };
+                list.Add(o);
             }
-            return new JsonObject { ["code"] = 0, ["type"] = "artist", ["list"] = list, ["total"] = list.Count, ["source"] = "catalog" };
+            return new JsonObject { ["code"] = 0, ["type"] = "artist", ["list"] = list, ["total"] = list.Count, ["source"] = "index" };
         }
+
+        /* 1.20.12.0：曲库歌手搜索是「曲库自己建档的歌手」优先（同步时只收了 20 个种子歌手），
+         * 结果只有 0~3 个、且个个都是 0 首歌的 iTunes 空档案（陈奕迅/邓紫棋/周杰伦全这样），
+         * 点进歌手页就是空白。这里不再自己造数据，统一走离线曲库索引（33 万条）+ 补全：
+         *   · 有索引的：直接用 /api/index/artists 的结果（带真实 songCount）；
+         *   · 索引里没有的：请求搜索页的「歌手」分类时会显式走 /api/catalog/search?type=artist&ensure=1，
+         *     由 CatalogService 对关键词调一次 TrackIndex 的歌手补全（公开音源），成功后再取索引里的歌手。 */
 
         private JsonObject SearchPlaylistsJson(string keyword, string kwLoose, int n)
         {
@@ -1436,10 +1450,7 @@ namespace OrangeJuiceMusic.Engine.Sources
             foreach (var t in allTracks)
             {
                 if (t == null) continue;
-                /* 纯英文/外语歌不再一刀切砍掉（Adele、Linkin Park 这类热门英文歌完全该推）。
-                 * 改成「必须有热度/上过榜才进推荐」——把没有热度数据的冷门外语残留挡在外面，
-                 * 又不会把真正火的英文歌误伤。 */
-                if (!HasAsianText(t.Title, t.Artist) && !(t.Heat > 0) && !(t.ChartRank > 0)) continue;
+                if (!HasAsianText(t.Title, t.Artist) && !(t.Heat > 0) && !(t.ChartRank > 0)) continue;   // 中文用户：纯英文歌（旧海外榜残留）不进推荐；有热度/上过榜的热门英文歌放行（1.12.0.42）
                 if (t.DurationMs > 0 && t.DurationMs < 45000) continue;   // 过滤片段/试听版
                 var nt = CatalogKeys.TitleNorm(t.Title);
                 var key = !string.IsNullOrEmpty(t.Key) ? t.Key : CatalogKeys.TrackKey(t.Title, t.Artist);

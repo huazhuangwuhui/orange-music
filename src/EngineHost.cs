@@ -54,7 +54,7 @@ namespace OrangeJuiceMusic
                 _engine.Register(licensed);
 
                 // 本地曲库 / 推荐（免登录）：推荐、歌单、歌手不再依赖平台登录态
-                var catalog = new CatalogService();
+                var catalog = new CatalogService(() => _engine?.BaseUrl);
                 _engine.Register(catalog);
                 catalog.EnsureSync();
 
